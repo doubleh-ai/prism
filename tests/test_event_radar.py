@@ -172,6 +172,7 @@ async def test_radar_push_config_is_ops_only_masks_secret_and_sends_bark_timesen
     assert denied.status_code == 403
 
     ops_hdrs = _ops_headers(monkeypatch, tmp_path)
+    monkeypatch.setattr(event_radar.config, "GEMINI_API_KEY", "")
     save_resp = await client.put(
         "/api/admin/radar-ops/push",
         headers=ops_hdrs,
@@ -389,6 +390,7 @@ async def test_gemini_grounding_ops_only_header_auth_key_masking_and_daily_circu
     )
 
     ops_hdrs = _ops_headers(monkeypatch, tmp_path)
+    monkeypatch.setattr(event_radar.config, "GEMINI_API_KEY", "")
     user_hdrs = {"X-Requested-With": "XMLHttpRequest"}
     synthetic_key = "AIzaSySyntheticTestKeyForCircuitBreaker99"
 
