@@ -140,9 +140,9 @@
 .futures-group-heading { display: flex; align-items: baseline; gap: 10px; margin-bottom: 9px; }
 .futures-group-heading h2 { margin: 0; font-size: .9375rem; font-weight: 650; }
 .futures-group-count { color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
-.futures-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 9px; }
+.futures-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(178px, 1fr)); gap: 9px; }
 .futures-tile, .futures-card { min-width: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 9px; }
-.futures-tile { display: flex; flex-direction: column; padding: 13px; transition: border-color .16s, background .16s; text-decoration: none; color: inherit; }
+.futures-tile { display: flex; flex-direction: column; padding: 13px; overflow: hidden; transition: border-color .16s, background .16s; text-decoration: none; color: inherit; }
 .futures-tile:hover { border-color: var(--accent); }
 .futures-tile-heading { display: flex; justify-content: space-between; gap: 6px; align-items: flex-start; }
 .futures-tile h3 { margin: 0; font-size: .9375rem; font-weight: 650; line-height: 1.4; }
@@ -316,12 +316,15 @@
 .futures-table-scroll th, .futures-table-scroll td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 .futures-table-scroll th { font-weight: 550; }
 
+.futures-shell.copilot-split .futures-chain-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.futures-shell.copilot-split.copilot-wide .futures-panels,
+.futures-shell.copilot-split.copilot-wide .futures-tug-grid,
+.futures-shell.copilot-split.copilot-wide .futures-scenario-grid { grid-template-columns: minmax(0, 1fr); }
+
 @media (max-width: 960px) {
-  .futures-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .futures-chain-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 760px) {
-  .futures-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .futures-tug-grid, .futures-scenario-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 600px) {

@@ -356,9 +356,11 @@ Object.assign(App, {
     var html = notices.map(function(text) {
       return '<div class="research-status-notice" role="status">' + esc(text) + '</div>';
     }).join('');
+    if (streaming && terminal.indexOf(agent.status) >= 0 && false) {}
     if (streaming && terminal.indexOf(agent.status) < 0 && agent.status !== 'awaiting_user' && latest !== '研究已保存' && !notices.length) {
       html += '<div class="research-progress" role="status" aria-live="polite">' +
-        esc(latest || this._nativeStatusLabel(agent.status || 'running')) + '</div>';
+        '<span class="rp-orbit" aria-hidden="true"></span>' +
+        '<span class="rp-text">' + esc(latest || this._nativeStatusLabel(agent.status || 'running')) + '</span></div>';
     }
     return html;
   },
@@ -378,8 +380,9 @@ Object.assign(App, {
     });
     var reportFiles = streaming ? [] : this._reportFilesForMessage(msgObj, chunks, fullText);
     var html = ChatRender.renderResearch(research), pending = [];
+    var hasPlatformCalls = !!(callOrder.length && this._renderPlatformCallHTML);
     try {
-      if (callOrder.length && this._renderPlatformCallHTML) {
+      if (hasPlatformCalls) {
         var runningCall = null;
         var callLabels = [];
         for (var ci = 0; ci < callOrder.length; ci++) {
@@ -390,11 +393,12 @@ Object.assign(App, {
           if (itemCall.status === 'running') runningCall = lbl;
         }
         var summaryLead = runningCall
-          ? ('正在调用：' + runningCall)
-          : ('平台能力调用 · ' + callOrder.length + ' 项');
+          ? ('正在调取：' + runningCall + ' (' + callOrder.length + ')')
+          : ('已调取实证数据 · ' + callOrder.length + ' 项');
         var summaryPreview = !runningCall && callLabels.length ? callLabels.join(' · ') : '';
-        html += '<details class="platform-call-fold' + (runningCall ? ' is-running' : '') + '">' +
+        html += '<details class="platform-call-fold' + (runningCall ? ' is-running' : ' is-settled') + '">' +
           '<summary>' +
+            '<span class="pcf-indicator" aria-hidden="true"></span>' +
             '<span class="platform-call-fold__lead">' + esc(summaryLead) + '</span>' +
             (summaryPreview ? '<span class="platform-call-fold__preview">' + esc(summaryPreview) + '</span>' : '') +
             '<span class="platform-call-fold__toggle">明细</span>' +
@@ -404,17 +408,42 @@ Object.assign(App, {
           '</div>' +
         '</details>';
       }
-      if (!chunks.some(function(c) { return c && (c.t === 'text' || !c.t); })) html += ChatRender.renderContent(reportFiles.length ? this._compactDeliveredReportText(fullText) : fullText);
-      chunks.forEach(function(c, index) {
+      var textBuf = '';
+      var selfMsg = this;
+      var lastInlineKind = '';
+      chunks.forEach(function(c) {
         if (!c || c.t === 'ref' || c.t === 'research' || c.t === 'platform_call' || c.t === 'status') return;
-        if (c.t === 'tool') { pending.push(c); return; }
-        html += ChatRender.renderSteps(pending); pending = [];
-        if (c.t === 'think' || c.t === 'ask') html += ChatRender.renderChunk(c);
-        else if (c.t === 'text' || !c.t) {
-          var text = reportFiles.length ? this._compactDeliveredReportText(ChatRender.stringify(c.c)) : c.c;
-          html += ChatRender.renderContent(text) + (streaming && index === chunks.length - 1 ? '<span class="stream-cursor"></span>' : '');
+        if (c.t === 'tool' && hasPlatformCalls) return;
+        lastInlineKind = c.t || 'text';
+      });
+      function flushTextBuf(withCursor) {
+        if (!textBuf) return;
+        var outText = reportFiles.length ? selfMsg._compactDeliveredReportText(textBuf) : textBuf;
+        html += ChatRender.renderContent(outText) + (withCursor ? '<span class="stream-cursor"></span>' : '');
+        textBuf = '';
+      }
+      if (!chunks.some(function(c) { return c && (c.t === 'text' || !c.t); })) {
+        html += ChatRender.renderContent(reportFiles.length ? this._compactDeliveredReportText(fullText) : fullText);
+      }
+      chunks.forEach(function(c) {
+        if (!c || c.t === 'ref' || c.t === 'research' || c.t === 'platform_call' || c.t === 'status') return;
+        if (c.t === 'tool') {
+          if (!hasPlatformCalls) { flushTextBuf(false); pending.push(c); }
+          return;
+        }
+        if (c.t === 'think' || c.t === 'ask') {
+          flushTextBuf(false);
+          html += ChatRender.renderSteps(pending); pending = [];
+          html += ChatRender.renderChunk(c);
+        } else if (c.t === 'text' || !c.t) {
+          if (pending.length) {
+            flushTextBuf(false);
+            html += ChatRender.renderSteps(pending); pending = [];
+          }
+          textBuf += ChatRender.stringify(c.c);
         }
       }, this);
+      flushTextBuf(streaming && lastInlineKind === 'text');
       html += ChatRender.renderSteps(pending, streaming);
       html += this._renderRunStatus(chunks, streaming, msgObj);
       if (streaming && !html) html = '<div class="shimmer-bar" style="width:60%"></div>';
@@ -522,7 +551,10 @@ Object.assign(App, {
     }
 
     if (chunks.length === 0 && !m.content) {
-      bubbles[idx].innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
+      if (bubbles[idx].style && bubbles[idx].style.setProperty) {
+        bubbles[idx].style.setProperty('--stream-delay', '-' + (Date.now() % 2400) + 'ms');
+      }
+      bubbles[idx].innerHTML = '<div class="research-progress" role="status"><span class="rp-orbit" aria-hidden="true"></span><span class="rp-text">建立盘面上下文与连接…</span></div>';
       this._scrollToBottom(false); return;
     }
     if (chunks.length === 0 && m.content) {
@@ -576,6 +608,9 @@ Object.assign(App, {
       bubbles[idx].querySelectorAll('.step-fold[open],.think-box[open],.platform-call-fold[open],.ref-fold[open]').forEach(function(f) {
         openFolds.push(Array.prototype.indexOf.call(folds, f));
       });
+    }
+    if (bubbles[idx] && bubbles[idx].style && bubbles[idx].style.setProperty) {
+      bubbles[idx].style.setProperty('--stream-delay', '-' + (Date.now() % 2400) + 'ms');
     }
     bubbles[idx].innerHTML = this.renderQuoteTags(this._glossifyTerms(this._linkifyReports(this._renderMsg(displayChunks, displayContent || m.content, streaming, m))));
     this._sanitizeRenderedArtifacts(bubbles[idx]);

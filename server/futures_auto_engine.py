@@ -14,6 +14,11 @@ from .work_lifecycle import LifecycleError
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _LOG = logging.getLogger(__name__)
+_RUNNING_PREINTERPRET = 0
+
+
+def active_preinterpret_count() -> int:
+    return max(0, int(_RUNNING_PREINTERPRET))
 
 
 def _encode(value: dict) -> str:
@@ -177,12 +182,14 @@ async def preinterpret_due_cards(manager, cards: list[dict], *, max_calls: int =
             continue
 
         try:
+            global _RUNNING_PREINTERPRET
             with manager.admit("auxiliary", persist_required=False):
                 rid = f"futures-auto-{enriched['symbol'].lower()}-{evidence_id[:16]}"
                 model_routes.reserve(
                     "research", "_system_auto", rid, model_id, expected_route_version=route["version"]
                 )
                 usage = {}
+                _RUNNING_PREINTERPRET += 1
                 try:
                     prompt = (
                         futures_interpretation.INSTRUCTIONS
@@ -205,6 +212,7 @@ async def preinterpret_due_cards(manager, cards: list[dict], *, max_calls: int =
                     )
                     generated += 1
                 finally:
+                    _RUNNING_PREINTERPRET = max(0, _RUNNING_PREINTERPRET - 1)
                     model_routes.finish(rid, **usage)
         except Exception as exc:
             _LOG.debug("Auto pre-interpret skipped %s: %s", enriched["symbol"], type(exc).__name__)

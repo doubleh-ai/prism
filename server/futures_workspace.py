@@ -58,6 +58,8 @@ _locks = {symbol: asyncio.Lock() for symbol in UNIVERSE}
 _overview: dict[str, dict] = {}
 _overview_fundamentals: dict[str, dict] | None = None
 _overview_fund_signals: dict[str, dict] = {}
+_overview_basis_dates: dict[str, str] = {}
+_overview_inventory_symbols: set[str] = set()
 _benchmarks: dict[str, dict] = {}
 BENCHMARK_SYMBOLS = frozenset({"AP", "B", "CS", "EC", "JD", "LH"})
 _refreshing = False
@@ -449,6 +451,7 @@ async def _refresh_overview():
 
         async def scan_fundamentals():
             global _benchmarks, _overview_fundamentals, _overview_fund_signals
+            global _overview_basis_dates, _overview_inventory_symbols
             async with asyncio.TaskGroup() as sources:
                 basis = sources.create_task(futures_basis.latest_table(UNIVERSE, now.date()))
                 warrants = sources.create_task(futures_inventory.latest_exchange_tables(UNIVERSE, now.date()))
@@ -504,6 +507,16 @@ async def _refresh_overview():
                 inv_chg = _l1_number(w_row.get("change")) if w_row.get("status") == "collected" else None
                 if b_rate is not None or inv_chg is not None:
                     sig_map[symbol] = {"basis_rate_pct": b_rate, "inv_qty": inv_qty, "inv_chg": inv_chg}
+            _overview_basis_dates = {
+                sym: str(row["data_as_of"])
+                for sym, row in basis_map.items()
+                if row.get("status") == "collected" and row.get("data_as_of")
+            }
+            _overview_inventory_symbols = {
+                sym for sym, row in warehouses.items() if row.get("status") == "collected"
+            }
+            if apple and apple.get("status") == "collected":
+                _overview_inventory_symbols.add("AP")
             _overview_fund_signals = sig_map
             _overview_fundamentals = result
 
@@ -534,9 +547,27 @@ async def refresh_overview_periodically(manager):
         except Exception:
             _log.exception("Futures judgment auto-reconciliation failed")
         try:
-            cached_cards = [val for _, val in list(_cards.values())]
-            if cached_cards:
-                await futures_auto_engine.preinterpret_due_cards(manager, cached_cards)
+            candidate_cards = [val for _, val in list(_cards.values())]
+            if len(candidate_cards) < 3:
+                seen_syms = {c.get("symbol") for c in candidate_cards}
+                histories = {s: futures.series_history(s) for s in UNIVERSE}
+                names = {s: _product(s)["name"] for s in UNIVERSE}
+                radar = futures_auto_engine.build_market_radar(
+                    histories, names, _now(), fresh_days=FRESH_DAYS
+                )
+                priority_syms = [
+                    it["symbol"]
+                    for it in [*(radar.get("high_extremes") or []), *(radar.get("low_extremes") or [])]
+                    if it.get("symbol") and it["symbol"] not in seen_syms
+                ]
+                for sym in priority_syms[: max(0, 3 - len(candidate_cards))]:
+                    try:
+                        candidate_cards.append(await card(sym))
+                        seen_syms.add(sym)
+                    except Exception:
+                        continue
+            if candidate_cards:
+                await futures_auto_engine.preinterpret_due_cards(manager, candidate_cards)
         except Exception:
             _log.exception("Futures event-gated pre-interpretation failed")
         await asyncio.sleep(OVERVIEW_SECONDS)

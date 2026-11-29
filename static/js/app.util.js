@@ -191,11 +191,78 @@ function _preGlossify(text) {
    ``` fence swallows the rest into a code block, an open ** bolds everything
    after. Close any unbalanced fences / emphasis so partial input still renders
    readably. Idempotent for already-complete markdown (even counts → no-op). */
+function _normalizeBrokenPipeTables(text) {
+  if (!/^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/m.test(text) || !/^\s*\|\s*$/m.test(text)) return text;
+  var lines = text.split('\n');
+  var sepRe = /^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/;
+  var lonePipeRe = /^\s*\|\s*$/;
+  function packCells(rawLines, cols) {
+    var joined = rawLines.join('\n').trim();
+    if (!joined) return [];
+    var parts = joined.split('|');
+    if (parts.length && !parts[0].trim()) parts.shift();
+    if (parts.length && !parts[parts.length - 1].trim()) parts.pop();
+    var clean = parts.map(function(c) { return c.replace(/\s*\n\s*/g, ' ').trim(); });
+    while (clean.length > cols && !clean[clean.length - 1]) clean.pop();
+    var rows = [];
+    for (var i = 0; i + cols <= clean.length; i += cols) {
+      var slice = clean.slice(i, i + cols);
+      if (slice.some(Boolean)) rows.push('| ' + slice.join(' | ') + ' |');
+    }
+    return rows;
+  }
+  var out = [], idx = 0;
+  while (idx < lines.length) {
+    if (sepRe.test(lines[idx])) {
+      var cols = lines[idx].trim().replace(/^\||\|$/g, '').split('|').length;
+      var headBuf = [];
+      while (out.length) {
+        var prev = out[out.length - 1];
+        if (!prev.trim() || lonePipeRe.test(prev) || (headBuf.length && !/^[#*\-]/.test(prev.trim()) && !/^\s*【/.test(prev))) {
+          headBuf.unshift(out.pop());
+          var pipeCnt = (headBuf.join('\n').match(/\|/g) || []).length;
+          if (pipeCnt >= cols + 1 && lonePipeRe.test(headBuf[0] || '')) break;
+        } else break;
+      }
+      var headRows = packCells(headBuf, cols);
+      if (headRows.length) {
+        for (var h = 0; h < headRows.length; h++) out.push(headRows[h]);
+        out.push(lines[idx].trim());
+        idx++;
+        var bodyBuf = [];
+        while (idx < lines.length) {
+          var cur = lines[idx];
+          if (!cur.trim()) {
+            if (idx + 1 < lines.length && lonePipeRe.test(lines[idx + 1])) { idx++; continue; }
+            break;
+          }
+          if (/^(?:#{1,6}\s|【|```)/.test(cur.trim())) break;
+          if (!lonePipeRe.test(cur) && cur.indexOf('|') < 0 && bodyBuf.length) {
+            var curPipes = (bodyBuf.join('\n').match(/\|/g) || []).length;
+            if (curPipes >= cols + 1 && lonePipeRe.test(bodyBuf[bodyBuf.length - 1] || '')) break;
+          }
+          bodyBuf.push(cur);
+          idx++;
+        }
+        var bodyRows = packCells(bodyBuf, cols);
+        for (var b = 0; b < bodyRows.length; b++) out.push(bodyRows[b]);
+        continue;
+      } else {
+        for (var r = 0; r < headBuf.length; r++) out.push(headBuf[r]);
+      }
+    }
+    out.push(lines[idx]);
+    idx++;
+  }
+  return out.join('\n');
+}
+
 function _balanceMarkdown(text) {
   text = String(text||'');
   if (!text) return '';
   // Unclosed ``` code fence → close it.
   if ((text.match(/```/g) || []).length % 2 === 1) text += "\n```";
+  text = _normalizeBrokenPipeTables(text);
   // Count emphasis markers OUTSIDE code spans/fences; close unbalanced pairs.
   var noCode = text.replace(/```[\s\S]*?```/g, "").replace(/`[^`\n]*`/g, "");
   ["~~", "**", "__"].forEach(function(sym) {

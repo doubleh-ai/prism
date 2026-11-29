@@ -114,6 +114,8 @@ from .preferences import router as preferences_router
 from .private_agent import (
     init_private_agent_db,
     intel_router,
+    is_wechat_ingest_path,
+    private_admin_router,
     private_router,
     run_personal_watchman_loop,
 )
@@ -320,7 +322,10 @@ class CSRFMiddleware(BaseHTTPMiddleware):
         if (
             request.method.upper() in ("POST", "PUT", "DELETE", "PATCH")
             and request.url.path not in self._EXEMPT_PATHS
-            and not (request.method.upper() == "POST" and is_worker_update_path(request.url.path))
+            and not (
+                request.method.upper() == "POST"
+                and (is_worker_update_path(request.url.path) or is_wechat_ingest_path(request.url.path))
+            )
         ):
             try:
                 verify_csrf(request)
@@ -557,7 +562,9 @@ async def api_ops_me(request: Request):
 @app.get("/api/admin/futures-ops")
 async def api_admin_futures_ops(request: Request):
     require_admin(request)
-    from . import futures_quant_provider, futures_workspace
+    from datetime import datetime as _dt
+
+    from . import futures, futures_auto_engine, futures_quant_provider, futures_workspace
 
     def _safe_scalar(db, sql: str, default=0):
         try:
@@ -566,42 +573,82 @@ async def api_admin_futures_ops(request: Request):
         except Exception:
             return default
 
+    def _to_unix_ts(val) -> int | None:
+        if val is None:
+            return None
+        if isinstance(val, (int, float)):
+            return int(val)
+        try:
+            return int(_dt.fromisoformat(str(val)).timestamp())
+        except Exception:
+            return None
+
+    histories = {s: futures.series_history(s) for s in futures_workspace.UNIVERSE}
+    bars_symbols = 0
+    bar_dates: list[str] = []
+    for sym in futures_workspace.UNIVERSE:
+        bars = histories.get(sym)
+        if bars:
+            bars_symbols += 1
+            if bars[-1].get("date"):
+                bar_dates.append(str(bars[-1]["date"]))
+        else:
+            ov_mkt = (futures_workspace._overview.get(sym) or {}).get("market") or {}
+            if ov_mkt.get("status") == "collected":
+                bars_symbols += 1
+                if ov_mkt.get("data_as_of"):
+                    bar_dates.append(str(ov_mkt["data_as_of"]))
+
+    latest_bar_date = max(bar_dates) if bar_dates else None
+    basis_dates = dict(futures_workspace._overview_basis_dates or {})
+    spot_symbols = len(basis_dates)
+    latest_spot_date = max(basis_dates.values()) if basis_dates else None
+    inv_symbols = len(futures_workspace._overview_inventory_symbols or set())
+
     with get_db() as db:
-        bars_symbols = _safe_scalar(db, "SELECT COUNT(DISTINCT symbol) FROM futures_daily_bars", 0)
-        latest_bar_date = _safe_scalar(db, "SELECT MAX(date) FROM futures_daily_bars", None)
-        spot_symbols = _safe_scalar(db, "SELECT COUNT(DISTINCT symbol) FROM futures_spot_snapshots", 0)
-        latest_spot_date = _safe_scalar(db, "SELECT MAX(data_as_of) FROM futures_spot_snapshots", None)
-        inv_symbols = _safe_scalar(db, "SELECT COUNT(DISTINCT symbol) FROM futures_inventory_snapshots", 0)
         interp_total = _safe_scalar(db, "SELECT COUNT(*) FROM futures_auto_interpretations", 0)
-        interp_ready = _safe_scalar(
-            db, "SELECT COUNT(*) FROM futures_auto_interpretations WHERE status='ready'", 0
+        interp_ready = _safe_scalar(db, "SELECT COUNT(DISTINCT symbol) FROM futures_auto_interpretations", 0)
+        latest_interp_raw = _safe_scalar(db, "SELECT MAX(created_at) FROM futures_auto_interpretations", None)
+        fut_j_total = _safe_scalar(
+            db, "SELECT COUNT(*) FROM futures_research_journal WHERE saved_at IS NOT NULL", 0
         )
-        interp_running = _safe_scalar(
-            db, "SELECT COUNT(*) FROM futures_auto_interpretations WHERE status='running'", 0
+        jm_j_total = _safe_scalar(
+            db, "SELECT COUNT(*) FROM jm_research_journal WHERE saved_at IS NOT NULL", 0
         )
-        latest_interp_at = _safe_scalar(db, "SELECT MAX(updated_at) FROM futures_auto_interpretations", None)
-        journal_total = _safe_scalar(db, "SELECT COUNT(*) FROM futures_journal_entries", 0)
-        journal_reconciled = _safe_scalar(db, "SELECT COUNT(*) FROM futures_auto_reconcile_log", 0)
+        fut_j_rec = _safe_scalar(
+            db,
+            "SELECT COUNT(*) FROM futures_research_journal WHERE saved_at IS NOT NULL AND review_json IS NOT NULL",
+            0,
+        )
+        jm_j_rec = _safe_scalar(
+            db,
+            "SELECT COUNT(*) FROM jm_research_journal WHERE saved_at IS NOT NULL AND review_json IS NOT NULL",
+            0,
+        )
+
+    journal_total = int(fut_j_total or 0) + int(jm_j_total or 0)
+    journal_reconciled = int(fut_j_rec or 0) + int(jm_j_rec or 0)
 
     return {
         "universe_size": len(futures_workspace.UNIVERSE),
-        "bars_symbols": int(bars_symbols or 0),
+        "bars_symbols": bars_symbols,
         "latest_bar_date": latest_bar_date,
-        "spot_symbols": int(spot_symbols or 0),
+        "spot_symbols": spot_symbols,
         "latest_spot_date": latest_spot_date,
-        "inventory_symbols": int(inv_symbols or 0),
+        "inventory_symbols": inv_symbols,
         "auto_interpretations": {
             "total": int(interp_total or 0),
             "ready": int(interp_ready or 0),
-            "running": int(interp_running or 0),
-            "latest_updated_at": latest_interp_at,
+            "running": futures_auto_engine.active_preinterpret_count(),
+            "latest_updated_at": _to_unix_ts(latest_interp_raw),
         },
         "journal_tracking": {
-            "total": int(journal_total or 0),
-            "reconciled": int(journal_reconciled or 0),
-            "pending": max(0, int(journal_total or 0) - int(journal_reconciled or 0)),
+            "total": journal_total,
+            "reconciled": journal_reconciled,
+            "pending": max(0, journal_total - journal_reconciled),
         },
         "quant_provider_configured": bool(futures_quant_provider.configured()),
+        "refreshing": bool(futures_workspace._refreshing),
         "schedule_note": "后台每 30 分钟巡检行情异动、预热解读并自动对账到期情景",
     }
 
@@ -912,6 +959,7 @@ async def api_chat_cancel(request: Request):
 app.include_router(market_router)
 app.include_router(intel_router)
 app.include_router(private_router)
+app.include_router(private_admin_router)
 app.include_router(native_agent_router)
 app.include_router(capabilities_router)
 app.include_router(feedback_monitor.router)

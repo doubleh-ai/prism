@@ -24,8 +24,8 @@ class TestCopilotAndPersonaStaticContract:
         assert 'id="feedbackDialog"' not in html
         assert 'data-mode="analysis"' not in html
         assert 'data-mode="industry"' not in html
-        assert "copilot.css?v=170" in html
-        assert "app.copilot.js?v=170" in html
+        assert "copilot.css?v=185" in html
+        assert "app.copilot.js?v=185" in html
         assert "_currentPageContext" in copilot_js
         assert "_autoAdaptCopilotWidth" in copilot_js
         assert "openLatestInReader" in copilot_js
@@ -39,17 +39,21 @@ class TestCopilotAndPersonaStaticContract:
     def test_futures_template_mounts_unified_rail_and_copilot(self):
         futures_html = Path("templates/futures.html").read_text(encoding="utf-8")
         futures_copilot = Path("static/js/futures-copilot.js").read_text(encoding="utf-8")
+        copilot_css = Path("static/css/copilot.css").read_text(encoding="utf-8")
 
         assert 'class="icon-rail"' in futures_html
         assert 'id="futuresRailCollapseBtn"' in futures_html
         assert 'id="futuresMenuPersonaBtn"' in futures_html
         assert 'href="/prism?mode=radar"' in futures_html
-        assert "futures-copilot.js?v=170" in futures_html
+        assert "futures-copilot.js?v=185" in futures_html
         assert "PrismFuturesCopilot" in futures_copilot
         assert "futuresPersonaDialog" in futures_copilot
         assert "futuresReaderDialog" in futures_copilot
+        assert "futuresSpeedToggle" in futures_copilot
         assert "/api/agent/chat/stream" in futures_copilot
         assert "page_context" in futures_copilot
+        assert "width: 100% !important;" in copilot_css
+        assert "resize: none !important;" in copilot_css
 
 
 class TestSmartScroll:
@@ -161,7 +165,7 @@ class TestServiceWorkerCachePolicy:
 
     def test_sw_uses_network_first_for_navigation(self):
         sw = Path("static/sw.js").read_text(encoding="utf-8")
-        assert "prism-workbench-v170" in sw
+        assert "prism-workbench-v185" in sw
         assert "ev.request.mode === 'navigate'" in sw
         assert "cache: 'no-store'" in sw
         assert "client.navigate(client.url)" not in sw
@@ -181,7 +185,7 @@ def test_indicator_overlay_reuses_current_chart_kline():
     market_js = Path("static/js/app.market.js").read_text(encoding="utf-8")
     sw = Path("static/sw.js").read_text(encoding="utf-8")
 
-    assert "app.indicator-chart.js?v=170" in template
+    assert "app.indicator-chart.js?v=185" in template
     assert "app.indicator-chart.js" in sw
     assert "payload.kline" in js
     assert "this._lastKline.slice(-200)" in js
@@ -204,7 +208,7 @@ def test_stock_chain_anchor_folded_into_market_cockpit():
     """Actionable industry & commodity-futures anchors live directly inside single-stock view."""
     market = Path("static/js/app.market.js").read_text(encoding="utf-8")
     assert "_renderStockIndustryAnchor" in market
-    assert "/api/industry/graph?ticker=" in market
+    assert "/api/industry/stock-radar/" in market
     assert "产业链与商品锚" in market
     assert "_showMarketEmpty" in market
 
@@ -214,7 +218,7 @@ def test_client_diagnostics_static_contract():
     diagnostics = Path("static/js/app.diagnostics.js").read_text(encoding="utf-8")
     sw = Path("static/sw.js").read_text(encoding="utf-8")
 
-    assert "app.diagnostics.js?v=170" in template
+    assert "app.diagnostics.js?v=185" in template
     assert "render_object_artifact" in diagnostics
     assert "chart_blank" in diagnostics
     assert "/api/diagnostics/client" in diagnostics
@@ -239,8 +243,8 @@ def test_login_and_app_share_release_cache_version():
     login = Path("templates/login.html").read_text(encoding="utf-8")
     app = Path("templates/app.html").read_text(encoding="utf-8")
 
-    assert "app.css?v=170" in login
-    assert "app.css?v=170" in app
+    assert "app.css?v=185" in login
+    assert "app.css?v=185" in app
 
 
 def test_market_sidebar_search_discards_stale_responses():
@@ -282,7 +286,7 @@ def test_full_market_screener_workbench_static_contract():
     assert 'id="marketScanResults"' in html
     assert 'id="marketScanHistory"' in html
     assert 'id="indicatorPreview"' in html
-    assert "app.screener.js?v=170" in html
+    assert "app.screener.js?v=185" in html
     assert '"/api/indicators/" + encodeURIComponent(id) + "/scan-jobs"' in screener
     assert '"/api/indicators/universe/summary?markets="' in screener
     assert "_scheduleScanPoll" in screener
@@ -335,14 +339,15 @@ def test_kline_periods_and_a_share_color_semantics_static_contract():
     chart = Path("static/js/app.indicator-chart.js").read_text(encoding="utf-8")
     css = Path("static/css/app.css").read_text(encoding="utf-8")
 
-    assert "_klinePeriodLimits: {'1d':120, '1w':104, '1m':60}" in market
+    assert "_klinePeriodLimits: {'60m':80, '1d':120, '1w':104, '1m':60}" in market
     assert "'1d': [[60,'3月'],[120,'半年'],[250,'1年'],[500,'全部']]" in market
     assert "'1w': [[26,'半年'],[52,'1年'],[104,'2年'],[260,'5年']]" in market
     assert "'1m': [[12,'1年'],[24,'2年'],[60,'5年'],[120,'10年']]" in market
     assert "rise:'#d6332f'" in market
     assert "fall:'#1f9d83'" in market
-    assert "color: P.rise, color0: P.fall" in chart
-    assert "closes[i] >= +kline[i].open ? P.rise : P.fall" in chart
+    assert "borderColor: P.rise" in chart
+    assert "color0: P.fall" in chart
+    assert "isUp ? P.rise" in chart
     assert ".quote-chip--up .quote-chip__pct{color:#cf222e" in css
     assert ".quote-chip--down .quote-chip__pct{color:#1a7f37" in css
     assert ".watchlist-item__pct--up{color:#cf222e" in css

@@ -178,6 +178,16 @@
     return fetch(url, opts);
   }
 
+  function setFuturesSpeedMode(mode) {
+    var next = mode === 'deep' ? 'deep' : 'compact';
+    state.pageContext.response_mode = next;
+    var wrap = document.getElementById('futuresSpeedToggle');
+    if (!wrap) return;
+    wrap.querySelectorAll('[data-fcp-speed]').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-fcp-speed') === next);
+    });
+  }
+
   function syncBodyLayout() {
     var shell = document.getElementById('futuresCopilotShell');
     var launcher = document.getElementById('futuresCopilotLauncher');
@@ -301,7 +311,7 @@
       btn.onclick = function () {
         var st = starters[idx];
         if (!st) return;
-        state.pageContext.response_mode = st.mode || 'compact';
+        setFuturesSpeedMode(st.mode || 'compact');
         if (!state.model) {
           var inp = document.getElementById('futuresCopilotInput');
           if (inp) { inp.value = st.prompt; inp.focus(); }
@@ -660,7 +670,7 @@
         '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span>' +
           '<span class="msg-card__acts"><span class="fcp-read-btn" title="居中宽屏沉浸阅读">⤢ 精读</span></span>' +
         '</div>' +
-        '<div class="bubble"><div class="fcp-tools-slot"></div><div class="fcp-prose-slot"><span class="muted">正在调取期货与产业链实证数据…</span></div></div>' +
+        '<div class="bubble"><div class="fcp-tools-slot"></div><div class="fcp-prose-slot"><div class="research-progress" role="status"><span class="rp-orbit" aria-hidden="true"></span><span class="rp-text">正在调取期货与产业链实证数据…</span></div></div></div>' +
       '</div></div>';
     var readBtn = row.querySelector('.fcp-read-btn');
     if (readBtn) {
@@ -719,7 +729,10 @@
       if (fallbackCard) fallbackCard.querySelector('.fcp-prose-slot').textContent = '当前尚未配置可用研究模型，请先检查模型路由。';
       return;
     }
-    if (input && overrideText == null) input.value = '';
+    if (input && overrideText == null) {
+      input.value = '';
+      input.style.height = '';
+    }
     state.lastQuestion = question;
     appendUserBubble(question);
     var cardRow = appendAssistantCard(question);
@@ -764,11 +777,14 @@
       function updateToolsFold(running) {
         if (!toolNames.length || !toolsSlot) return;
         var wasOpen = !!(toolsSlot.querySelector('details') && toolsSlot.querySelector('details').open);
-        var lead = running ? ('正在调用：' + toolNames[toolNames.length - 1]) : ('平台能力调用 · ' + toolNames.length + ' 项');
+        var lead = running ? ('正在调取：' + toolNames[toolNames.length - 1] + ' (' + toolNames.length + ')') : ('已调取实证数据 · ' + toolNames.length + ' 项');
         var preview = !running ? toolNames.slice(0, 3).join(' · ') : '';
+        if (toolsSlot.style && toolsSlot.style.setProperty) {
+          toolsSlot.style.setProperty('--stream-delay', '-' + (Date.now() % 2400) + 'ms');
+        }
         toolsSlot.innerHTML =
-          '<details class="platform-call-fold' + (running ? ' is-running' : '') + '"' + (wasOpen ? ' open' : '') + '>' +
-            '<summary><span class="platform-call-fold__lead">' + esc(lead) + '</span>' +
+          '<details class="platform-call-fold' + (running ? ' is-running' : ' is-settled') + '"' + (wasOpen ? ' open' : '') + '>' +
+            '<summary><span class="pcf-indicator" aria-hidden="true"></span><span class="platform-call-fold__lead">' + esc(lead) + '</span>' +
               (preview ? '<span class="platform-call-fold__preview">' + esc(preview) + '</span>' : '') +
               '<span class="platform-call-fold__toggle">明细</span></summary>' +
             '<div class="platform-call-fold__body">' +
@@ -993,6 +1009,10 @@
           '<textarea id="futuresCopilotInput" rows="2" placeholder="输入当前品种问题，如：目前基差结构适合正套还是单边？"></textarea>' +
           '<div class="composer-bar">' +
             '<div class="composer-bar__left">' +
+              '<div class="copilot-speed-toggle" id="futuresSpeedToggle" role="group" aria-label="响应速度模式">' +
+                '<button type="button" class="speed-opt active" data-fcp-speed="compact" title="敏捷随行：快速直出核心结论">敏捷</button>' +
+                '<button type="button" class="speed-opt" data-fcp-speed="deep" title="深度研报：全链条数据核验推演">深度</button>' +
+              '</div>' +
               '<select id="futuresCopilotModel" hidden></select>' +
             '</div>' +
             '<div class="composer-bar__right">' +
@@ -1078,6 +1098,16 @@
       else sendPrompt();
     };
     var inp = document.getElementById('futuresCopilotInput');
+    var speedWrap = document.getElementById('futuresSpeedToggle');
+    if (speedWrap) {
+      speedWrap.querySelectorAll('[data-fcp-speed]').forEach(function (b) {
+        b.onclick = function () { setFuturesSpeedMode(b.getAttribute('data-fcp-speed') || 'compact'); };
+      });
+    }
+    inp.addEventListener('input', function () {
+      inp.style.height = 'auto';
+      inp.style.height = Math.min(168, Math.max(44, inp.scrollHeight)) + 'px';
+    });
     inp.addEventListener('keydown', function (ev) {
       if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
         ev.preventDefault();
@@ -1119,6 +1149,9 @@
     },
     setModel: function (mid) {
       if (mid) state.model = mid;
+    },
+    refreshMemory: function () {
+      renderFuturesWelcome();
     }
   };
 

@@ -315,3 +315,172 @@ def test_agent_cross_user_privacy_and_anti_exfiltration_guards(monkeypatch, tmp_
             mgr._pool.shutdown(wait=True, cancel_futures=False)
 
     asyncio.run(_run_bob_agent_checks())
+
+
+def test_nist_aes256_and_dual_track_wechat_ingest(monkeypatch, tmp_path):
+    """Verify FIPS-197 AES-256 vector, WeChat noise cleaner, personal webhook, and WeCom encrypted callback."""
+    import base64
+
+    from server import database, private_agent
+    from server.auth import hash_password
+    from server.main import app
+
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "test_wx_ingest.db")
+    database.reset_connection()
+    database.init_db()
+    private_agent.init_private_agent_db()
+
+    # 1. Official NIST FIPS-197 Appendix C.3 AES-256 single-block vector check
+    nist_key = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+    nist_plain = bytes.fromhex("00112233445566778899aabbccddeeff")
+    nist_expected = bytes.fromhex("8ea2b7ca516745bfeafc49904b496089")
+    zero_iv = b"\x00" * 16
+    enc_blk = private_agent._aes256_cbc_encrypt(nist_plain, nist_key, zero_iv)
+    assert enc_blk == nist_expected
+    assert private_agent._aes256_cbc_decrypt(enc_blk, nist_key, zero_iv) == nist_plain
+
+    # 2. WeChat multi-select noise cleaner + #私 / #实名 directive parser
+    noisy_wx = (
+        "群友老张 14:22\n"
+        "[合并转发的聊天记录]\n"
+        "「王总：听说光模块Q4加单超预期，工业富联601138可盯回踩。」\n"
+        "- - - - - - - - - - - - - - -\n"
+        "李四 2026/11/28 14:25:09\n"
+        "@所有人 空仓等5日线企稳低吸，底仓继续拿住。"
+    )
+    d_default = private_agent.parse_wechat_ingest_directives(noisy_wx)
+    assert d_default["visibility"] == "circle"
+    assert d_default["anonymous"] is True
+    assert "群友老张" not in d_default["text"]
+    assert "李四" not in d_default["text"]
+    assert "王总：" not in d_default["text"]
+    assert "[合并转发的聊天记录]" not in d_default["text"]
+    assert "601138" in d_default["text"]
+
+    d_priv = private_agent.parse_wechat_ingest_directives("#私 #30天 内部跟踪：688981下周有产线调研")
+    assert d_priv["visibility"] == "private"
+    assert d_priv["anonymous"] is False
+    assert d_priv["ttl_days"] == 30
+    assert "#私" not in d_priv["text"] and "#30天" not in d_priv["text"]
+
+    # 3. End-to-end Personal Webhook & WeCom Encrypted Callback over HTTP (no cookies, no CSRF header)
+    monkeypatch.setattr(private_agent, "fetch_fast_quotes", lambda _codes: {})
+    database.create_user("wx_alice", hash_password("AlicePass123!"))
+    database.create_user("wx_bob", hash_password("BobPass123!"))
+
+    alice_cfg = private_agent._ensure_user_wechat_ingest("wx_alice")
+    assert alice_cfg["default_mode"] == "circle_anon"
+    ingest_key = alice_cfg["ingest_key"]
+
+    client = TestClient(app)
+    if True:
+        # 3a. Cookie-less POST (like iOS Shortcuts) defaults to Circle Anonymous
+        r1 = client.post(
+            f"/api/intel/ingest/{ingest_key}",
+            json={"text": "老王 09:41\n算力服务器上游PCB订单饱满，601138空仓逢低分批关注"},
+        )
+        assert r1.status_code == 200, r1.text
+        body1 = r1.json()
+        assert body1["mode"] == "circle_anon"
+        assert body1["item"]["visibility"] == "circle"
+        assert body1["item"]["anonymous"] is True
+        assert body1["item"]["source_channel"] == "wechat_webhook"
+        assert "老王" not in body1["item"]["raw_text"]
+
+        # Bob sees it as anonymous circle item, never seeing wx_alice
+        bob_vis = private_agent.list_visible_intel("wx_bob", scope="active")
+        assert len(bob_vis["items"]) == 1
+        assert bob_vis["items"][0]["display_author"] == "匿名圈友"
+
+        # 3b. Adding #私 stores strictly in wx_alice's private vault (invisible to wx_bob!)
+        r2 = client.post(
+            f"/api/intel/ingest/{ingest_key}",
+            content="#私 个人备忘：明早如果高开超5%先减三成底仓".encode(),
+            headers={"Content-Type": "text/plain; charset=utf-8"},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["item"]["visibility"] == "private"
+        bob_vis_after = private_agent.list_visible_intel("wx_bob", scope="active")
+        assert len(bob_vis_after["items"]) == 1
+
+        # 3c. Official Enterprise WeChat (WeCom) encrypted GET echostr + POST XML callback + passive encrypted XML reply
+        aes_raw = bytes(range(32))
+        aes_b64 = base64.b64encode(aes_raw).decode("ascii").rstrip("=")
+        corp_id = "ww_prism_test_corp"
+        cb_sec = "wecom_cb_verify_98765"
+        with database.get_db() as db:
+            db.execute(
+                """
+                INSERT INTO wecom_callback_settings(id, enabled, corp_id, callback_secret, encoding_aes_key, updated_at)
+                VALUES (1, 1, ?, ?, ?, 1700000000)
+                """,
+                [corp_id, cb_sec, aes_b64],
+            )
+            db.execute(
+                "UPDATE user_wechat_ingest SET wecom_userid=? WHERE username=?",
+                ["ZhangSanWx", "wx_alice"],
+            )
+
+        crypt = private_agent.WeComMsgCrypt(corp_id, cb_sec, aes_b64)
+        enc_echo = crypt._encrypt_payload(b"hello_wecom_handshake")
+        echo_sig = crypt.signature("1700000100", "nonce123", enc_echo)
+        r_echo = client.get(
+            "/api/intel/ingest/wecom",
+            params={
+                "msg_signature": echo_sig,
+                "timestamp": "1700000100",
+                "nonce": "nonce123",
+                "echostr": enc_echo,
+            },
+        )
+        assert r_echo.status_code == 200
+        assert r_echo.text == "hello_wecom_handshake"
+
+        # Reject XXE payloads
+        r_xxe = client.post(
+            "/api/intel/ingest/wecom?msg_signature=bad&timestamp=1&nonce=2",
+            content=b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><xml/>',
+        )
+        assert r_xxe.status_code == 403
+
+        # Valid WeCom encrypted text forward from ZhangSanWx
+        inner_msg = (
+            "<xml>"
+            f"<ToUserName><![CDATA[{corp_id}]]></ToUserName>"
+            "<FromUserName><![CDATA[ZhangSanWx]]></FromUserName>"
+            "<CreateTime>1700000200</CreateTime>"
+            "<MsgType><![CDATA[text]]></MsgType>"
+            "<Content><![CDATA[陈总 10:15\n[聊天记录]\n沪金回调到支撑位附近，底仓可继续持有观察今晚美债收益率。]]></Content>"
+            "<MsgId>998877665544</MsgId>"
+            "</xml>"
+        ).encode()
+        enc_post = crypt._encrypt_payload(inner_msg)
+        post_sig = crypt.signature("1700000200", "nonce456", enc_post)
+        outer_xml = f"<xml><ToUserName><![CDATA[{corp_id}]]></ToUserName><Encrypt><![CDATA[{enc_post}]]></Encrypt></xml>"
+        r_wx = client.post(
+            "/api/intel/ingest/wecom",
+            params={"msg_signature": post_sig, "timestamp": "1700000200", "nonce": "nonce456"},
+            content=outer_xml.encode("utf-8"),
+            headers={"Content-Type": "application/xml"},
+        )
+        assert r_wx.status_code == 200, r_wx.text
+        # Decrypt passive reply XML using the same WeComMsgCrypt to confirm WeChat receives valid reply!
+        import xml.etree.ElementTree as ET
+
+        rep_root = ET.fromstring(r_wx.text)
+        rep_sig = rep_root.findtext("MsgSignature") or ""
+        rep_ts = rep_root.findtext("TimeStamp") or ""
+        rep_nc = rep_root.findtext("Nonce") or ""
+        rep_fields = crypt.decrypt_xml(rep_sig, rep_ts, rep_nc, r_wx.content)
+        assert rep_fields["ToUserName"] == "ZhangSanWx"
+        assert "已入库 [圈内共享·匿名]" in rep_fields["Content"]
+
+        # Duplicate MsgId retry from WeCom does not insert twice
+        r_dup = client.post(
+            "/api/intel/ingest/wecom",
+            params={"msg_signature": post_sig, "timestamp": "1700000200", "nonce": "nonce456"},
+            content=outer_xml.encode("utf-8"),
+            headers={"Content-Type": "application/xml"},
+        )
+        assert r_dup.status_code == 200
+        assert r_dup.text == "success"

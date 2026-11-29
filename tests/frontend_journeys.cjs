@@ -182,5 +182,28 @@ async function marketOverviewCockpitAndJournalVaultRenderSafely() {
   const journalHtml=doc.getElementById('journalVaultPanel').innerHTML;
   assert.match(journalHtml,/累计记录判断/);assert(!journalHtml.includes('<img'));assert(journalHtml.includes('&lt;img'));
 }
+async function switchedConversationCoalescesFragmentedTableChunks() {
+  const {app,doc}=env();
+  app.convId='conv-table';
+  const savedPayload=JSON.stringify({
+    text:'【“到底”的三个检验条件】\n\n| 检验项 | 当前状态（2026-11-27收盘） | 尚未满足的部分 |\n|---|---|---|\n| 价格结构 | 由3878点反弹到4063点，+4.8%，仍在60日均线下方 | 需要回踩不破3950点后再创新高 |\n',
+    chunks:[
+      {t:'research',research:{as_of:1795849000,run_id:'r1'}},
+      {t:'text',c:'【“到底”的三个检验条件】\n\n| '},
+      {t:'text',c:'检验项 '},
+      {t:'text',c:'| 当前状态（2026-11-27收盘） | 尚未满足的部分 |\n'},
+      {t:'text',c:'|---|---|---|\n| 价格结构 | 由3878点反弹到4063点，'},
+      {t:'ref',title:'沪深300行情',url:'https://finance.sina.com.cn/realstock/',source_kind:'platform_market'},
+      {t:'text',c:'+4.8%，仍在60日均线下方 | 需要回踩不破3950点后再创新高 |\n'}
+    ]
+  });
+  app.msgs=[{role:'user',content:'现在算到底了吗？'},{role:'assistant',content:savedPayload}];
+  app.renderAll();
+  const html=doc.getElementById('msgList').innerHTML;
+  assert(html.includes('<table>'), 'fragmented text chunks must coalesce into a real HTML <table> on conversation switch');
+  assert(html.includes('<th>检验项</th>'));
+  assert(html.includes('需要回踩不破3950点后再创新高'));
+  assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
+}
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

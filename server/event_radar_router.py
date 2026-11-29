@@ -207,6 +207,7 @@ class RadarAiTestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     model: str | None = Field(default=None, max_length=80)
     api_key: str | None = Field(default=None, max_length=2048)
+    use_google_search: bool | None = None
 
 
 @admin_router.post("/ai/test")
@@ -237,16 +238,22 @@ async def ops_test_gemini_connection(request: Request, body: RadarAiTestRequest 
     if not event_radar._reserve_daily_gemini_call(owner, daily_lim):
         raise HTTPException(429, "已达今日自动推演熔断上限，可在上方调高每日上限后再试")
 
+    use_gs = (
+        body.use_google_search
+        if (body and body.use_google_search is not None)
+        else (bool(row["use_google_search"]) if row else True)
+    )
     ok, text_out, sources = await run_in_threadpool(
         event_radar.call_gemini_grounded,
         api_key=test_key,
         model=test_model,
         prompt="请用一句话简述今天全球金融市场最受关注的一条宏观或科技动态（35字内简体中文）。",
-        use_google_search=bool(row["use_google_search"]) if row else True,
-        timeout=20.0,
+        use_google_search=use_gs,
+        timeout=12.0,
+        call_kind="test",
     )
     if not ok:
-        # Refund daily circuit-breaker slot on HTTP config/model 4xx failure so testing models doesn't lock out
+        # Refund daily circuit-breaker slot on HTTP config/model/timeout failure so testing models doesn't lock out
         with get_db() as db:
             db.execute(
                 "UPDATE radar_ai_daily_usage SET calls_used = MAX(0, calls_used - 1) WHERE day=? AND username=?",
@@ -256,9 +263,19 @@ async def ops_test_gemini_connection(request: Request, body: RadarAiTestRequest 
         owner, text_out[:80] if not ok else f"test_ok ({test_model}, sources={len(sources)})"
     )
     if not ok:
+        if text_out.startswith("gemini_timeout:"):
+            raise HTTPException(
+                504,
+                f"请求 Google Gemini ({test_model}) 超过 12 秒未响应（{text_out}）：可能是当前服务器直连 Google 接口受阻，或 Search 联网检索繁忙；可先取消勾选「Google Search 实时联网」重测，或点「↻ 拉取 Google 最新模型」核对可用模型。",
+            )
+        if "model_not_found" in text_out:
+            raise HTTPException(
+                502,
+                f"当前密钥下未找到模型 {test_model}（{text_out}）。请先点击「↻ 拉取 Google 最新模型」同步您密钥真实支持的模型列表后再选。",
+            )
         raise HTTPException(
             502,
-            f"模型 {test_model} 连通未通过（{text_out}）。若使用 AQ. 开头的 Google Cloud Express Key，推荐选择 gemini-2.5-flash 或 gemini-2.5-pro",
+            f"模型 {test_model} 连通未通过（{text_out}）。建议点击「↻ 拉取 Google 最新模型」选择该 Key 支持的 Flash 模型重试。",
         )
     return {
         "ok": True,

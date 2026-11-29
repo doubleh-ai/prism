@@ -29,7 +29,9 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
-from . import public_network
+import httpx
+
+from . import config, public_network
 from .database import get_db
 from .work_lifecycle import LifecycleError, Manager
 
@@ -764,20 +766,18 @@ def _fetch_dynamic_stock_quotes(codes: list[str]) -> dict[str, dict[str, object]
 def _lookup_futures_bar_quote(
     sym: str, base_by_sym: dict[str, dict[str, object]]
 ) -> dict[str, object] | None:
-    """Resolve latest futures price & change_pct from base tape or local SQLite daily bars."""
+    """Resolve latest futures price & change_pct from base tape or cached continuous daily series."""
     s0 = f"{sym}0"
     if s0 in base_by_sym:
         b = base_by_sym[s0]
         return {"price": b["price"], "change_pct": b["change_pct"]}
     try:
-        with get_db() as db:
-            rows = db.execute(
-                "SELECT close, settle FROM futures_daily_bars WHERE symbol=? ORDER BY date DESC LIMIT 2",
-                [sym],
-            ).fetchall()
-        if len(rows) >= 2:
-            cur_c = float(rows[0]["close"] or 0)
-            prev_ref = float(rows[1]["settle"] or rows[1]["close"] or 0)
+        from . import futures
+
+        bars = futures.series_history(sym.upper())
+        if bars and len(bars) >= 2:
+            cur_c = float(bars[-1].get("close") or 0)
+            prev_ref = float(bars[-2].get("close") or 0)
             if cur_c > 0 and prev_ref > 0:
                 return {
                     "price": round(cur_c, 2),
@@ -1688,10 +1688,15 @@ def discover_gemini_models(username: str = SYSTEM_OWNER) -> list[dict[str, objec
     init_event_radar_db()
     with get_db() as db:
         row = db.execute("SELECT api_key FROM user_radar_ai_config WHERE username=?", [username]).fetchone()
-    if not row or not row["api_key"]:
+    eff_key = str(row["api_key"]).strip() if (row and row["api_key"]) else ""
+    if not eff_key and username == SYSTEM_OWNER:
+        cfg_key = (config.GEMINI_API_KEY or "").strip()
+        if cfg_key and cfg_key != "synthetic-isolated-test":
+            eff_key = cfg_key
+    if not eff_key:
         raise ValueError("gemini_key_missing")
 
-    headers = {"x-goog-api-key": row["api_key"], "Accept": "application/json"}
+    headers = {"x-goog-api-key": eff_key, "Accept": "application/json"}
     try:
         with public_network.sync_client(timeout=10.0) as client:
             resp = client.get(
@@ -1769,6 +1774,12 @@ def discover_gemini_models(username: str = SYSTEM_OWNER) -> list[dict[str, objec
                    VALUES (?,?,?,?,?,?,?)""",
                 discovered,
             )
+        try:
+            from . import billing_ops
+
+            billing_ops.sync_ops_provider_credentials()
+        except Exception:
+            pass
     return _list_available_gemini_models()
 
 
@@ -1790,10 +1801,15 @@ def get_user_ai_config(username: str) -> dict[str, object]:
     models_detail = _list_available_gemini_models()
     model_ids = [str(m["id"]) for m in models_detail]
     billing = _compute_gemini_billing(username, row)
+    fallback_key = ""
+    if username == SYSTEM_OWNER:
+        cfg_k = (config.GEMINI_API_KEY or "").strip()
+        if cfg_k and cfg_k != "synthetic-isolated-test":
+            fallback_key = cfg_k
     if not row:
         return {
-            "has_key": False,
-            "masked_key": "",
+            "has_key": bool(fallback_key),
+            "masked_key": _mask_secret(fallback_key) if fallback_key else "",
             "model": "gemini-3.5-flash-lite",
             "available_models": model_ids,
             "models_detail": models_detail,
@@ -1813,9 +1829,10 @@ def get_user_ai_config(username: str) -> dict[str, object]:
     cur_model = str(row["model"] or "gemini-2.5-flash")
     if cur_model not in model_ids:
         model_ids.insert(0, cur_model)
+    eff_key = str(row["api_key"] or "") or fallback_key
     return {
-        "has_key": bool(row["api_key"]),
-        "masked_key": _mask_secret(row["api_key"]),
+        "has_key": bool(eff_key),
+        "masked_key": _mask_secret(eff_key),
         "model": cur_model,
         "available_models": model_ids,
         "models_detail": models_detail,
@@ -1942,6 +1959,24 @@ def save_user_ai_config(
                 time.time(),
             ],
         )
+    if username == SYSTEM_OWNER and clean_key:
+        try:
+            from . import billing_ops
+
+            billing_ops.init_billing_ops_db()
+            with get_db() as db:
+                cur_slot = db.execute(
+                    "SELECT api_key FROM ops_provider_credentials WHERE slot='gemini'"
+                ).fetchone()
+                if not cur_slot:
+                    db.execute(
+                        "INSERT INTO ops_provider_credentials(slot, api_key, model_override, updated_at) "
+                        "VALUES ('gemini', ?, '', ?)",
+                        [clean_key, time.time()],
+                    )
+            billing_ops.sync_ops_provider_credentials()
+        except Exception:
+            pass
     return get_user_ai_config(username)
 
 
@@ -2046,41 +2081,83 @@ def call_gemini_grounded(
         "x-goog-api-key": api_key,
     }
 
-    def _build_body(with_search: bool) -> dict[str, object]:
+    def _build_body(with_search: bool, *, fast_no_think: bool = False) -> dict[str, object]:
+        max_out = 256 if call_kind == "test" else (2400 if call_kind == "deep_chain" else 1200)
+        gen_cfg: dict[str, object] = {
+            "temperature": 0.2,
+            "maxOutputTokens": max_out,
+        }
+        if fast_no_think:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
         body: dict[str, object] = {
             "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": 1200,
-            },
+            "generationConfig": gen_cfg,
         }
         if with_search:
             body["tools"] = [{"google_search": {}}]
         return body
 
     search_downgraded = False
+    use_fast_probe = call_kind == "test" and "flash" in clean_model.lower()
+    deadline = time.monotonic() + max(4.0, float(timeout))
+
+    def _remaining_timeout() -> httpx.Timeout:
+        rem = max(1.5, deadline - time.monotonic())
+        return httpx.Timeout(rem, connect=min(5.0, rem))
+
     try:
-        with public_network.sync_client(timeout=timeout) as client:
-            resp = client.post(ai_studio_ep, json=_build_body(use_google_search), headers=headers)
-            if resp.status_code in {400, 429} and use_google_search:
-                alt_plain = client.post(ai_studio_ep, json=_build_body(False), headers=headers)
+        with public_network.sync_client(timeout=_remaining_timeout()) as client:
+            resp = client.post(
+                ai_studio_ep,
+                json=_build_body(use_google_search, fast_no_think=use_fast_probe),
+                headers=headers,
+                timeout=_remaining_timeout(),
+            )
+            if resp.status_code == 400 and use_fast_probe and (deadline - time.monotonic()) > 2.5:
+                resp = client.post(
+                    ai_studio_ep,
+                    json=_build_body(use_google_search, fast_no_think=False),
+                    headers=headers,
+                    timeout=_remaining_timeout(),
+                )
+            if resp.status_code in {400, 429} and use_google_search and (deadline - time.monotonic()) > 2.5:
+                alt_plain = client.post(
+                    ai_studio_ep,
+                    json=_build_body(False, fast_no_think=use_fast_probe),
+                    headers=headers,
+                    timeout=_remaining_timeout(),
+                )
                 if alt_plain.status_code == 200:
                     resp = alt_plain
                     search_downgraded = True
-            if resp.status_code in {401, 403} and api_key.startswith("AQ."):
-                alt_vx = client.post(vertex_express_ep, json=_build_body(use_google_search), headers=headers)
+            if (
+                resp.status_code in {400, 401, 403}
+                and api_key.startswith("AQ.")
+                and (deadline - time.monotonic()) > 2.5
+            ):
+                alt_vx = client.post(
+                    vertex_express_ep,
+                    json=_build_body(use_google_search, fast_no_think=use_fast_probe),
+                    headers=headers,
+                    timeout=_remaining_timeout(),
+                )
                 if alt_vx.status_code == 200:
                     resp = alt_vx
             if resp.status_code != 200:
                 detail_hint = ""
                 with contextlib.suppress(Exception):
                     err_msg = str(((resp.json() or {}).get("error") or {}).get("message") or "")
-                    if "no longer available" in err_msg:
+                    low_err = err_msg.lower()
+                    if "no longer available" in low_err:
                         detail_hint = ":model_retired_use_gemini_3_5_flash_lite"
-                    elif "high demand" in err_msg:
+                    elif "not found" in low_err or resp.status_code == 404:
+                        detail_hint = ":model_not_found_click_discover_models"
+                    elif "high demand" in low_err:
                         detail_hint = ":high_demand_switch_to_gemini_3_5_flash_lite"
                 return False, f"gemini_http_{resp.status_code}{detail_hint}", []
             data = resp.json()
+    except httpx.TimeoutException as exc:
+        return False, f"gemini_timeout:{type(exc).__name__}", []
     except Exception as exc:
         return False, f"gemini_error:{type(exc).__name__}", []
 
@@ -2089,9 +2166,14 @@ def call_gemini_grounded(
         return False, "gemini_empty_candidates", []
     cand = candidates[0] if isinstance(candidates[0], dict) else {}
     parts = ((cand.get("content") or {}).get("parts")) or []
-    text_out = "\n".join(
-        str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")
-    ).strip()
+    answer_parts = [
+        str(p.get("text") or "")
+        for p in parts
+        if isinstance(p, dict) and p.get("text") and not p.get("thought")
+    ]
+    if not answer_parts:
+        answer_parts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+    text_out = "\n".join(answer_parts).strip()
     if not text_out:
         return False, "gemini_empty_text", []
 

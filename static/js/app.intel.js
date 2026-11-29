@@ -63,7 +63,9 @@
     pulse: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l2.4-5 4.2 10 2.4-5H21"/></svg>',
     bell: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9"/><path d="M10 19a2 2 0 0 0 4 0"/></svg>',
     lock: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>',
-    nodes: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.5" cy="12" r="2.2"/><circle cx="17.5" cy="6.5" r="2.2"/><circle cx="17.5" cy="17.5" r="2.2"/><path d="M8.5 11l7-3.5M8.5 13l7 3.5"/></svg>'
+    nodes: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6.5" cy="12" r="2.2"/><circle cx="17.5" cy="6.5" r="2.2"/><circle cx="17.5" cy="17.5" r="2.2"/><path d="M8.5 11l7-3.5M8.5 13l7 3.5"/></svg>',
+    chat: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.7 8.7 0 0 1-3.8-.9L3 20.5l1.6-4.8A8.3 8.3 0 0 1 3 11.5a8.5 8.5 0 0 1 9-8.4 8.5 8.5 0 0 1 9 8.4z"/></svg>',
+    clip: '<svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="4" rx="1"/><path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/></svg>'
   };
   function ico(name) {
     return ICONS[name] || '';
@@ -81,12 +83,31 @@
     loading: false,
     submitting: false,
     draftVis: 'circle',
-    draftAnon: false,
-    draftTtl: ''
+    draftAnon: true,
+    draftTtl: '',
+    wxCfg: null
   };
 
-  var SAMPLE_CHATTER =
-    '现在是政策预期拉动的快速反弹，不适合一把重仓追涨。如果手里已有底仓、风险承受力高，可以小仓位分批加，优先选业绩兑现的主线龙头或者 ETF；空仓的不急着冲，等后面看量能能不能稳住、细则落地情况，再找回调机会；如果本身仓位已经很重，反而要留意冲高分化风险，适当降低仓位（供参考）。';
+  function cleanWechatClientText(raw) {
+    if (!raw) return '';
+    var s = String(raw).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    s = s.replace(/\[(?:合并转发的聊天记录|聊天记录|图片|表情|语音|视频|动画表情)\]/g, '');
+    s = s.replace(/@所有人\s*/g, '');
+    s = s.replace(/「[^\n：:「」]{1,16}[：:]\s*([^」]+)」/g, '$1');
+    var senderRe = /^[\u4e00-\u9fa5A-Za-z0-9_.\-()（）·]{1,20}\s+(?:\d{4}[\/-]\d{1,2}[\/-]\d{1,2}\s+|\d{1,2}-\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*$/;
+    var divRe = /^(?:-\s*){5,}$/;
+    var out = [];
+    s.split('\n').forEach(function (ln) {
+      var t = ln.trim();
+      if (!t) {
+        if (out.length && out[out.length - 1] !== '') out.push('');
+        return;
+      }
+      if (senderRe.test(t) || divRe.test(t)) return;
+      out.push(t);
+    });
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  }
 
   function renderIntelShell() {
     var root = document.getElementById('intelPanelInner');
@@ -98,12 +119,15 @@
             '<div class="intel-composer-hd">' +
               '<div>' +
                 '<h2>圈内情报与策略共享池</h2>' +
-                '<p>原封不动粘贴微信群消息、调研线索或盘中应对思路——系统自动提炼条件分支剧本、交叉核验实时盘口并设置保鲜期，随行 Agent 会自动结合你的私人仓位底牌对号入座。</p>' +
+                '<p>原封不动粘贴微信群消息、调研线索或盘中应对思路（支持微信多选记录自动脱敏去噪），系统自动提炼条件分支剧本并交叉核验实时盘口。</p>' +
               '</div>' +
-              '<button type="button" class="market-qc-btn-secondary" id="intelFillSampleBtn">填入示例体验</button>' +
+              '<div class="intel-hd-actions">' +
+                '<button type="button" class="market-qc-btn-secondary intel-nowrap-btn" id="intelPasteClipBtn" title="读取剪贴板并自动剥离微信转发昵称与时间戳">' + ico('clip') + '<span>粘贴剪贴板</span></button>' +
+                '<button type="button" class="market-qc-btn-secondary intel-nowrap-btn intel-wx-btn" id="intelWechatBtn">' + ico('chat') + '<span>微信传入</span></button>' +
+              '</div>' +
             '</div>' +
             '<form id="intelStudioForm">' +
-              '<textarea id="intelRawInput" class="intel-textarea" rows="3" maxlength="4000" placeholder="直接粘贴群聊消息、产业传闻或交易应对策略（无需手动填标题或股票代码）…"></textarea>' +
+              '<textarea id="intelRawInput" class="intel-textarea" rows="3" maxlength="4000" placeholder="直接粘贴微信群消息、产业传闻或交易应对策略（自动清理微信转发人昵称/时间，无需手动填标题或股票代码）…"></textarea>' +
               '<div class="intel-composer-ft">' +
                 '<div class="intel-composer-opts">' +
                   '<div class="intel-vis-seg" role="group" aria-label="可见范围">' +
@@ -111,7 +135,7 @@
                     '<button type="button" data-vis="private">' + ico('lock') + '仅自己可见</button>' +
                   '</div>' +
                   '<label class="intel-anon-chk" id="intelAnonWrap">' +
-                    '<input type="checkbox" id="intelAnonChk"> <span>匿名分享</span>' +
+                    '<input type="checkbox" id="intelAnonChk" checked> <span>匿名分享</span>' +
                   '</label>' +
                   '<select id="intelTtlSel" class="intel-ttl-select" aria-label="保鲜期">' +
                     '<option value="">智能保鲜期（短线5天 / 调研30天）</option>' +
@@ -147,12 +171,46 @@
   }
 
   function wireIntelEvents(root) {
-    var sampleBtn = root.querySelector('#intelFillSampleBtn');
+    var pasteBtn = root.querySelector('#intelPasteClipBtn');
+    var wxBtn = root.querySelector('#intelWechatBtn');
     var rawInp = root.querySelector('#intelRawInput');
-    if (sampleBtn && rawInp) {
-      sampleBtn.onclick = function () {
-        rawInp.value = SAMPLE_CHATTER;
-        rawInp.focus();
+    if (pasteBtn && rawInp) {
+      pasteBtn.onclick = async function () {
+        if (!navigator.clipboard || !navigator.clipboard.readText) {
+          rawInp.focus();
+          toast('当前浏览器限制直接读剪贴板，请在输入框内按 ⌘V / Ctrl+V 粘贴');
+          return;
+        }
+        try {
+          var clipTxt = await navigator.clipboard.readText();
+          var cleaned = cleanWechatClientText(clipTxt);
+          if (!cleaned) {
+            toast('剪贴板暂无可用文字');
+            return;
+          }
+          if (/(?:^|\s)#(?:私密|私|仅自己|private)(?=\s|$|[，。；：,:])/i.test(cleaned)) {
+            cleaned = cleaned.replace(/(?:^|\s)#(?:私密|私|仅自己|private)(?=\s|$|[，。；：,:])/gi, ' ').trim();
+            var privBtn = root.querySelector('.intel-vis-seg button[data-vis="private"]');
+            if (privBtn) privBtn.click();
+          } else if (/(?:^|\s)#(?:实名|署名)(?=\s|$|[，。；：,:])/.test(cleaned)) {
+            cleaned = cleaned.replace(/(?:^|\s)#(?:实名|署名)(?=\s|$|[，。；：,:])/g, ' ').trim();
+            var cirBtn = root.querySelector('.intel-vis-seg button[data-vis="circle"]');
+            var anonChk0 = root.querySelector('#intelAnonChk');
+            if (cirBtn) cirBtn.click();
+            if (anonChk0) anonChk0.checked = false;
+          }
+          rawInp.value = cleaned;
+          rawInp.focus();
+          toast('✓ 已填入并自动清洗微信转发格式');
+        } catch (e) {
+          rawInp.focus();
+          toast('请允许读取剪贴板，或直接按 ⌘V / Ctrl+V 粘贴');
+        }
+      };
+    }
+    if (wxBtn) {
+      wxBtn.onclick = function () {
+        openWechatIngestDialog();
       };
     }
 
@@ -270,7 +328,7 @@
     if (!intelState.items.length) {
       listEl.innerHTML =
         '<div class="market-empty-state">' +
-          '当前筛选下暂无情报记录。<br>在上方粘贴微信群里的策略观点或产业消息，或点右上角「填入示例体验」立即试试！' +
+          '当前筛选下暂无情报记录。<br>可在上方直接粘贴群聊消息，或点击右上角「微信传入」配置微信转发与手机快捷指令秒传。' +
         '</div>';
       return;
     }
@@ -283,6 +341,9 @@
       var visBadge = it.visibility === 'private'
         ? '<span class="intel-pill priv">' + ico('lock') + '仅自己可见</span>'
         : '<span class="intel-pill author">分享者 · ' + esc(it.display_author + credTxt) + '</span>';
+      var wxBadge = (it.source_channel === 'wecom_bot' || it.source_channel === 'wechat_webhook')
+        ? '<span class="intel-pill wx">微信传入</span>'
+        : '';
       var ttlTxt = it.is_expired
         ? '<span class="intel-ttl expired">已到期归档</span>'
         : '<span class="intel-ttl">保鲜剩 ' + esc(it.remaining_days) + ' 天</span>';
@@ -330,6 +391,7 @@
             '<div class="intel-card__meta">' +
               '<span class="intel-pill cat">' + esc(it.category_label) + '</span>' +
               visBadge +
+              wxBadge +
               (mc.badge ? '<span class="intel-pill mcheck ' + mcCls + '" title="' + escAttr(mc.summary || '') + '">' + esc(mc.badge) + '</span>' : '') +
             '</div>' +
             '<div class="intel-card__right">' + ttlTxt + '<span>' + esc(fmtTime(it.created_at)) + '</span></div>' +
@@ -404,8 +466,185 @@
         '请结合这条圈内情报与我当前的私人仓位底牌、历史复盘胜率，帮我对号入座给出具体操作建议，并附上反方证伪视角与观察位：\n' +
         '「' + item.raw_text.slice(0, 500) + '」';
       window.App.intervene(prompt, 'prism-research');
-    }
+    },
+    openWechatIngest: openWechatIngestDialog
   };
+
+  function ensureWechatIngestDialog() {
+    var dlg = document.getElementById('intelWechatDialog');
+    if (dlg) return dlg;
+    dlg = document.createElement('dialog');
+    dlg.id = 'intelWechatDialog';
+    dlg.className = 'persona-dialog';
+    dlg.setAttribute('aria-label', '微信传入与手机快捷投递配置');
+    dlg.innerHTML =
+      '<div class="persona-dialog__hd">' +
+        '<div>' +
+          '<span class="persona-dialog__kicker">WECHAT INBOUND BRIDGE</span>' +
+          '<h2>微信秒传与手机快捷投递</h2>' +
+          '<p>把微信群里的鲜活消息直接转进情报池：自动剥离群友昵称与时间戳，默认按「圈内共享·匿名」入库，消息加 <code>#私</code> 存仅自己可见。</p>' +
+        '</div>' +
+        '<button type="button" class="icon-btn" id="intelWxCloseBtn" aria-label="关闭">✕</button>' +
+      '</div>' +
+      '<div class="pa-body" id="intelWxDialogBody">正在读取专属投递凭证…</div>';
+    document.body.appendChild(dlg);
+    dlg.querySelector('#intelWxCloseBtn').onclick = function () { dlg.close(); };
+    dlg.addEventListener('click', function (ev) {
+      if (ev.target === dlg) dlg.close();
+    });
+    return dlg;
+  }
+
+  async function openWechatIngestDialog() {
+    var dlg = ensureWechatIngestDialog();
+    if (!dlg.open) dlg.showModal();
+    await refreshWechatIngestDialog();
+  }
+
+  async function refreshWechatIngestDialog() {
+    var body = document.getElementById('intelWxDialogBody');
+    if (!body) return;
+    try {
+      var r = await api('/api/intel/wechat-config');
+      if (!r.ok) throw new Error('load_failed');
+      intelState.wxCfg = await r.json();
+    } catch (e) {
+      body.innerHTML = '<div class="market-empty-state">读取微信接入配置失败，请稍后重试。</div>';
+      return;
+    }
+    var cfg = intelState.wxCfg || {};
+    var fullWebhook = window.location.origin + (cfg.ingest_path || '');
+    var gwTag = cfg.wecom_gateway_ready
+      ? '<span class="intel-wx-status ok">服务端企微回调已就绪</span>'
+      : '<span class="intel-wx-status pending">待管理员在运维台配置企微回调密钥</span>';
+
+    body.innerHTML =
+      '<div class="intel-wx-section">' +
+        '<div class="intel-wx-sec-hd"><b>1. 外部微信传入默认可见范围</b><span>累计已传入 ' + Number(cfg.ingest_count || 0) + ' 条</span></div>' +
+        '<div class="pa-grid-2" style="align-items:end;">' +
+          '<label class="pa-field">' +
+            '<span>默认入库模式</span>' +
+            '<select id="wxDefaultModeSel" class="pa-input">' +
+              '<option value="circle_anon"' + (cfg.default_mode === 'circle_anon' ? ' selected' : '') + '>圈内共享 · 匿名（默认推荐）</option>' +
+              '<option value="private"' + (cfg.default_mode === 'private' ? ' selected' : '') + '>仅自己可见（私人笔记）</option>' +
+              '<option value="circle_named"' + (cfg.default_mode === 'circle_named' ? ' selected' : '') + '>圈内共享 · 实名署名</option>' +
+            '</select>' +
+          '</label>' +
+          '<label class="pa-field">' +
+            '<span>企业微信 UserID（选填，用于个人微信直转识别）</span>' +
+            '<input type="text" id="wxWecomUserInp" class="pa-input" maxlength="64" placeholder="如 huayu（未绑定时扫码发消息会自动提示你的 ID）" value="' + escAttr(cfg.wecom_userid || '') + '">' +
+          '</label>' +
+        '</div>' +
+        '<div class="intel-wx-hint-bar">' +
+          '快捷指令标签：转发文字中带 <code>#私</code> 强制存为「仅自己可见」，带 <code>#实名</code> 署名分享，带 <code>#3天</code> / <code>#30天</code> 指定保鲜期（标签入库前自动抹除）。' +
+        '</div>' +
+        '<div style="display:flex;justify-content:flex-end;margin-top:8px;">' +
+          '<button type="button" class="market-primary-btn" id="wxSavePrefsBtn">保存偏好与企微绑定</button>' +
+        '</div>' +
+      '</div>' +
+      '<div class="intel-wx-section">' +
+        '<div class="intel-wx-sec-hd"><b>2. 路线 A · 个人微信原生「长按转发」（企业微信微信插件）</b>' + gwTag + '</div>' +
+        '<ol class="intel-wx-steps">' +
+          '<li>管理员在企业微信开启「微信插件」并将自建应用接收消息回调指向 <code>' + esc(window.location.origin + '/api/intel/ingest/wecom') + '</code>（零封号风险，无需大家下载企业微信 App）。</li>' +
+          '<li>用你的<b>普通个人微信</b>扫码关注后，在任何微信群长按消息点「转发」发给该助手，即可秒级清洗入库并在微信聊天窗收到实时盘口体检回执。</li>' +
+        '</ol>' +
+      '</div>' +
+      '<div class="intel-wx-section">' +
+        '<div class="intel-wx-sec-hd"><b>3. 路线 B · 手机快捷指令 / 专属 Webhook（免企微配置 · 立即可用）</b></div>' +
+        '<div class="intel-wx-url-row">' +
+          '<input type="text" class="pa-input intel-wx-url-inp" id="wxWebhookUrlInp" readonly value="' + escAttr(fullWebhook) + '">' +
+          '<button type="button" class="market-qc-btn-secondary intel-nowrap-btn" id="wxCopyUrlBtn">复制专属地址</button>' +
+          '<button type="button" class="market-qc-btn-secondary intel-nowrap-btn" id="wxTestWebhookBtn">发一条私密测试</button>' +
+          '<button type="button" class="market-qc-btn-secondary intel-nowrap-btn" id="wxRotateKeyBtn">重置口令</button>' +
+        '</div>' +
+        '<ol class="intel-wx-steps">' +
+          '<li><b>iPhone 快捷指令（30 秒配置）</b>：新建快捷指令 → 添加「获取剪贴板」→ 添加「获取 URL 内容」（方法选 <code>POST</code>，请求体选 JSON 字段 <code>text</code> = 剪贴板）→ 添加「显示通知」（选择词典值 <code>reply_text</code>）。</li>' +
+          '<li>在「设置 → 辅助功能 → 触控 → 轻点背面」绑定该快捷指令：微信里复制好消息后<b>轻敲手机背面两下</b>，顶部即弹出入库与盘面体检横幅！安卓同样可用 HTTP Shortcuts 挂进系统分享菜单。</li>' +
+        '</ol>' +
+      '</div>';
+
+    var saveBtn = body.querySelector('#wxSavePrefsBtn');
+    if (saveBtn) {
+      saveBtn.onclick = async function () {
+        saveBtn.disabled = true;
+        try {
+          var modeVal = (body.querySelector('#wxDefaultModeSel') || {}).value || 'circle_anon';
+          var uidVal = ((body.querySelector('#wxWecomUserInp') || {}).value || '').trim();
+          var res = await api('/api/intel/wechat-config', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ default_mode: modeVal, wecom_userid: uidVal })
+          });
+          var d = await res.json().catch(function () { return {}; });
+          if (!res.ok) {
+            toast(d.detail || '保存失败');
+            return;
+          }
+          toast('✓ 微信传入默认范围与绑定已保存');
+          await refreshWechatIngestDialog();
+        } finally {
+          saveBtn.disabled = false;
+        }
+      };
+    }
+
+    var copyBtn = body.querySelector('#wxCopyUrlBtn');
+    if (copyBtn) {
+      copyBtn.onclick = async function () {
+        var inp = body.querySelector('#wxWebhookUrlInp');
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(fullWebhook);
+          } else if (inp) {
+            inp.select();
+            document.execCommand('copy');
+          }
+          toast('✓ 已复制专属投递 Webhook 地址');
+        } catch (e) {
+          if (inp) inp.select();
+          toast('请手动复制输入框中的地址');
+        }
+      };
+    }
+
+    var testBtn = body.querySelector('#wxTestWebhookBtn');
+    if (testBtn) {
+      testBtn.onclick = async function () {
+        testBtn.disabled = true;
+        try {
+          var res = await fetch(cfg.ingest_path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text: '#私 群友老张 14:20\n[聊天记录]\n微信通道连通自检：关注沪深300与算力龙头回调承接力度，空仓等回踩确认再低吸。'
+            })
+          });
+          var d = await res.json().catch(function () { return {}; });
+          if (!res.ok) {
+            toast(d.detail || '测试投递失败');
+            return;
+          }
+          toast('✓ 微信通道自检成功（已按 #私 存入我的私密）');
+          await loadIntelFeed();
+          await refreshWechatIngestDialog();
+        } finally {
+          testBtn.disabled = false;
+        }
+      };
+    }
+
+    var rotBtn = body.querySelector('#wxRotateKeyBtn');
+    if (rotBtn) {
+      rotBtn.onclick = async function () {
+        if (!window.confirm('重置后旧的手机快捷指令地址将立即失效，确定生成新口令吗？')) return;
+        var res = await api('/api/intel/wechat-config/rotate', { method: 'POST' });
+        if (res.ok) {
+          toast('✓ 已生成全新投递口令，请更新手机快捷指令地址');
+          await refreshWechatIngestDialog();
+        }
+      };
+    }
+  }
 
   /* ───────────────────────────────────────────────────────────
      PART 2: Private Personal Agent Cockpit (window.PrismPrivateAgent)
@@ -467,6 +706,9 @@
     }
     if (window.App && typeof window.App._refreshCopilotContextBar === 'function') {
       window.App._refreshCopilotContextBar();
+    }
+    if (window.PrismFuturesCopilot && typeof window.PrismFuturesCopilot.refreshMemory === 'function') {
+      window.PrismFuturesCopilot.refreshMemory();
     }
   }
 
@@ -592,6 +834,14 @@
         var d = await r.json().catch(function () { return {}; });
         if (!r.ok) { toast(d.detail || '保存失败'); return; }
         paState.hub.position_state = d.position_state;
+        if (window.App) {
+          window.App._privHubCache = paState.hub;
+          window.App._privHubCacheTs = Date.now();
+          window.App._privHubCacheUser = window.App.user;
+          if (window.App._currentTicker && window.App._loadPrivateStockAnnotations) {
+            window.App._loadPrivateStockAnnotations(window.App._currentTicker);
+          }
+        }
         syncCopilotPrivatePill();
         toast('✓ 私人仓位底牌已更新，后续 Agent 对话立即生效');
       } finally {

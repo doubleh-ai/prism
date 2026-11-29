@@ -22,11 +22,19 @@ Provides four strictly separated capabilities for small-circle high-trust resear
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import os
 import re
 import secrets
+import struct
 import time
+import xml.etree.ElementTree as ET
+from collections import deque
+from contextlib import suppress
 from datetime import datetime
 from typing import Annotated, Any, Literal
 from zoneinfo import ZoneInfo
@@ -36,7 +44,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import database, event_radar, public_network
-from .auth import is_admin_user, require_account_context, require_auth, verify_csrf
+from .auth import is_admin_user, require_account_context, require_admin, require_auth, verify_csrf
 from .database import check_rate_limit, get_db
 from .work_lifecycle import LifecycleError, Manager
 
@@ -45,6 +53,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 intel_router = APIRouter(prefix="/api/intel", tags=["intel"])
 private_router = APIRouter(prefix="/api/private-agent", tags=["private-agent"])
+private_admin_router = APIRouter(prefix="/api/admin", tags=["admin-wecom"])
 
 _INITIALIZED_DBS: set[str] = set()
 
@@ -142,7 +151,8 @@ def init_private_agent_db(db=None) -> None:
         upvotes_json TEXT NOT NULL DEFAULT '[]',
         reconcile_status TEXT NOT NULL DEFAULT 'pending',
         reconcile_summary TEXT NOT NULL DEFAULT '',
-        reconciled_at INTEGER
+        reconciled_at INTEGER,
+        source_channel TEXT NOT NULL DEFAULT 'web'
     );
     CREATE INDEX IF NOT EXISTS idx_circle_intel_vis_exp
         ON circle_intel_items(visibility, expires_at DESC, created_at DESC);
@@ -178,17 +188,46 @@ def init_private_agent_db(db=None) -> None:
     CREATE INDEX IF NOT EXISTS idx_watchman_owner
         ON user_watchman_rules(username, enabled DESC, created_at DESC);
 
+    CREATE TABLE IF NOT EXISTS user_wechat_ingest (
+        username TEXT PRIMARY KEY,
+        ingest_key TEXT NOT NULL UNIQUE,
+        default_mode TEXT NOT NULL DEFAULT 'circle_anon',
+        wecom_userid TEXT NOT NULL DEFAULT '',
+        ingest_count INTEGER NOT NULL DEFAULT 0,
+        last_ingest_at INTEGER,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_wechat_ingest_wecom
+        ON user_wechat_ingest(wecom_userid);
+
+    CREATE TABLE IF NOT EXISTS wecom_callback_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        corp_id TEXT NOT NULL DEFAULT '',
+        callback_secret TEXT NOT NULL DEFAULT '',
+        encoding_aes_key TEXT NOT NULL DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    DROP TRIGGER IF EXISTS private_agent_user_cleanup;
     CREATE TRIGGER IF NOT EXISTS private_agent_user_cleanup AFTER DELETE ON users BEGIN
         DELETE FROM circle_intel_items WHERE author=OLD.username;
         DELETE FROM user_position_state WHERE username=OLD.username;
         DELETE FROM user_watchman_rules WHERE username=OLD.username;
+        DELETE FROM user_wechat_ingest WHERE username=OLD.username;
     END;
     """
     if db is not None:
         db.executescript(sql)
+        with suppress(Exception):
+            db.execute("ALTER TABLE circle_intel_items ADD COLUMN source_channel TEXT NOT NULL DEFAULT 'web'")
         return
     with get_db() as conn:
         conn.executescript(sql)
+        with suppress(Exception):
+            conn.execute(
+                "ALTER TABLE circle_intel_items ADD COLUMN source_channel TEXT NOT NULL DEFAULT 'web'"
+            )
     _INITIALIZED_DBS.add(db_key)
 
 
@@ -586,6 +625,80 @@ def _serialize_intel_row(
         "reconcile_status": row["reconcile_status"],
         "reconcile_summary": row["reconcile_summary"] or "",
         "reconciled_at": row["reconciled_at"],
+        "source_channel": str(dict(row).get("source_channel") or "web"),
+    }
+
+
+def clean_wechat_chatter(raw: str) -> str:
+    """Strip WeChat multi-select sender timestamps, quote wrappers, and media placeholders."""
+    if not raw:
+        return ""
+    s = raw.replace("\r\n", "\n").replace("\r", "\n")
+    s = re.sub(r"\[(?:合并转发的聊天记录|聊天记录|图片|表情|语音|视频|动画表情)\]", "", s)
+    s = re.sub(r"@所有人\s*", "", s)
+    # Unwrap WeChat quote reply: 「老张：正文内容」 -> 正文内容
+    s = re.sub(r"「[^\n：:「」]{1,16}[：:]\s*([^」]+)」", r"\1", s)
+    out_lines: list[str] = []
+    sender_hdr = re.compile(
+        r"^[\u4e00-\u9fa5A-Za-z0-9_.\-()（）·]{1,20}\s+"
+        r"(?:\d{4}[/-]\d{1,2}[/-]\d{1,2}\s+|\d{1,2}-\d{1,2}\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*$"
+    )
+    divider_re = re.compile(r"^(?:-\s*){5,}$")
+    for line in s.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if sender_hdr.match(stripped) or divider_re.match(stripped):
+            continue
+        out_lines.append(stripped)
+    cleaned = "\n".join(out_lines).strip()
+    return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+WechatDefaultMode = Literal["circle_anon", "private", "circle_named"]
+
+_INGEST_MODE_LABELS: dict[str, str] = {
+    "circle_anon": "圈内共享·匿名",
+    "private": "仅自己可见",
+    "circle_named": "圈内共享·实名",
+}
+
+
+def parse_wechat_ingest_directives(
+    raw_text: str, default_mode: WechatDefaultMode = "circle_anon"
+) -> dict[str, Any]:
+    """Parse hashtag visibility/TTL overrides (#私, #实名, #匿名, #30d) and clean WeChat noise."""
+    text = str(raw_text or "").strip()
+    mode: str = default_mode if default_mode in _INGEST_MODE_LABELS else "circle_anon"
+    ttl_days: int | None = None
+
+    if re.search(r"(?:^|\s)#(?:私密|私|仅自己|private)(?=\s|$|[，。；：,:])", text, re.I):
+        mode = "private"
+        text = re.sub(r"(?:^|\s)#(?:私密|私|仅自己|private)(?=\s|$|[，。；：,:])", " ", text, flags=re.I)
+    elif re.search(r"(?:^|\s)#(?:实名|署名)(?=\s|$|[，。；：,:])", text):
+        mode = "circle_named"
+        text = re.sub(r"(?:^|\s)#(?:实名|署名)(?=\s|$|[，。；：,:])", " ", text)
+    elif re.search(r"(?:^|\s)#(?:匿名|圈内|圈|公开)(?=\s|$|[，。；：,:])", text):
+        mode = "circle_anon"
+        text = re.sub(r"(?:^|\s)#(?:匿名|圈内|圈|公开)(?=\s|$|[，。；：,:])", " ", text)
+
+    m_ttl = re.search(r"(?:^|\s)#(\d{1,2})\s*(?:天|d)(?=\s|$|[，。；：,:])", text, re.I)
+    if m_ttl:
+        ttl_days = max(1, min(90, int(m_ttl.group(1))))
+        text = re.sub(r"(?:^|\s)#\d{1,2}\s*(?:天|d)(?=\s|$|[，。；：,:])", " ", text, flags=re.I)
+
+    cleaned = clean_wechat_chatter(text)
+    visibility: IntelVisibility = "private" if mode == "private" else "circle"
+    anonymous = mode == "circle_anon"
+    return {
+        "text": cleaned,
+        "mode": mode,
+        "mode_label": _INGEST_MODE_LABELS[mode],
+        "visibility": visibility,
+        "anonymous": anonymous,
+        "ttl_days": ttl_days,
     }
 
 
@@ -597,9 +710,10 @@ def submit_circle_intel(
     anonymous: bool = False,
     ttl_days: int | None = None,
     fetch_live: bool = True,
+    source_channel: str = "web",
 ) -> dict[str, Any]:
     init_private_agent_db()
-    text = str(raw_text or "").strip()
+    text = clean_wechat_chatter(str(raw_text or ""))
     if len(text) < 4:
         raise ValueError("内容太短，请至少粘贴一句完整信息")
     if len(text) > 4000:
@@ -611,6 +725,7 @@ def submit_circle_intel(
     now_ts = int(time.time())
     exp_ts = now_ts + eff_ttl * 86400
     iid = secrets.token_hex(12)
+    channel = source_channel if source_channel in {"web", "wechat_webhook", "wecom_bot"} else "web"
 
     with get_db() as db:
         db.execute(
@@ -618,8 +733,8 @@ def submit_circle_intel(
             INSERT INTO circle_intel_items(
                 id, author, visibility, anonymous, category, raw_text, headline,
                 scope_type, tickers_json, sectors_json, direction, branches_json,
-                verify_signals_json, market_check_json, ttl_days, created_at, expires_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                verify_signals_json, market_check_json, ttl_days, created_at, expires_at, source_channel
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
             [
                 iid,
@@ -639,6 +754,7 @@ def submit_circle_intel(
                 eff_ttl,
                 now_ts,
                 exp_ts,
+                channel,
             ],
         )
         row = db.execute("SELECT * FROM circle_intel_items WHERE id=?", [iid]).fetchone()
@@ -1272,6 +1388,699 @@ async def api_create_intel(body: IntelCreateRequest, owner: Owner, request: Requ
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     return {"ok": True, "item": item}
+
+
+# ── WeChat Dual-Track Inbound Engine (Pure-Stdlib FIPS-197 AES-256-CBC + Personal Webhook) ──
+
+_INGEST_KEY_PATH_RE = re.compile(r"^/api/intel/ingest/[A-Za-z0-9_-]{20,64}$")
+_WECOM_USERID_RE = re.compile(r"^[A-Za-z0-9._@-]{0,64}$")
+_WECOM_SEEN_MSG_IDS: deque[str] = deque(maxlen=256)
+
+
+def is_wechat_ingest_path(path: str) -> bool:
+    """Exempt signed WeCom callbacks and URL-key webhooks from browser cookie CSRF."""
+    return path == "/api/intel/ingest/wecom" or bool(_INGEST_KEY_PATH_RE.fullmatch(path or ""))
+
+
+def _build_aes_tables() -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    def xtime(a: int) -> int:
+        return (((a << 1) ^ 0x1B) & 0xFF) if (a & 0x80) else (a << 1)
+
+    def gf_mul(a: int, b: int) -> int:
+        p = 0
+        for _ in range(8):
+            if b & 1:
+                p ^= a
+            a = xtime(a)
+            b >>= 1
+        return p
+
+    sbox = [0] * 256
+    inv_sbox = [0] * 256
+    for x in range(256):
+        inv = 0
+        if x != 0:
+            # x^254 in GF(2^8)
+            acc = 1
+            base = x
+            exp = 254
+            while exp:
+                if exp & 1:
+                    acc = gf_mul(acc, base)
+                base = gf_mul(base, base)
+                exp >>= 1
+            inv = acc
+        s = inv
+        for shift in (1, 2, 3, 4):
+            s ^= ((inv << shift) | (inv >> (8 - shift))) & 0xFF
+        s ^= 0x63
+        sbox[x] = s
+        inv_sbox[s] = x
+    xt = tuple(xtime(i) for i in range(256))
+    return tuple(sbox), tuple(inv_sbox), xt
+
+
+_AES_SBOX, _AES_INV_SBOX, _AES_XTIME = _build_aes_tables()
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40)
+
+
+def _aes256_expand_key(key: bytes) -> list[bytes]:
+    if len(key) != 32:
+        raise ValueError("AES-256 key must be 32 bytes")
+    w: list[list[int]] = [list(key[4 * i : 4 * i + 4]) for i in range(8)]
+    for i in range(8, 60):
+        temp = list(w[i - 1])
+        if i % 8 == 0:
+            temp = [
+                _AES_SBOX[temp[1]] ^ _AES_RCON[i // 8 - 1],
+                _AES_SBOX[temp[2]],
+                _AES_SBOX[temp[3]],
+                _AES_SBOX[temp[0]],
+            ]
+        elif i % 8 == 4:
+            temp = [_AES_SBOX[b] for b in temp]
+        w.append([w[i - 8][j] ^ temp[j] for j in range(4)])
+    return [b"".join(bytes(w[4 * r + k]) for k in range(4)) for r in range(15)]
+
+
+def _aes_mix_columns(s: list[int]) -> None:
+    xt = _AES_XTIME
+    for c in range(0, 16, 4):
+        a0, a1, a2, a3 = s[c], s[c + 1], s[c + 2], s[c + 3]
+        t = a0 ^ a1 ^ a2 ^ a3
+        s[c] = a0 ^ t ^ xt[a0 ^ a1]
+        s[c + 1] = a1 ^ t ^ xt[a1 ^ a2]
+        s[c + 2] = a2 ^ t ^ xt[a2 ^ a3]
+        s[c + 3] = a3 ^ t ^ xt[a3 ^ a0]
+
+
+def _aes_inv_mix_columns(s: list[int]) -> None:
+    xt = _AES_XTIME
+    for c in range(0, 16, 4):
+        u = xt[xt[s[c] ^ s[c + 2]]]
+        v = xt[xt[s[c + 1] ^ s[c + 3]]]
+        s[c] ^= u
+        s[c + 1] ^= v
+        s[c + 2] ^= u
+        s[c + 3] ^= v
+    _aes_mix_columns(s)
+
+
+def _aes256_encrypt_block(blk: bytes, rks: list[bytes]) -> bytes:
+    sb = _AES_SBOX
+    rk0 = rks[0]
+    s = [blk[i] ^ rk0[i] for i in range(16)]
+    for r in range(1, 14):
+        s = [sb[b] for b in s]
+        s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+        _aes_mix_columns(s)
+        rk = rks[r]
+        for i in range(16):
+            s[i] ^= rk[i]
+    s = [sb[b] for b in s]
+    s[1], s[5], s[9], s[13] = s[5], s[9], s[13], s[1]
+    s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+    s[3], s[7], s[11], s[15] = s[15], s[3], s[7], s[11]
+    rk14 = rks[14]
+    return bytes(s[i] ^ rk14[i] for i in range(16))
+
+
+def _aes256_decrypt_block(blk: bytes, rks: list[bytes]) -> bytes:
+    isb = _AES_INV_SBOX
+    rk14 = rks[14]
+    s = [blk[i] ^ rk14[i] for i in range(16)]
+    for r in range(13, 0, -1):
+        s[1], s[5], s[9], s[13] = s[13], s[1], s[5], s[9]
+        s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+        s[3], s[7], s[11], s[15] = s[7], s[11], s[15], s[3]
+        s = [isb[b] for b in s]
+        rk = rks[r]
+        for i in range(16):
+            s[i] ^= rk[i]
+        _aes_inv_mix_columns(s)
+    s[1], s[5], s[9], s[13] = s[13], s[1], s[5], s[9]
+    s[2], s[6], s[10], s[14] = s[10], s[14], s[2], s[6]
+    s[3], s[7], s[11], s[15] = s[7], s[11], s[15], s[3]
+    s = [isb[b] for b in s]
+    rk0 = rks[0]
+    return bytes(s[i] ^ rk0[i] for i in range(16))
+
+
+def _aes256_cbc_encrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+    if len(data) % 16 != 0:
+        raise ValueError("plaintext must be 16-byte aligned")
+    rks = _aes256_expand_key(key)
+    prev = iv
+    out = bytearray()
+    for off in range(0, len(data), 16):
+        xored = bytes(data[off + i] ^ prev[i] for i in range(16))
+        enc = _aes256_encrypt_block(xored, rks)
+        out.extend(enc)
+        prev = enc
+    return bytes(out)
+
+
+def _aes256_cbc_decrypt(ciphertext: bytes, key: bytes, iv: bytes) -> bytes:
+    if not ciphertext or len(ciphertext) % 16 != 0:
+        raise ValueError("invalid ciphertext length")
+    rks = _aes256_expand_key(key)
+    prev = iv
+    out = bytearray()
+    for off in range(0, len(ciphertext), 16):
+        blk = ciphertext[off : off + 16]
+        dec = _aes256_decrypt_block(blk, rks)
+        out.extend(dec[i] ^ prev[i] for i in range(16))
+        prev = blk
+    return bytes(out)
+
+
+class WeComMsgCrypt:
+    """Official Enterprise WeChat (WeCom) WXBizMsgCrypt protocol using stdlib AES-256-CBC."""
+
+    def __init__(self, corp_id: str, callback_secret: str, encoding_aes_key: str) -> None:
+        raw_aes = encoding_aes_key.strip()
+        if len(raw_aes) != 43:
+            raise ValueError("EncodingAESKey 必须为 43 位字符")
+        try:
+            aes_key = base64.b64decode(raw_aes + "=", validate=True)
+        except Exception as exc:
+            raise ValueError("EncodingAESKey Base64 格式无效") from exc
+        if len(aes_key) != 32:
+            raise ValueError("EncodingAESKey 解码长度异常")
+        self.corp_id = corp_id.strip()
+        self.callback_secret = callback_secret.strip()
+        self.aes_key = aes_key
+        self.iv = aes_key[:16]
+
+    def signature(self, timestamp: str, nonce: str, encrypted: str) -> str:
+        parts = sorted([self.callback_secret, str(timestamp), str(nonce), str(encrypted)])
+        return hashlib.sha1("".join(parts).encode("utf-8")).hexdigest()
+
+    def _decrypt_payload(self, encrypted_b64: str) -> bytes:
+        cipher = base64.b64decode(encrypted_b64)
+        padded = _aes256_cbc_decrypt(cipher, self.aes_key, self.iv)
+        pad_len = padded[-1]
+        if pad_len < 1 or pad_len > 32 or padded[-pad_len:] != bytes([pad_len]) * pad_len:
+            raise ValueError("invalid_pkcs7_padding")
+        plain = padded[:-pad_len]
+        if len(plain) < 20:
+            raise ValueError("payload_too_short")
+        msg_len = struct.unpack("!I", plain[16:20])[0]
+        if 20 + msg_len > len(plain):
+            raise ValueError("invalid_msg_length")
+        msg = plain[20 : 20 + msg_len]
+        recv_id = plain[20 + msg_len :].decode("utf-8", errors="strict")
+        if self.corp_id and recv_id != self.corp_id:
+            raise ValueError("corp_id_mismatch")
+        return msg
+
+    def _encrypt_payload(self, msg_bytes: bytes) -> str:
+        corp_bytes = self.corp_id.encode("utf-8")
+        raw = secrets.token_bytes(16) + struct.pack("!I", len(msg_bytes)) + msg_bytes + corp_bytes
+        pad_len = 32 - (len(raw) % 32)
+        padded = raw + bytes([pad_len]) * pad_len
+        cipher = _aes256_cbc_encrypt(padded, self.aes_key, self.iv)
+        return base64.b64encode(cipher).decode("ascii")
+
+    def verify_url(self, msg_signature: str, timestamp: str, nonce: str, echostr: str) -> str:
+        expected = self.signature(timestamp, nonce, echostr)
+        if not hmac.compare_digest(expected, str(msg_signature or "")):
+            raise ValueError("signature_mismatch")
+        return self._decrypt_payload(echostr).decode("utf-8")
+
+    def decrypt_xml(self, msg_signature: str, timestamp: str, nonce: str, raw_xml: bytes) -> dict[str, str]:
+        if len(raw_xml) > 65536:
+            raise ValueError("xml_too_large")
+        upper = raw_xml.upper()
+        if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+            raise ValueError("xxe_rejected")
+        outer = ET.fromstring(raw_xml.decode("utf-8"))
+        enc_node = outer.find("Encrypt")
+        if enc_node is None or not (enc_node.text or "").strip():
+            raise ValueError("missing_encrypt_field")
+        enc_text = enc_node.text.strip()
+        expected = self.signature(timestamp, nonce, enc_text)
+        if not hmac.compare_digest(expected, str(msg_signature or "")):
+            raise ValueError("signature_mismatch")
+        inner_bytes = self._decrypt_payload(enc_text)
+        if b"<!DOCTYPE" in inner_bytes.upper() or b"<!ENTITY" in inner_bytes.upper():
+            raise ValueError("xxe_rejected")
+        inner = ET.fromstring(inner_bytes.decode("utf-8"))
+        return {child.tag: (child.text or "").strip() for child in inner}
+
+    def encrypt_reply_xml(
+        self,
+        to_user: str,
+        from_user: str,
+        content: str,
+        *,
+        nonce: str | None = None,
+        timestamp: str | None = None,
+    ) -> str:
+        ts = str(timestamp or int(time.time()))
+        nc = str(nonce or secrets.token_hex(8))
+
+        def cdata(val: str) -> str:
+            return str(val or "").replace("]]>", "]]]]><![CDATA[>")
+
+        reply_plain = (
+            "<xml>"
+            f"<ToUserName><![CDATA[{cdata(to_user)}]]></ToUserName>"
+            f"<FromUserName><![CDATA[{cdata(from_user)}]]></FromUserName>"
+            f"<CreateTime>{ts}</CreateTime>"
+            "<MsgType><![CDATA[text]]></MsgType>"
+            f"<Content><![CDATA[{cdata(content)}]]></Content>"
+            "</xml>"
+        ).encode()
+        enc = self._encrypt_payload(reply_plain)
+        sig = self.signature(ts, nc, enc)
+        return (
+            "<xml>"
+            f"<Encrypt><![CDATA[{enc}]]></Encrypt>"
+            f"<MsgSignature><![CDATA[{sig}]]></MsgSignature>"
+            f"<TimeStamp>{ts}</TimeStamp>"
+            f"<Nonce><![CDATA[{nc}]]></Nonce>"
+            "</xml>"
+        )
+
+
+def _load_wecom_callback_runtime() -> dict[str, Any]:
+    init_private_agent_db()
+    with get_db() as db:
+        row = db.execute("SELECT * FROM wecom_callback_settings WHERE id=1").fetchone()
+    if row and (row["corp_id"] or row["callback_secret"] or row["encoding_aes_key"]):
+        corp_id = str(row["corp_id"] or "").strip()
+        cb_sec = str(row["callback_secret"] or "").strip()
+        aes_key = str(row["encoding_aes_key"] or "").strip()
+        enabled = bool(row["enabled"])
+        configured = bool(corp_id and cb_sec and len(aes_key) == 43)
+        return {
+            "enabled": enabled and configured,
+            "configured": configured,
+            "corp_id": corp_id,
+            "callback_secret": cb_sec,
+            "encoding_aes_key": aes_key,
+            "source": "database",
+            "updated_at": int(row["updated_at"] or 0),
+        }
+    corp_id = os.environ.get("PRISM_WECOM_CORP_ID", "").strip()
+    cb_sec = os.environ.get("PRISM_WECOM_CALLBACK_TOKEN", "").strip()
+    aes_key = os.environ.get("PRISM_WECOM_ENCODING_AES_KEY", "").strip()
+    configured = bool(corp_id and cb_sec and len(aes_key) == 43)
+    return {
+        "enabled": configured,
+        "configured": configured,
+        "corp_id": corp_id,
+        "callback_secret": cb_sec,
+        "encoding_aes_key": aes_key,
+        "source": "env" if configured else "unconfigured",
+        "updated_at": 0,
+    }
+
+
+def _ensure_user_wechat_ingest(username: str) -> dict[str, Any]:
+    init_private_agent_db()
+    now_ts = int(time.time())
+    with get_db() as db:
+        row = db.execute("SELECT * FROM user_wechat_ingest WHERE username=?", [username]).fetchone()
+        if not row:
+            new_key = secrets.token_urlsafe(24)
+            db.execute(
+                """
+                INSERT INTO user_wechat_ingest(username, ingest_key, default_mode, wecom_userid, ingest_count, updated_at)
+                VALUES (?,?,?,?,0,?)
+                """,
+                [username, new_key, "circle_anon", "", now_ts],
+            )
+            row = db.execute("SELECT * FROM user_wechat_ingest WHERE username=?", [username]).fetchone()
+    rt = _load_wecom_callback_runtime()
+    return {
+        "ingest_key": str(row["ingest_key"]),
+        "ingest_path": f"/api/intel/ingest/{row['ingest_key']}",
+        "default_mode": str(row["default_mode"] or "circle_anon"),
+        "default_mode_label": _INGEST_MODE_LABELS.get(
+            str(row["default_mode"] or "circle_anon"), "圈内共享·匿名"
+        ),
+        "wecom_userid": str(row["wecom_userid"] or ""),
+        "ingest_count": int(row["ingest_count"] or 0),
+        "last_ingest_at": row["last_ingest_at"],
+        "wecom_gateway_ready": bool(rt["enabled"]),
+    }
+
+
+def _format_wechat_ingest_receipt(item: dict[str, Any], mode_label: str) -> str:
+    mc = item.get("market_check") or {}
+    badge = str(mc.get("badge") or "已登记时点")
+    tks = "、".join((item.get("tickers") or [])[:4])
+    lines = [
+        f"✓ 已入库 [{mode_label}]",
+        f"提炼：{item.get('headline') or ''}",
+    ]
+    if tks:
+        lines.append(f"关联：{tks}")
+    lines.append(f"体检：{badge}")
+    lines.append(f"保鲜：{item.get('ttl_days')}天（开头加 #私 存私密，#实名 署名分享）")
+    return "\n".join(lines)
+
+
+class UserWechatConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    default_mode: WechatDefaultMode = "circle_anon"
+    wecom_userid: str = Field(default="", max_length=64)
+
+
+class AdminWeComCallbackUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    enabled: bool = True
+    corp_id: str = Field(default="", max_length=64)
+    callback_secret: str | None = Field(default=None, max_length=128)
+    encoding_aes_key: str | None = Field(default=None, max_length=64)
+
+
+@intel_router.get("/wechat-config")
+async def api_get_wechat_config(owner: Owner):
+    return await run_in_threadpool(_ensure_user_wechat_ingest, owner)
+
+
+@intel_router.put("/wechat-config")
+async def api_save_wechat_config(body: UserWechatConfigUpdate, owner: Owner, request: Request):
+    verify_csrf(request)
+    if not _WECOM_USERID_RE.fullmatch(body.wecom_userid):
+        raise HTTPException(422, "企业微信 UserID 仅支持字母、数字、点、下划线、@ 或短横线")
+
+    def _save():
+        _ensure_user_wechat_ingest(owner)
+        now_ts = int(time.time())
+        with get_db() as db:
+            if body.wecom_userid:
+                conflict = db.execute(
+                    "SELECT username FROM user_wechat_ingest WHERE lower(wecom_userid)=lower(?) AND username!=?",
+                    [body.wecom_userid, owner],
+                ).fetchone()
+                if conflict:
+                    raise HTTPException(409, "该企业微信 UserID 已被其他账号绑定")
+            db.execute(
+                "UPDATE user_wechat_ingest SET default_mode=?, wecom_userid=?, updated_at=? WHERE username=?",
+                [body.default_mode, body.wecom_userid, now_ts, owner],
+            )
+        return _ensure_user_wechat_ingest(owner)
+
+    cfg = await run_in_threadpool(_save)
+    return {"ok": True, "config": cfg}
+
+
+@intel_router.post("/wechat-config/rotate")
+async def api_rotate_wechat_key(owner: Owner, request: Request):
+    verify_csrf(request)
+
+    def _rotate():
+        _ensure_user_wechat_ingest(owner)
+        new_key = secrets.token_urlsafe(24)
+        now_ts = int(time.time())
+        with get_db() as db:
+            db.execute(
+                "UPDATE user_wechat_ingest SET ingest_key=?, updated_at=? WHERE username=?",
+                [new_key, now_ts, owner],
+            )
+        return _ensure_user_wechat_ingest(owner)
+
+    cfg = await run_in_threadpool(_rotate)
+    return {"ok": True, "config": cfg}
+
+
+@intel_router.get("/ingest/wecom")
+async def api_wecom_verify_url(
+    msg_signature: str = "",
+    timestamp: str = "",
+    nonce: str = "",
+    echostr: str = "",
+):
+    rt = await run_in_threadpool(_load_wecom_callback_runtime)
+    if not rt["enabled"]:
+        raise HTTPException(503, "企业微信回调尚未在后台启用")
+    try:
+        crypt = WeComMsgCrypt(rt["corp_id"], rt["callback_secret"], rt["encoding_aes_key"])
+        plain_echo = crypt.verify_url(msg_signature, timestamp, nonce, echostr)
+    except ValueError as exc:
+        raise HTTPException(403, f"企微回调签名核验未通过 ({exc})") from None
+    return Response(content=plain_echo, media_type="text/plain; charset=utf-8")
+
+
+@intel_router.post("/ingest/wecom")
+async def api_wecom_receive_msg(
+    request: Request,
+    msg_signature: str = "",
+    timestamp: str = "",
+    nonce: str = "",
+):
+    rt = await run_in_threadpool(_load_wecom_callback_runtime)
+    if not rt["enabled"]:
+        raise HTTPException(503, "企业微信回调尚未在后台启用")
+    raw_body = await request.body()
+    try:
+        crypt = WeComMsgCrypt(rt["corp_id"], rt["callback_secret"], rt["encoding_aes_key"])
+        fields = crypt.decrypt_xml(msg_signature, timestamp, nonce, raw_body)
+    except ValueError as exc:
+        raise HTTPException(403, f"企微消息解密未通过 ({exc})") from None
+
+    msg_id = fields.get("MsgId") or ""
+    if msg_id:
+        if msg_id in _WECOM_SEEN_MSG_IDS:
+            return Response(content="success", media_type="text/plain; charset=utf-8")
+        _WECOM_SEEN_MSG_IDS.append(msg_id)
+
+    from_wx = fields.get("FromUserName") or ""
+    to_corp = fields.get("ToUserName") or rt["corp_id"]
+    msg_type = (fields.get("MsgType") or "").lower()
+
+    if msg_type == "event":
+        return Response(content="success", media_type="text/plain; charset=utf-8")
+
+    def _process_wecom() -> str:
+        init_private_agent_db()
+        with get_db() as db:
+            urow = db.execute(
+                """
+                SELECT w.username, w.default_mode
+                FROM user_wechat_ingest w
+                JOIN users u ON u.username = w.username
+                WHERE lower(w.wecom_userid) = lower(?) AND w.wecom_userid != '' AND u.disabled_at IS NULL
+                """,
+                [from_wx],
+            ).fetchone()
+        if not urow:
+            return (
+                "尚未绑定 Prism 账号。\n"
+                f"请打开 Prism「圈内情报 → 微信传入」，在企业微信 UserID 栏填入：{from_wx} 保存后即可直接转发入库。"
+            )
+        owner_name = str(urow["username"])
+        def_mode: WechatDefaultMode = (
+            urow["default_mode"] if urow["default_mode"] in _INGEST_MODE_LABELS else "circle_anon"
+        )
+        if not check_rate_limit(f"intel_wecom:{owner_name}", max_req=25, window=60):
+            return "投递过于频繁，请稍后再试。"
+
+        if msg_type == "text":
+            raw_content = fields.get("Content") or ""
+        elif msg_type == "link":
+            parts = [fields.get("Title") or "", fields.get("Description") or "", fields.get("Url") or ""]
+            raw_content = "\n".join(p for p in parts if p)
+        else:
+            return "暂仅支持转发文字或图文链接消息；若是聊天记录，建议复制文字后直接发送。"
+
+        spec = parse_wechat_ingest_directives(raw_content, default_mode=def_mode)
+        if len(spec["text"]) < 4:
+            return "消息有效文字不足 4 个字，未入库。"
+        item = submit_circle_intel(
+            owner_name,
+            raw_text=spec["text"],
+            visibility=spec["visibility"],
+            anonymous=spec["anonymous"],
+            ttl_days=spec["ttl_days"],
+            fetch_live=True,
+            source_channel="wecom_bot",
+        )
+        now_ts = int(time.time())
+        with get_db() as db:
+            db.execute(
+                "UPDATE user_wechat_ingest SET ingest_count=ingest_count+1, last_ingest_at=?, updated_at=? WHERE username=?",
+                [now_ts, now_ts, owner_name],
+            )
+        return _format_wechat_ingest_receipt(item, spec["mode_label"])
+
+    reply_text = await run_in_threadpool(_process_wecom)
+    reply_xml = crypt.encrypt_reply_xml(from_wx, to_corp, reply_text)
+    return Response(content=reply_xml, media_type="application/xml; charset=utf-8")
+
+
+@intel_router.post("/ingest/{ingest_key}")
+async def api_webhook_ingest_intel(ingest_key: str, request: Request):
+    """Cookie-free personal webhook for iOS Shortcuts / Android Share / IM relays."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{20,64}", ingest_key or ""):
+        raise HTTPException(404, "投递口令无效")
+
+    ctype = (request.headers.get("content-type") or "").lower()
+    raw_text = ""
+    override_vis: str | None = None
+    if "application/json" in ctype:
+        payload = await request.json()
+        if isinstance(payload, dict):
+            raw_text = str(
+                payload.get("text")
+                or payload.get("raw_text")
+                or payload.get("content")
+                or payload.get("message")
+                or ""
+            )
+            if payload.get("mode") in _INGEST_MODE_LABELS:
+                override_vis = str(payload["mode"])
+    elif "application/x-www-form-urlencoded" in ctype or "multipart/form-data" in ctype:
+        form = await request.form()
+        raw_text = str(form.get("text") or form.get("raw_text") or form.get("content") or "")
+    else:
+        body_bytes = await request.body()
+        if len(body_bytes) > 65536:
+            raise HTTPException(413, "请求体过大")
+        decoded = body_bytes.decode("utf-8", errors="replace").strip()
+        if decoded.startswith("{") and decoded.endswith("}"):
+            with suppress(Exception):
+                obj = json.loads(decoded)
+                if isinstance(obj, dict):
+                    raw_text = str(obj.get("text") or obj.get("raw_text") or obj.get("content") or "")
+        if not raw_text:
+            raw_text = decoded
+
+    if not raw_text.strip():
+        raw_text = str(request.query_params.get("text") or "")
+
+    def _ingest():
+        init_private_agent_db()
+        with get_db() as db:
+            urow = db.execute(
+                """
+                SELECT w.username, w.default_mode
+                FROM user_wechat_ingest w
+                JOIN users u ON u.username = w.username
+                WHERE w.ingest_key = ? AND u.disabled_at IS NULL
+                """,
+                [ingest_key],
+            ).fetchone()
+        if not urow:
+            raise HTTPException(401, "投递口令不存在或已失效，请在工作台重新复制")
+        owner_name = str(urow["username"])
+        if not check_rate_limit(f"intel_ingest:{owner_name}", max_req=25, window=60):
+            raise HTTPException(429, "投递过于频繁，请稍后再试")
+        base_mode: WechatDefaultMode = (
+            override_vis  # type: ignore[assignment]
+            if override_vis in _INGEST_MODE_LABELS
+            else (urow["default_mode"] if urow["default_mode"] in _INGEST_MODE_LABELS else "circle_anon")
+        )
+        spec = parse_wechat_ingest_directives(raw_text, default_mode=base_mode)
+        if len(spec["text"]) < 4:
+            raise HTTPException(422, "请提供至少 4 个字的有效情报内容")
+        item = submit_circle_intel(
+            owner_name,
+            raw_text=spec["text"],
+            visibility=spec["visibility"],
+            anonymous=spec["anonymous"],
+            ttl_days=spec["ttl_days"],
+            fetch_live=True,
+            source_channel="wechat_webhook",
+        )
+        now_ts = int(time.time())
+        with get_db() as db:
+            db.execute(
+                "UPDATE user_wechat_ingest SET ingest_count=ingest_count+1, last_ingest_at=?, updated_at=? WHERE username=?",
+                [now_ts, now_ts, owner_name],
+            )
+        receipt = _format_wechat_ingest_receipt(item, spec["mode_label"])
+        return {
+            "ok": True,
+            "mode": spec["mode"],
+            "mode_label": spec["mode_label"],
+            "reply_text": receipt,
+            "item": item,
+        }
+
+    return await run_in_threadpool(_ingest)
+
+
+def _mask_mid(val: str) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 6:
+        return s[:2] + "***"
+    return s[:3] + "••••" + s[-3:]
+
+
+@private_admin_router.get("/wecom-callback")
+async def api_admin_get_wecom_callback(_admin: Annotated[str, Depends(require_admin)]):
+    rt = await run_in_threadpool(_load_wecom_callback_runtime)
+    return {
+        "enabled": rt["enabled"],
+        "configured": rt["configured"],
+        "corp_id": rt["corp_id"],
+        "corp_id_masked": _mask_mid(rt["corp_id"]),
+        "has_callback_secret": bool(rt["callback_secret"]),
+        "has_encoding_aes_key": len(rt["encoding_aes_key"]) == 43,
+        "source": rt["source"],
+        "callback_path": "/api/intel/ingest/wecom",
+        "updated_at": rt["updated_at"],
+    }
+
+
+@private_admin_router.put("/wecom-callback")
+async def api_admin_save_wecom_callback(
+    body: AdminWeComCallbackUpdate,
+    _admin: Annotated[str, Depends(require_admin)],
+    request: Request,
+):
+    verify_csrf(request)
+
+    def _save_admin():
+        init_private_agent_db()
+        cur = _load_wecom_callback_runtime()
+        corp_id = body.corp_id.strip() or cur["corp_id"]
+        cb_sec = (body.callback_secret.strip() if body.callback_secret else "") or cur["callback_secret"]
+        aes_key = (body.encoding_aes_key.strip() if body.encoding_aes_key else "") or cur["encoding_aes_key"]
+        if body.enabled:
+            if not corp_id or not cb_sec or not aes_key:
+                raise HTTPException(422, "启用企业微信回调须完整填写 CorpID、Token 与 43 位 EncodingAESKey")
+            try:
+                WeComMsgCrypt(corp_id, cb_sec, aes_key)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from None
+        now_ts = int(time.time())
+        with get_db() as db:
+            db.execute(
+                """
+                INSERT INTO wecom_callback_settings(id, enabled, corp_id, callback_secret, encoding_aes_key, updated_at)
+                VALUES (1, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    enabled=excluded.enabled,
+                    corp_id=excluded.corp_id,
+                    callback_secret=excluded.callback_secret,
+                    encoding_aes_key=excluded.encoding_aes_key,
+                    updated_at=excluded.updated_at
+                """,
+                [1 if body.enabled else 0, corp_id, cb_sec, aes_key, now_ts],
+            )
+        return _load_wecom_callback_runtime()
+
+    rt = await run_in_threadpool(_save_admin)
+    return {
+        "ok": True,
+        "enabled": rt["enabled"],
+        "configured": rt["configured"],
+        "corp_id": rt["corp_id"],
+        "has_callback_secret": bool(rt["callback_secret"]),
+        "has_encoding_aes_key": len(rt["encoding_aes_key"]) == 43,
+        "callback_path": "/api/intel/ingest/wecom",
+        "updated_at": rt["updated_at"],
+    }
 
 
 @intel_router.post("/{intel_id}/endorse")

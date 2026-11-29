@@ -379,11 +379,11 @@ textarea:focus-visible{outline:none}
 .chat-inline-report-body{padding:0 0 14px}.chat-inline-report iframe{display:block;width:100%;height:min(680px,68vh);min-height:480px;border:1px solid var(--border);border-radius:var(--r);background:#fff}
 .chat-inline-report.collapsed .chat-inline-report-body{display:none}.chat-inline-report.collapsed{background:transparent}.chat-inline-report.collapsed>header{padding-bottom:12px}
 
-/* ═══ Streaming ═══ */
-.stream-cursor{display:inline-block;width:2px;height:1em;background:var(--accent);animation:blink 1s step-end infinite;vertical-align:text-bottom;margin-left:1px}
-@keyframes blink{50%{opacity:0}}
+/* ═══ Streaming (Continuum Optical Motion) ═══ */
+.stream-cursor{display:inline-block;width:2.5px;height:1.02em;border-radius:2px;background:var(--accent);box-shadow:0 0 8px rgba(114,204,161,.38);animation:prismCaretBreath 1.15s ease-in-out infinite;animation-delay:var(--stream-delay,0ms);vertical-align:text-bottom;margin-left:2px}
+@keyframes prismCaretBreath{0%,100%{opacity:.95;transform:scaleY(1)}50%{opacity:.22;transform:scaleY(.88)}}
 .shimmer{animation:shimmerPulse 1.5s ease-in-out infinite}
-.shimmer-bar{height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:shimmerSweep 1.8s ease-in-out infinite;border-radius:1px;margin:4px 0}
+.shimmer-bar{height:2px;background:linear-gradient(90deg,transparent,var(--accent),transparent);animation:shimmerSweep 1.8s ease-in-out infinite;animation-delay:var(--stream-delay,0ms);border-radius:1px;margin:4px 0}
 @keyframes shimmerSweep{0%{opacity:.2;transform:translateX(-100%)}50%{opacity:1}100%{opacity:.2;transform:translateX(100%)}}
 
 /* ═══ Loading — polished skeleton ═══ */
@@ -1493,7 +1493,7 @@ html.dark .quote-chip--down .quote-chip__pct,html.dark .market-qv-chg--down,html
   .market-workbench-title p{white-space:normal}
   .market-detail-layout,.market-screener-layout,.indicator-library-layout{grid-template-columns:1fr}
   .market-detail-aside,.market-scan-config,.indicator-editor{position:static;max-height:none}
-  .market-detail-aside{display:grid;grid-template-columns:1fr 1fr}
+  .market-detail-aside{display:flex;flex-direction:column;gap:10px}
   .indicator-list{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:640px){
@@ -1871,8 +1871,15 @@ body::after{display:none}
 @media(prefers-reduced-motion:reduce){.app-shell *{animation-duration:.01ms!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 .research-status-notice{padding:11px 13px;margin:10px 0 16px;border:1px solid var(--border2);border-radius:6px;background:var(--accent-bg);color:var(--text2);font-size:11px;line-height:1.8}
 .bubble .research-status-notice{padding:5px 0;margin:10px 0;border:0;border-radius:0;background:none;color:var(--text2);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
-.research-progress{display:flex;align-items:center;gap:8px;margin:12px 0 0;color:var(--text2);font-size:12px;line-height:1.8;overflow-wrap:anywhere}
-.research-progress::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);flex-shrink:0}
+.research-progress{display:inline-flex;align-items:center;gap:9px;margin:8px 0 2px;padding:4px 0;color:var(--text2);font-size:12.5px;line-height:1.6;overflow-wrap:anywhere}
+.research-progress .rp-orbit{position:relative;width:14px;height:14px;border-radius:50%;border:1.5px solid rgba(45,107,88,.22);border-top-color:var(--accent);flex-shrink:0;animation:prismOrbitSpin 1.2s cubic-bezier(.45,.05,.55,.95) infinite;animation-delay:var(--stream-delay,0ms)}
+.dark .research-progress .rp-orbit{border-color:rgba(138,187,158,.2);border-top-color:#8ee0b8}
+.research-progress .rp-orbit::after{content:'';position:absolute;inset:2.5px;border-radius:50%;background:var(--accent);opacity:.7;animation:prismCorePulse 2.4s ease-in-out infinite;animation-delay:var(--stream-delay,0ms)}
+.research-progress .rp-text{font-weight:500;letter-spacing:.01em;background:linear-gradient(100deg,var(--text2) 25%,var(--accent) 50%,var(--text2) 75%);background-size:240% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;animation:prismTextSheen 2.4s linear infinite;animation-delay:var(--stream-delay,0ms)}
+.dark .research-progress .rp-text{background:linear-gradient(100deg,#9aa7a0 25%,#d8f3e5 50%,#9aa7a0 75%);background-size:240% 100%;-webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent}
+@keyframes prismOrbitSpin{to{transform:rotate(360deg)}}
+@keyframes prismCorePulse{0%,100%{transform:scale(.68);opacity:.45}50%{transform:scale(1);opacity:.95}}
+@keyframes prismTextSheen{0%{background-position:120% 50%}100%{background-position:-120% 50%}}
 
 /* Read-only release observation: no production controls are implied. */
 
