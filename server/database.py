@@ -792,6 +792,8 @@ def admin_usage_stats() -> dict:
             "persona_configured_users": 0,
             "persona_traits_total": 0,
             "position_configured_users": 0,
+            "wechat_bound_users": 0,
+            "wechat_ingest_total": 0,
         }
         with suppress(Exception):
             row = db.execute(
@@ -831,6 +833,18 @@ def admin_usage_stats() -> dict:
             private_agent_ops["persona_traits_total"] = int(
                 db.execute("SELECT COUNT(*) FROM user_persona_traits").fetchone()[0] or 0
             )
+        with suppress(Exception):
+            wx_row = db.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN wecom_userid != '' OR ingest_count > 0 THEN 1 ELSE 0 END) AS bound_cnt,
+                    COALESCE(SUM(ingest_count), 0) AS ingest_sum
+                FROM user_wechat_ingest
+                """
+            ).fetchone()
+            if wx_row is not None:
+                private_agent_ops["wechat_bound_users"] = int(wx_row["bound_cnt"] or 0)
+                private_agent_ops["wechat_ingest_total"] = int(wx_row["ingest_sum"] or 0)
     return {
         "totals": dict(totals),
         "users": [dict(row) for row in by_user],
@@ -1443,23 +1457,69 @@ def admin_activity_insights(range_key: str = "7d") -> dict:
     funnel_specs = [
         {
             "id": "market_research",
-            "label": "行情研究到分析",
+            "label": "行情看盘到深度推演",
             "steps": [
-                {"label": "搜索标的", "matches": {("market", "search")}},
                 {
-                    "label": "查看行情",
-                    "matches": {("market", "quote"), ("market", "kline"), ("market", "fundamentals")},
+                    "label": "检索与自选看盘",
+                    "matches": {
+                        ("market", "search"),
+                        ("watchlist", "list"),
+                        ("screener", "scan"),
+                    },
                 },
-                {"label": "启动分析", "matches": {("analysis", "start")}},
+                {
+                    "label": "个股K线与产业链",
+                    "matches": {
+                        ("market", "quote"),
+                        ("market", "kline"),
+                        ("market", "fundamentals"),
+                        ("industry", "stock_radar"),
+                    },
+                },
+                {
+                    "label": "Agent 深度推演",
+                    "matches": {
+                        ("analysis", "start"),
+                        ("copilot", "stream"),
+                        ("chat", "stream"),
+                    },
+                },
             ],
         },
         {
-            "id": "analysis_delivery",
-            "label": "A股分析交付",
+            "id": "radar_intel_loop",
+            "label": "风向催化与情报协同",
             "steps": [
-                {"label": "启动分析", "matches": {("analysis", "start")}},
-                {"label": "打开报告", "matches": {("analysis", "open_report")}},
-                {"label": "保存报告", "matches": {("report", "save_analysis_report")}},
+                {
+                    "label": "浏览风向与期货全景",
+                    "matches": {
+                        ("radar", "feed"),
+                        ("radar", "open"),
+                        ("futures", "overview"),
+                        ("futures", "open"),
+                    },
+                },
+                {
+                    "label": "全球溯源与圈内情报",
+                    "matches": {
+                        ("radar", "enrich"),
+                        ("radar", "briefing"),
+                        ("intel", "feed"),
+                        ("intel", "submit"),
+                        ("intel", "ingest_wecom"),
+                        ("intel", "ingest_webhook"),
+                    },
+                },
+                {
+                    "label": "盯盘守望与复盘对账",
+                    "matches": {
+                        ("private_agent", "watchman"),
+                        ("private_agent", "save_position"),
+                        ("intel", "reconcile"),
+                        ("journal", "update"),
+                        ("report", "save_analysis_report"),
+                    },
+                },
             ],
         },
     ]

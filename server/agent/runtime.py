@@ -215,6 +215,24 @@ def ensure_dialogue(user: str, run: dict) -> dict:
             raise
 
 
+def _coalesce_text_chunks(raw_chunks: list[dict]) -> list[dict]:
+    """Merge adjacent streamed text deltas so saved conversation chunks preserve Markdown blocks/tables."""
+    merged: list[dict] = []
+    for item in raw_chunks:
+        if (
+            isinstance(item, dict)
+            and item.get("t") == "text"
+            and isinstance(item.get("c"), str)
+            and merged
+            and merged[-1].get("t") == "text"
+            and isinstance(merged[-1].get("c"), str)
+        ):
+            merged[-1] = {**merged[-1], "c": merged[-1]["c"] + item["c"]}
+        else:
+            merged.append(item)
+    return merged
+
+
 def _save_assistant_report(user: str, run: dict, payload: str, report: dict) -> int:
     """Serialize the full owner check and final dialogue/report writes together."""
     from ..reports import save_report_snapshot
@@ -1730,7 +1748,7 @@ class NativeAgent:
                 )
                 outcome.research_revision = revision["revision_id"]
                 report_text = full_text
-                report_chunks = chunks
+                report_chunks = _coalesce_text_chunks(chunks)
                 if revision["acceptance_status"] == "blocked":
                     # The hard evidence gate withheld the report body. Deliver only
                     # the evidence-insufficient result: the model's draft must not

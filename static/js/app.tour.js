@@ -6,11 +6,11 @@ Object.assign(App, {
 
   _tourSteps: {
     market: [
-      {sel:".icon-rail-btn[data-workbench-view='market']",title:"行情与跨市场看盘",text:"查看自选股实时涨跌、个股日周月 K 线、财务估值与上下游大宗商品价格锚；也可点顶栏左侧按钮（⌘B）收起列表侧栏。"},
+      {sel:".icon-rail-btn[data-workbench-view='market']",title:"多维 K 线与筹码复盘",text:"支持 60分/日/周/月前复权切换、BOLL 与 VPOC 筹码峰支撑阻力、MACD/KDJ/RSI 联动副图，并自动为本人持仓标出成本与止损线。"},
+      {sel:"#marketChainAnchor",title:"四层穿透式产业链与顺价锚",text:"融合财报 F10 主营构成与微笑曲线毛利水位、近 60 日上下游相关系数与 T-1 领先识别、大宗商品成本/顺价极性叠图，并支持一键穿透二阶隐性卡脖子环节与高频跟踪路标。"},
+      {sel:"#marketIndicatorDock",title:"四维量价体检与单股胜率回测",text:"零延迟解算趋势/动量/筹码分位/量比，支持输入一句话量化条件直接测算本股历史触发 T+5 / T+10 胜率并一键扩展至全市场选股。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，自动划分 T0/T1/T2 级别并联动跨市场实时价格印证。"},
-      {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与盘口体检",text:"零门槛粘贴熟人圈策略观点或产业线索，系统自动提炼条件分支、核验实时盘口涨跌并设置保鲜期（支持匿名分享或仅自己可见）。"},
-      {sel:".icon-rail-btn[data-workbench-view='screener']",title:"全市场选股与指标实验室",text:"直接扫描沪深京全市场量化信号，或用大白话生成参数化技术指标。"},
-      {sel:"#accountMenuBtn",title:"私人助理 · 模型偏好 · 画像模板",text:"打开右上角个人菜单，即可管理「私人仓位底牌与 0-Token 盯盘推送」、自选默认 AI 模型，或一键套用成熟投研画像模板。"},
+      {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
       {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"按 ⌘K 呼出伴随助理：严格按账号物理隔离，自动结合你的私人仓位底牌与圈内鲜活情报对号入座，并附反方证伪视角。"},
     ],
     radar: [
@@ -20,7 +20,8 @@ Object.assign(App, {
       {sel:"#copilotLauncher",title:"一键交由私人 Agent 推演",text:"在任意事件剧本底部点击「交给随行 Agent 结合画像推演」，即可结合你当前的真实仓位给出应对纪律。"},
     ],
     intel: [
-      {sel:".intel-composer-card",title:"零门槛投喂圈内情报",text:"原封不动粘贴群聊策略或调研线索，系统自动拆解空仓/底仓/重仓应对分支并核验当前盘口是否已透支；可自由选「圈内共享（含匿名）」或「仅自己可见」。"},
+      {sel:".intel-composer-card",title:"零门槛粘贴与微信自动去噪",text:"直接粘贴群聊策略或调研线索（自动剥离微信转发人昵称与时间戳），系统自动拆解空仓/底仓/重仓应对分支并核验当前盘口冷热。"},
+      {sel:"#intelWechatBtn",title:"微信原生转发与手机快捷指令秒传",text:"点击配置企业微信「微信插件」转发或复制专属 Webhook 绑定手机轻点背面快捷指令：默认按「圈内共享·匿名」入库，开头带 #私 自动存为仅自己可见。"},
       {sel:"#intelFilterTabs",title:"保鲜期自动淘汰与行情对账",text:"每条情报均带智能保鲜期，过期自动归档不污染 Agent 判断；随时可点击卡片上的「按最新行情对账」检验历史准度。"},
       {sel:"#copilotLauncher",title:"结合本人底牌对号入座",text:"点击任意情报卡片上的「结合我的仓位底牌推演」，私人 Agent 会按你保密的真实仓位成数直接给出贴身建议。"},
     ],
@@ -54,6 +55,8 @@ Object.assign(App, {
 
     // Remove previous highlight
     this._closeTour(false);
+    if (step.sel === "#marketChainAnchor" && this._setStockAsideTab) this._setStockAsideTab("chain");
+    else if (step.sel === "#marketIndicatorDock" && this._setStockAsideTab) this._setStockAsideTab("quant");
     var target = step.sel ? document.querySelector(step.sel) : null;
     var overlay = document.createElement("div");
     overlay.id = "tourOverlay";

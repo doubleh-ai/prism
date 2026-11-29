@@ -537,24 +537,163 @@ Object.assign(App, {
     } catch (e) { return null; }
   },
 
+  _groupSignalRuns: function(kline, rawTimestamps) {
+    var tsMap = {};
+    for (var i = 0; i < kline.length; i++) {
+      tsMap[kline[i].timestamp || kline[i].ts || 0] = i;
+    }
+    var seen = {}, idxs = [];
+    for (var j = 0; j < rawTimestamps.length; j++) {
+      var ix = tsMap[rawTimestamps[j]];
+      if (ix != null && !seen[ix]) { seen[ix] = true; idxs.push(ix); }
+    }
+    idxs.sort(function(a, b) { return a - b; });
+    var runs = [];
+    for (var k = 0; k < idxs.length; k++) {
+      var cur = idxs[k];
+      if (!runs.length || cur > runs[runs.length - 1].endIdx + 1) {
+        var stTs = kline[cur].timestamp || kline[cur].ts || 0;
+        runs.push({startIdx: cur, endIdx: cur, startTs: stTs, endTs: stTs, count: 1});
+      } else {
+        var lastRun = runs[runs.length - 1];
+        lastRun.endIdx = cur;
+        lastRun.endTs = kline[cur].timestamp || kline[cur].ts || 0;
+        lastRun.count += 1;
+      }
+    }
+    return {rawIdxs: idxs, runs: runs};
+  },
+
   _setIndicatorResult: function(name, data, indicator) {
     var visual = data.visual || (indicator && indicator.visual) || {};
+    var kline = Array.isArray(this._lastKline) ? this._lastKline : [];
+    var descBlob = String(name || "") + " " + String((indicator && indicator.description) || "");
+    if (/rsi/i.test(descBlob) && this._klineSubPane !== "rsi") {
+      this._klineSubPane = "rsi";
+    } else if (/kdj/i.test(descBlob) && this._klineSubPane !== "kdj") {
+      this._klineSubPane = "kdj";
+    } else if (/macd/i.test(descBlob) && this._klineSubPane !== "macd") {
+      this._klineSubPane = "macd";
+    }
+    var subBtns = typeof document !== "undefined" && document.querySelectorAll ? document.querySelectorAll("[data-kline-subpane]") : [];
+    for (var sb = 0; sb < subBtns.length; sb++) {
+      subBtns[sb].classList.toggle("active", subBtns[sb].getAttribute("data-kline-subpane") === (this._klineSubPane || "macd"));
+    }
+
     if (data.kind === "signal") {
-      var events = data.events || (data.triggers || []).slice(-30).map(function(t) {
-        return {t: t, label: visual.marker || "▲", name: name, color: visual.color || "#22c55e"};
-      });
-      this._indicatorMarkers = events;
-      this._indicatorTracks = data.tracks || [{name: name, color: visual.color || "#22c55e", events: events}];
-      this._indicatorZones = data.zones || [];
+      var isBear = /死叉|超买|跌破|见顶|空头|下穿|卖出|顶背离/.test(descBlob) || visual.marker === "▼";
+      var rawEvs = Array.isArray(data.events) ? data.events : [];
+      var evByTs = {};
+      for (var ei = 0; ei < rawEvs.length; ei++) evByTs[rawEvs[ei].t] = rawEvs[ei];
+      var rawTriggers = (Array.isArray(data.triggers) && data.triggers.length)
+        ? data.triggers
+        : rawEvs.map(function(e) { return e.t; });
+      var grouped = kline.length ? this._groupSignalRuns(kline, rawTriggers) : {rawIdxs: [], runs: []};
+      var runs = grouped.runs;
+      var entryEvents;
+      if (runs.length) {
+        entryEvents = runs.slice(-24).map(function(run) {
+          var srcEv = evByTs[run.startTs] || {};
+          var spanNote = run.count > 1 ? ("（连续满足 " + run.count + " 根K线）") : "";
+          return {
+            t: run.startTs,
+            label: isBear ? "S" : "B",
+            side: isBear ? "above" : "below",
+            reason: (srcEv.reason || name) + spanNote,
+            days_ago: kline.length - 1 - run.startIdx,
+            span_bars: run.count,
+            name: name,
+            color: isBear ? "#26a69a" : (visual.color || "#f59e0b")
+          };
+        });
+      } else {
+        entryEvents = rawEvs.slice(-20);
+      }
+      var autoZones = (data.zones || []).slice();
+      for (var ri = 0; ri < runs.length; ri++) {
+        if (runs[ri].count >= 2) {
+          autoZones.push({
+            start: runs[ri].startTs,
+            end: runs[ri].endTs,
+            name: name,
+            bear: isBear
+          });
+        }
+      }
+      this._indicatorMarkers = entryEvents;
+      this._indicatorTracks = [{name: name, color: isBear ? "#26a69a" : "#f59e0b", events: entryEvents}];
+      this._indicatorZones = autoZones;
       this._indicatorOverlays = [];
-      this._toast(name + "：历史触发 " + events.length + " 次" + (data.latest ? "，最新K线触发" : ""));
+      this._computeSingleStockBacktest(name, data, indicator, entryEvents, grouped);
+      if (this._setStockAsideTab) this._setStockAsideTab("quant");
+      this._toast(name + "：独立信号 " + (runs.length || entryEvents.length) + " 次" + (data.latest ? " · 当前处于触发区" : ""));
     } else {
       this._indicatorOverlays = [{name: name, points: data.points || [], color: visual.color || "#60a5fa"}];
       this._indicatorMarkers = [];
       this._indicatorTracks = [];
       this._indicatorZones = [];
+      this._activeDockBacktest = {
+        id: indicator ? indicator.id : "",
+        name: name,
+        kind: "plot",
+        latestValue: data.latest_value,
+        barCount: kline.length
+      };
+      if (this._setStockAsideTab) this._setStockAsideTab("quant");
+      if (this._renderIndicatorDock) this._renderIndicatorDock();
       if (data.latest_value != null) this._toast(name + "：最新值 " + Number(data.latest_value).toFixed(2));
     }
+  },
+
+  _computeSingleStockBacktest: function(name, data, indicator, events, groupedOverride) {
+    var kline = Array.isArray(this._lastKline) ? this._lastKline : [];
+    var rawTriggers = Array.isArray(data.triggers) && data.triggers.length
+      ? data.triggers
+      : (events || []).map(function(e) { return e.t; });
+    var grouped = groupedOverride || this._groupSignalRuns(kline, rawTriggers);
+    var idxs = grouped.runs.map(function(r) { return r.startIdx; });
+    var r5 = [], r10 = [], mae5 = [];
+    for (var m = 0; m < idxs.length; m++) {
+      var idx = idxs[m];
+      var entry = Number(kline[idx].close);
+      if (!(entry > 0)) continue;
+      if (idx + 5 < kline.length) {
+        r5.push((Number(kline[idx + 5].close) - entry) / entry * 100);
+        var minLo = entry;
+        for (var d = 1; d <= 5; d++) {
+          var lo = Number(kline[idx + d].low);
+          if (lo < minLo) minLo = lo;
+        }
+        mae5.push((minLo - entry) / entry * 100);
+      }
+      if (idx + 10 < kline.length) {
+        r10.push((Number(kline[idx + 10].close) - entry) / entry * 100);
+      }
+    }
+    function stat(arr) {
+      if (!arr.length) return {n: 0, win: null, avg: null};
+      var wins = 0, sum = 0;
+      for (var k = 0; k < arr.length; k++) { if (arr[k] > 0) wins++; sum += arr[k]; }
+      return {n: arr.length, win: Math.round(wins / arr.length * 100), avg: +(sum / arr.length).toFixed(2)};
+    }
+    var s5 = stat(r5), s10 = stat(r10), sm = stat(mae5);
+    var latestDaysAgo = idxs.length ? (kline.length - 1 - idxs[idxs.length - 1]) : null;
+    this._activeDockBacktest = {
+      id: indicator ? indicator.id : "",
+      name: name,
+      kind: "signal",
+      totalTriggers: idxs.length,
+      n5: s5.n,
+      winRate5: s5.win,
+      avgRet5: s5.avg,
+      n10: s10.n,
+      winRate10: s10.win,
+      avgRet10: s10.avg,
+      avgMae5: sm.avg,
+      latestDaysAgo: latestDaysAgo,
+      barCount: kline.length
+    };
+    if (this._renderIndicatorDock) this._renderIndicatorDock();
   },
 
   _clearIndicators: function() {
@@ -562,6 +701,8 @@ Object.assign(App, {
     this._indicatorMarkers = [];
     this._indicatorTracks = [];
     this._indicatorZones = [];
+    this._activeDockBacktest = null;
+    if (this._renderIndicatorDock) this._renderIndicatorDock();
     this._reRenderKline();
   },
 

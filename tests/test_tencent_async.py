@@ -192,3 +192,128 @@ async def test_tencent_fundamentals_unavailable_when_valuation_fields_blank(netw
     network["handler"] = lambda request: httpx.Response(200, content=payload.encode("gbk"))
     with pytest.raises(ProviderUnavailable):
         await tencent_provider.TencentProvider().get_fundamentals("002050")
+
+
+async def test_tencent_qfq_hfq_and_60m_kline_support(network):
+    tencent_provider._FACTOR_CACHE.clear()
+    kline_payload = [
+        {
+            "day": "2026-10-19",
+            "open": "20.00",
+            "high": "22.00",
+            "low": "19.00",
+            "close": "21.00",
+            "volume": "500",
+        },
+        {
+            "day": "2026-10-20",
+            "open": "21.00",
+            "high": "24.00",
+            "low": "20.00",
+            "close": "22.00",
+            "volume": "800",
+        },
+    ]
+    intraday_payload = [
+        {
+            "day": "2026-10-20 10:30:00",
+            "open": "21.00",
+            "high": "21.80",
+            "low": "20.90",
+            "close": "21.50",
+            "volume": "300",
+        },
+        {
+            "day": "2026-10-20 11:30:00",
+            "open": "21.50",
+            "high": "22.10",
+            "low": "21.40",
+            "close": "22.00",
+            "volume": "400",
+        },
+    ]
+    qfq_js = 'var _sz000977_qfq={"total":2,"data":[{d:"2026-10-19",f:"2.0000"},{d:"2026-10-20",f:"1.0000"}]};'
+    hfq_js = 'var _sz000977_hfq={"total":2,"data":[{d:"2026-10-19",f:"1.5000"},{d:"2026-10-20",f:"2.0000"}]};'
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "scale=60" in url:
+            return httpx.Response(200, json=intraday_payload)
+        if "qfq.js" in url:
+            return httpx.Response(200, text=qfq_js)
+        if "hfq.js" in url:
+            return httpx.Response(200, text=hfq_js)
+        return httpx.Response(200, json=kline_payload)
+
+    network["handler"] = handler
+    provider = tencent_provider.TencentProvider()
+
+    qfq_bars = await provider.get_kline("000977", "1d", 10, adjustment="qfq")
+    assert len(qfq_bars) == 2
+    assert qfq_bars[0].adjustment == "qfq"
+    assert qfq_bars[0].close == pytest.approx(10.5)
+    assert qfq_bars[1].close == pytest.approx(22.0)
+    assert qfq_bars[0].provenance.source == "sina"
+
+    hfq_bars = await provider.get_kline("000977", "1d", 10, adjustment="hfq")
+    assert len(hfq_bars) == 2
+    assert hfq_bars[0].adjustment == "hfq"
+    assert hfq_bars[0].close == pytest.approx(31.5)
+    assert hfq_bars[1].close == pytest.approx(44.0)
+
+    m60_bars = await provider.get_kline("000977", "60m", 10, adjustment="none")
+    assert len(m60_bars) == 2
+    assert m60_bars[0].close == pytest.approx(21.5)
+    assert m60_bars[1].close == pytest.approx(22.0)
+    assert m60_bars[1].timestamp > m60_bars[0].timestamp
+
+
+def test_stock_chain_radar_and_broken_pipe_table_normalizer(monkeypatch):
+    import shutil
+    import subprocess
+
+    from server import industry_router, private_agent
+
+    fake_quotes = {
+        "000977": {"price": 46.81, "change_pct": 10.01, "name": "浪潮信息"},
+        "688256": {"price": 620.0, "change_pct": 4.20, "name": "寒武纪"},
+        "002463": {"price": 39.50, "change_pct": 3.10, "name": "沪电股份"},
+        "601138": {"price": 44.74, "change_pct": 5.12, "name": "工业富联"},
+        "603019": {"price": 68.20, "change_pct": 6.40, "name": "中科曙光"},
+        "CU": {"price": 78500.0, "change_pct": -1.08, "name": "沪铜"},
+        "SN": {"price": 241000.0, "change_pct": 1.85, "name": "沪锡"},
+    }
+    monkeypatch.setattr(
+        private_agent,
+        "fetch_fast_quotes",
+        lambda codes: {c: fake_quotes[c] for c in codes if c in fake_quotes},
+    )
+    radar = industry_router._build_stock_radar_sync("tester", "000977")
+    assert radar["category"] == "AI算力与服务器"
+    assert radar["tier"] == 1
+    assert radar["resonance"]["tone"] == "lead"
+    assert len(radar["stages"]["upstream"]) >= 2
+    assert len(radar["stages"]["peers"]) >= 1
+    assert len(radar["stages"]["downstream"]) >= 1
+    cu_item = next(c for c in radar["commodities"] if c["symbol"] == "CU")
+    assert cu_item["polarity"] == "cost_input"
+    assert cu_item["impact_tone"] == "favorable"
+
+    node = shutil.which("node")
+    assert node
+    js_check = r"""
+    const fs = require('fs'), vm = require('vm'), assert = require('assert');
+    global.marked = {
+      Renderer: function(){ this.link=()=>''; this.image=()=>''; },
+      setOptions(){},
+      parse(s){ return s; }
+    };
+    vm.runInThisContext(fs.readFileSync('static/js/app.util.js', 'utf8'));
+    const broken = '【检验条件】\n\n|\n检验项\n|\n当前状态\n|\n尚未满足\n|\n|---|---|---|\n|\n价格结构\n|\n由3878点反弹到4063点，\n+4.8%\n|\n需回踩不破3950点\n|\n|';
+    const fixed = _balanceMarkdown(broken);
+    assert(fixed.includes('| 检验项 | 当前状态 | 尚未满足 |'), fixed);
+    assert(fixed.includes('| 价格结构 | 由3878点反弹到4063点， +4.8% | 需回踩不破3950点 |'), fixed);
+    console.log('PIPE_TABLE_OK');
+    """
+    proc = subprocess.run([node, "-e", js_check], capture_output=True, text=True, timeout=8)
+    assert proc.returncode == 0 and "PIPE_TABLE_OK" in proc.stdout, proc.stderr

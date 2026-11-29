@@ -73,9 +73,21 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     assert classify_activity(_req("POST", "/api/agent/chat/stream")).feature == "copilot"
     assert classify_activity(_req("GET", "/api/radar/feed")).feature == "radar"
     assert classify_activity(_req("POST", "/api/intel")).feature == "intel"
+    assert classify_activity(_req("GET", "/api/intel/wechat-config")).action == "open_wechat_config"
+    assert classify_activity(_req("POST", "/api/intel/ingest/wecom")).action == "ingest_wecom"
+    assert (
+        classify_activity(_req("POST", "/api/intel/ingest/abc1234567890123456789")).action == "ingest_webhook"
+    )
+    assert classify_activity(_req("PUT", "/api/admin/wecom-callback")).action == "save_wecom_callback"
+    assert classify_activity(_req("POST", "/api/admin/radar-ops/ai/test")).action == "test_radar_ai"
+    assert classify_activity(_req("GET", "/api/admin/radar-ops")) is None
+    assert classify_activity(_req("GET", "/api/admin/billing-ops/summary")) is None
+    assert classify_activity(_req("GET", "/api/admin/users")) is None
     assert classify_activity(_req("PUT", "/api/private-agent/state")).feature == "private_agent"
     assert classify_activity(_req("GET", "/api/futures/overview", "symbol=RB")).feature == "futures"
     assert classify_activity(_req("PUT", "/api/user/model-preference")).feature == "model"
+    deep_act = classify_activity(_req("POST", "/api/industry/stock-radar/000977/deep-mine"))
+    assert deep_act is not None and deep_act.feature == "industry" and deep_act.action == "deep_mine"
 
     csrf = auth_cookies.get("csrf_token", "")
     save_pos = await client.put(
@@ -95,6 +107,22 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
 
     users_resp = await client.get("/api/admin/users", headers=ops_headers)
     assert users_resp.status_code == 200
+    wecom_put = await client.put(
+        "/api/admin/wecom-callback",
+        headers=ops_headers,
+        json={"enabled": False},
+    )
+    assert wecom_put.status_code == 200
+    from server.database import get_db
+
+    with get_db() as db:
+        adm_evt = db.execute(
+            "SELECT username, feature, action, meta_json FROM activity_events "
+            "WHERE feature='admin' AND action='save_wecom_callback' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert adm_evt is not None
+    assert adm_evt["username"] != ""
+    assert "ops_sso:" in adm_evt["meta_json"]
     stats_resp = await client.get("/api/admin/stats", headers=ops_headers)
     assert stats_resp.status_code == 200
     payload = stats_resp.json()
@@ -113,4 +141,45 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
         "persona_configured_users",
         "persona_traits_total",
         "position_configured_users",
+        "wechat_bound_users",
+        "wechat_ingest_total",
     }
+
+
+@pytest.mark.asyncio
+async def test_admin_futures_ops_reads_real_series_and_sqlite_tables(client, ops_headers, monkeypatch):
+    from datetime import UTC, datetime
+
+    from server import database, futures, futures_auto_engine, futures_workspace
+
+    monkeypatch.setattr(
+        futures,
+        "series_history",
+        lambda sym: [{"date": "2026-11-27", "close": 78500.0}] if sym in {"CU", "AU"} else None,
+    )
+    monkeypatch.setattr(futures_workspace, "_overview_basis_dates", {"CU": "2026-11-28", "AU": "2026-11-28"})
+    monkeypatch.setattr(futures_workspace, "_overview_inventory_symbols", {"CU", "RB", "AP"})
+    futures_auto_engine.store_cached_interpretation(
+        "CU", "ev-cu-1", {"summary": "test"}, datetime(2026, 11, 28, 8, 0, tzinfo=UTC)
+    )
+    with database.get_db() as db:
+        db.execute(
+            """INSERT INTO futures_research_journal
+               (id, username, symbol, session, as_of, snapshot_json, choice_id, saved_at, review_json)
+               VALUES ('fj-1', 'admin', 'CU', 'current', '2026-11-27', '{}', 'c1', '2026-11-27T15:00:00+08:00', NULL)"""
+        )
+
+    resp = await client.get("/api/admin/futures-ops", headers=ops_headers)
+    assert resp.status_code == 200
+    fo = resp.json()
+    assert fo["universe_size"] == 46
+    assert fo["bars_symbols"] == 2
+    assert fo["latest_bar_date"] == "2026-11-27"
+    assert fo["spot_symbols"] == 2
+    assert fo["latest_spot_date"] == "2026-11-28"
+    assert fo["inventory_symbols"] == 3
+    assert fo["auto_interpretations"]["ready"] >= 1
+    assert fo["auto_interpretations"]["total"] >= 1
+    assert isinstance(fo["auto_interpretations"]["latest_updated_at"], int)
+    assert fo["journal_tracking"]["total"] >= 1
+    assert fo["journal_tracking"]["pending"] >= 1

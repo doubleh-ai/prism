@@ -88,6 +88,10 @@ def is_admin_user(username: str | None) -> bool:
 def require_admin(request: Request) -> str:
     gw = ops_gateway_identity(request)
     if gw is not None:
+        st = getattr(request, "state", None)
+        if st is not None:
+            st.authenticated_user = gw["user"]
+            st.ops_principal = gw["principal"]
         return gw["user"]
     if request.cookies.get("token"):
         require_auth(request)

@@ -246,6 +246,35 @@ INDUSTRY_TO_FUTURES: dict[str, list[dict[str, str]]] = {
         {"symbol": "AL", "name": "沪铝", "role": "架空导线与开关壳体用铝"},
         {"symbol": "SI", "name": "工业硅", "role": "硅钢片与功率器件上游材料"},
     ],
+    "消费电子与智能硬件": [
+        {"symbol": "CU", "name": "沪铜", "role": "FPC软板与连接器铜箔原料"},
+        {"symbol": "SN", "name": "沪锡", "role": "SMT精密贴装电子焊料"},
+        {"symbol": "AG", "name": "沪银", "role": "导电银浆与触点贵金属"},
+    ],
+    "家电与出海智造": [
+        {"symbol": "CU", "name": "沪铜", "role": "空调两器铜管与电机核心成本"},
+        {"symbol": "AL", "name": "沪铝", "role": "换热翅片与压铸结构件原料"},
+        {"symbol": "HC", "name": "热卷", "role": "白电箱体冷轧基板成本锚"},
+        {"symbol": "PP", "name": "聚丙烯", "role": "家电注塑外壳改性塑料成本"},
+        {"symbol": "EC", "name": "集运欧线", "role": "家电出口海运履约运价锚"},
+    ],
+    "医药生物与创新器械": [
+        {"symbol": "C", "name": "玉米", "role": "抗生素/维生素生物发酵底物原料"},
+        {"symbol": "MA", "name": "甲醇", "role": "大宗医药中间体有机溶剂参考"},
+    ],
+    "煤炭电力与高股息能源": [
+        {"symbol": "JM", "name": "焦煤", "role": "煤炭板块情绪与煤价弹性锚"},
+        {"symbol": "SC", "name": "原油", "role": "全球一次能源热值定价基准"},
+        {"symbol": "SI", "name": "工业硅", "role": "西南枯水期电力成本敏感参照"},
+    ],
+    "稀土": [
+        {"symbol": "CU", "name": "沪铜", "role": "永磁电机电磁线协同金属"},
+        {"symbol": "AL", "name": "沪铝", "role": "轻量化电机壳体结构件"},
+    ],
+    "白酒": [
+        {"symbol": "C", "name": "玉米", "role": "酿造原粮与包装燃料乙醇锚"},
+        {"symbol": "FG", "name": "玻璃", "role": "酒瓶包材硅酸盐成本参考"},
+    ],
 }
 
 

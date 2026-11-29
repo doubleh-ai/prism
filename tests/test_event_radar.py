@@ -172,6 +172,7 @@ async def test_radar_push_config_is_ops_only_masks_secret_and_sends_bark_timesen
     assert denied.status_code == 403
 
     ops_hdrs = _ops_headers(monkeypatch, tmp_path)
+    monkeypatch.setattr(event_radar.config, "GEMINI_API_KEY", "")
     save_resp = await client.put(
         "/api/admin/radar-ops/push",
         headers=ops_hdrs,
@@ -256,7 +257,7 @@ def test_top_level_shell_chrome_and_option_c_brand_contract():
 
     assert 'class="sidebar-foot"' not in app_html
     for html in (app_html, futures_html):
-        assert "favicon.svg?v=170" in html
+        assert "favicon.svg?v=185" in html
         assert "radarTopbarPill" in html
         assert "topbar-account-btn" in html
         assert 'id="versionTag"' in html
@@ -389,6 +390,7 @@ async def test_gemini_grounding_ops_only_header_auth_key_masking_and_daily_circu
     )
 
     ops_hdrs = _ops_headers(monkeypatch, tmp_path)
+    monkeypatch.setattr(event_radar.config, "GEMINI_API_KEY", "")
     user_hdrs = {"X-Requested-With": "XMLHttpRequest"}
     synthetic_key = "AIzaSySyntheticTestKeyForCircuitBreaker99"
 
@@ -454,6 +456,12 @@ async def test_gemini_grounding_ops_only_header_auth_key_masking_and_daily_circu
     bdata = bops.json()
     assert any(c["id"] == "deepseek-flash" for c in bdata["catalog"])
     assert any(c["id"] == "minimax-cn-m3.1-flash" for c in bdata["catalog"])
+    gem_slot = next(s for s in bdata["provider_slots"] if s["slot"] == "gemini")
+    assert gem_slot["configured"] is True
+    gem_cat = next(c for c in bdata["catalog"] if c["id"] == "gemini-2.5-flash")
+    assert gem_cat["configured"] is True
+    assert gem_cat["slot"] == "gemini"
+    assert gem_cat["month_calls"] >= 2
     assert {s["slot"] for s in bdata["provider_slots"]} == {
         "deepseek",
         "minimax_cn",

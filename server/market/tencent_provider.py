@@ -5,9 +5,11 @@ Sina money.finance.sina.com.cn for daily K-line. Release acceptance checks
 their actual reachability separately from this provider implementation.
 """
 
+import bisect
 import json
 import logging
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -30,6 +32,13 @@ _SINA_KLINE_URL = (
 _SINA_FUTURES_KLINE_URL = (
     "https://stock2.finance.sina.com.cn/futures/api/jsonp.php/=/InnerFuturesNewService.getDailyKLine"
 )
+_SINA_FQ_URL = "https://finance.sina.com.cn/realstock/company/{symbol}/{adjustment}.js"
+_FACTOR_PAIR_RE = re.compile(
+    r'["\']?d["\']?\s*:\s*["\'](\d{4}-\d{2}-\d{2})["\'][^}]*?["\']?f["\']?\s*:\s*["\']?([0-9]+(?:\.[0-9]+)?)["\']?'
+)
+_FACTOR_CACHE: dict[tuple[str, str], tuple[float, list[str], list[float]]] = {}
+_FACTOR_LOCK = threading.Lock()
+_FACTOR_TTL = 600.0
 # Continuous futures codes (product letters + "0") are not A-share tickers.
 _FUTURES_CONTINUOUS_RE = re.compile(r"^[A-Za-z]{1,2}0$")
 MAX_BODY_BYTES = 2 * 1024 * 1024
@@ -175,17 +184,27 @@ class TencentProvider:
     async def get_kline(
         self, ticker: str, period: str = "1d", limit: int = 120, *, adjustment: PriceAdjustment = "none"
     ) -> list[KLine]:
-        if adjustment != "none":
-            raise ProviderUnavailable("Sina daily endpoint only supports unadjusted bars")
-        if period not in {"1d", "1w", "1m"}:
-            raise ProviderUnavailable(f"tencent: unsupported K-line period {period}")
         if is_futures_continuous_ticker(ticker):
+            if adjustment != "none":
+                raise ProviderUnavailable("Sina futures daily endpoint only supports unadjusted bars")
+            if period not in {"1d", "1w", "1m"}:
+                raise ProviderUnavailable(f"tencent: unsupported K-line period {period}")
             return await self._futures_kline(ticker, period, limit, adjustment)
+        if adjustment not in {"none", "qfq", "hfq"}:
+            raise ProviderUnavailable("unsupported price adjustment")
+        if period not in {"1d", "1w", "1m", "60m"}:
+            raise ProviderUnavailable(f"tencent: unsupported K-line period {period}")
+        if period == "60m" and adjustment != "none":
+            raise ProviderUnavailable("Sina 60m endpoint only supports unadjusted bars")
         symbol = _sina_symbol(ticker)
-        source_limit = daily_fetch_limit(period, limit)
-        # Sina exposes daily bars here. Weekly/monthly requests fetch enough
+        scale = 60 if period == "60m" else 240
+        source_limit = max(1, int(limit or 1)) if period == "60m" else daily_fetch_limit(period, limit)
+        # Sina exposes daily/60m bars here. Weekly/monthly requests fetch enough
         # source history and are aggregated after normalization.
-        url = f"{_SINA_KLINE_URL}?symbol={urllib.parse.quote(symbol)}&scale=240&ma=no&datalen={source_limit}"
+        url = (
+            f"{_SINA_KLINE_URL}?symbol={urllib.parse.quote(symbol)}"
+            f"&scale={scale}&ma=no&datalen={source_limit}"
+        )
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         try:
             # Run sync urllib in a worker thread so the event loop is free.
@@ -198,6 +217,12 @@ class TencentProvider:
             raise ProviderUnavailable(f"Sina kline bad JSON: {e}") from e
         if not bars or not isinstance(bars, list):
             return []
+        factor_dates: list[str] = []
+        factor_vals: list[float] = []
+        if adjustment in {"qfq", "hfq"}:
+            factor_dates, factor_vals = await get_manager().run_blocking(
+                "market", self._get_sina_factors_sync, symbol, adjustment
+            )
         # This adapter's K-line endpoint is Sina, unlike its Tencent quote path.
         provenance = KLineProvenance(
             source="sina", source_url=url, adapter=self.name, retrieved_at=int(time.time())
@@ -205,24 +230,83 @@ class TencentProvider:
         out: list[KLine] = []
         for b in bars:
             try:
-                ts = market_timestamp(b["day"])
+                raw_day = str(b["day"]).strip()
+                ts = (
+                    market_timestamp(raw_day, "%Y-%m-%d %H:%M:%S")
+                    if " " in raw_day
+                    else market_timestamp(raw_day)
+                )
                 if ts is None:
                     continue
+                o_px = float(b["open"])
+                h_px = float(b["high"])
+                l_px = float(b["low"])
+                c_px = float(b["close"])
+                if adjustment in {"qfq", "hfq"} and factor_dates:
+                    day_key = raw_day[:10]
+                    idx = bisect.bisect_right(factor_dates, day_key) - 1
+                    fac = factor_vals[idx] if idx >= 0 else factor_vals[0]
+                    if fac > 0:
+                        if adjustment == "qfq":
+                            o_px = round(o_px / fac, 3)
+                            h_px = round(h_px / fac, 3)
+                            l_px = round(l_px / fac, 3)
+                            c_px = round(c_px / fac, 3)
+                        else:
+                            o_px = round(o_px * fac, 3)
+                            h_px = round(h_px * fac, 3)
+                            l_px = round(l_px * fac, 3)
+                            c_px = round(c_px * fac, 3)
+                        h_px = max(h_px, o_px, c_px, l_px)
+                        l_px = min(l_px, o_px, c_px, h_px)
                 out.append(
                     KLine(
                         adjustment=adjustment,
                         timestamp=ts,
-                        open=float(b["open"]),
-                        high=float(b["high"]),
-                        low=float(b["low"]),
-                        close=float(b["close"]),
+                        open=o_px,
+                        high=h_px,
+                        low=l_px,
+                        close=c_px,
                         volume=float(b["volume"]),
                         provenance=provenance,
                     )
                 )
             except (KeyError, ValueError):
                 continue
+        if period == "60m":
+            return sorted(out, key=lambda item: item.timestamp)[-limit:]
         return resample_kline(out, period, limit)
+
+    def _get_sina_factors_sync(self, symbol: str, adjustment: str) -> tuple[list[str], list[float]]:
+        cache_key = (symbol, adjustment)
+        now = time.time()
+        with _FACTOR_LOCK:
+            cached = _FACTOR_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < _FACTOR_TTL:
+                return cached[1], cached[2]
+        fq_url = _SINA_FQ_URL.format(
+            symbol=urllib.parse.quote(symbol), adjustment=urllib.parse.quote(adjustment)
+        )
+        req = urllib.request.Request(fq_url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            raw = self._fetch_kline_sync(req, 8)
+        except Exception as e:
+            raise ProviderUnavailable(f"Sina {adjustment} factor fetch failed: {e}") from e
+        by_date: dict[str, float] = {}
+        for day_str, fac_str in _FACTOR_PAIR_RE.findall(raw):
+            try:
+                val = float(fac_str)
+            except ValueError:
+                continue
+            if val > 0:
+                by_date[day_str] = val
+        if not by_date:
+            raise ProviderUnavailable(f"Sina {adjustment} factor payload empty for {symbol}")
+        dates = sorted(by_date.keys())
+        vals = [by_date[d] for d in dates]
+        with _FACTOR_LOCK:
+            _FACTOR_CACHE[cache_key] = (now, dates, vals)
+        return dates, vals
 
     async def _futures_kline(
         self, ticker: str, period: str, limit: int, adjustment: PriceAdjustment

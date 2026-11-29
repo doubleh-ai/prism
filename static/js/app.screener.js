@@ -485,19 +485,141 @@ Object.assign(App, {
     this._syncScannerIndicators(id);
   },
 
+  _renderQuantCheckupDom: function() {
+    var box = document.getElementById("marketQuantCheckup");
+    if (!box) return;
+    var qc = this._lastQuantCheckup;
+    if (!qc) {
+      box.innerHTML = '<div class="mqc-placeholder">正在解算 K 线四维量价结构…</div>';
+      return;
+    }
+    var keys = ["trend", "momentum", "chip", "volume"];
+    var html = '<div class="mqc-grid">';
+    for (var i = 0; i < keys.length; i++) {
+      var cell = qc[keys[i]];
+      if (!cell) continue;
+      html += '<div class="mqc-cell tone-' + escAttr(cell.tone || "neutral") + '">' +
+        '<span class="mqc-k">' + esc(cell.title) + '</span>' +
+        '<b class="mqc-v">' + esc(cell.label) + '</b>' +
+        '<small class="mqc-s">' + esc(cell.sub) + '</small>' +
+      '</div>';
+    }
+    box.innerHTML = html + '</div>';
+  },
+
+  _quickEvalRuleOnStock: async function() {
+    var inp = document.getElementById("marketQuickRuleInp");
+    var btn = document.getElementById("marketQuickRuleBtn");
+    if (!inp) return;
+    var text = (inp.value || "").trim();
+    if (!text) { this._toast("请输入一句量价条件，例如：RSI低于35 或 放量突破20日高点"); return; }
+    if (!this._currentTicker) { this._toast("请先选择一只股票"); return; }
+    if (btn) { btn.disabled = true; btn.textContent = "解算中…"; }
+    try {
+      var tr = await this.api("/api/indicators/translate", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({input: text})
+      });
+      if (!tr.ok) {
+        var err = await tr.json().catch(function() { return {}; });
+        this._toast(err.error || "规则翻译未成功，请换一种量化表述");
+        return;
+      }
+      var preview = await tr.json();
+      var existing = null;
+      for (var i = 0; i < (this._indicators || []).length; i++) {
+        if (this._indicators[i].name === preview.name) { existing = this._indicators[i]; break; }
+      }
+      var targetId = existing ? existing.id : "";
+      if (!targetId) {
+        var sr = await this.api("/api/indicators", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            name: preview.name,
+            kind: preview.kind || "signal",
+            dsl: preview.dsl,
+            description: preview.description || text,
+            params: preview.params || {},
+            plan: preview.plan || {},
+            visual: preview.visual || {},
+            source: "quick_dock"
+          })
+        });
+        if (!sr.ok) { this._toast("保存临时快测指标失败"); return; }
+        targetId = (await sr.json()).id;
+        await this._loadIndicators();
+      }
+      inp.value = "";
+      await this._applyIndicator(targetId);
+    } catch (e) {
+      this._toast("快测执行失败，请稍后重试");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "快测"; }
+    }
+  },
+
   _renderIndicatorDock: function() {
     var dock = document.getElementById("marketIndicatorDock");
     if (!dock) return;
+    var bt = this._activeDockBacktest;
+    var btHtml = "";
+    if (bt) {
+      if (bt.kind === "signal") {
+        var fmtAvg = function(v) { return v == null ? "—" : ((v >= 0 ? "+" : "") + Number(v).toFixed(2) + "%"); };
+        var w5Txt = bt.winRate5 == null ? "样本不足" : (bt.winRate5 + "%");
+        var w10Txt = bt.winRate10 == null ? "样本不足" : (bt.winRate10 + "%");
+        var lastTxt = bt.latestDaysAgo == null ? "未触发" : (bt.latestDaysAgo === 0 ? "最新K线触发" : (bt.latestDaysAgo + " 根前"));
+        var scanAct = bt.id ? ('onclick="App._prepareIndicatorScan(\'' + escAttr(bt.id) + '\')"') : 'onclick="App._showMarketWorkspace(\'screener\')"';
+        btHtml = '<div class="market-bt-card">' +
+          '<div class="mbtc-hd"><b>回测：' + esc(bt.name) + '</b><div><button type="button" onclick="App._clearIndicators()">清除</button><button type="button" class="primary" ' + scanAct + '>扫全市场 ↗</button></div></div>' +
+          '<div class="mbtc-metrics">' +
+            '<div><span>历史触发</span><b>' + esc(String(bt.totalTriggers || 0)) + ' 次</b><small>' + esc(lastTxt) + '</small></div>' +
+            '<div><span>T+5 胜率</span><b class="' + (bt.winRate5 >= 55 ? "up" : (bt.winRate5 != null && bt.winRate5 < 45 ? "down" : "")) + '">' + esc(w5Txt) + '</b><small>均值 ' + esc(fmtAvg(bt.avgRet5)) + '</small></div>' +
+            '<div><span>T+10 胜率</span><b class="' + (bt.winRate10 >= 55 ? "up" : (bt.winRate10 != null && bt.winRate10 < 45 ? "down" : "")) + '">' + esc(w10Txt) + '</b><small>均值 ' + esc(fmtAvg(bt.avgRet10)) + '</small></div>' +
+          '</div>' +
+          '<div class="mbtc-foot">基于当前窗口 ' + esc(String(bt.barCount || 0)) + ' 根 K 线收盘价历史样本回测' + (bt.avgMae5 != null ? ' · 5日最大回撤均值 ' + esc(fmtAvg(bt.avgMae5)) : '') + '</div>' +
+        '</div>';
+      } else {
+        btHtml = '<div class="market-bt-card">' +
+          '<div class="mbtc-hd"><b>叠加：' + esc(bt.name) + '</b><div><button type="button" onclick="App._clearIndicators()">清除</button></div></div>' +
+          '<div class="mbtc-foot">已叠加至主图 · 最新数值 <b>' + (bt.latestValue != null ? Number(bt.latestValue).toFixed(2) : "—") + '</b></div>' +
+        '</div>';
+      }
+    }
+
+    var listHtml = "";
     if (!this._indicators.length) {
-      dock.innerHTML = '<div class="market-dock-head"><h4>指标快测</h4><button type="button" onclick="App._showMarketWorkspace(\'library\')">创建指标</button></div><div class="market-dock-empty">指标库加载中...</div>';
-      return;
+      listHtml = '<div class="market-dock-empty">指标库加载中…</div>';
+    } else {
+      listHtml = '<div class="market-dock-list">';
+      for (var i = 0; i < Math.min(5, this._indicators.length); i++) {
+        var item = this._indicators[i];
+        var isAct = bt && bt.id === item.id;
+        listHtml += '<div class="market-dock-item' + (isAct ? " active" : "") + '">' +
+          '<span><i class="mi-tag ' + (item.kind === "signal" ? "sig" : "plot") + '">' + (item.kind === "signal" ? "信号" : "数值") + "</i><b>" + esc(item.name) + '</b></span>' +
+          '<button type="button" onclick="App._applyIndicator(\'' + escAttr(item.id) + '\')">' + (isAct ? "已叠图" : "回测叠图") + '</button>' +
+        '</div>';
+      }
+      listHtml += '</div>';
     }
-    var html = '<div class="market-dock-head"><h4>指标快测</h4><button type="button" onclick="App._showMarketWorkspace(\'library\')">管理指标</button></div><p class="market-dock-note">直接叠加到当前 K 线，参数可在指标库中微调。</p><div class="market-dock-list">';
-    for (var i = 0; i < Math.min(6, this._indicators.length); i++) {
-      var item = this._indicators[i];
-      html += '<div class="market-dock-item"><span><i class="mi-tag ' + (item.kind === "signal" ? "sig" : "plot") + '">' + (item.kind === "signal" ? "信号" : "数值") + "</i><b>" + esc(item.name) + '</b></span><button type="button" onclick="App._applyIndicator(\'' + escAttr(item.id) + '\')">试算</button></div>';
+
+    dock.innerHTML =
+      '<div class="market-dock-head"><h4>量价体检与信号回测</h4><button type="button" onclick="App._showMarketWorkspace(\'library\')">指标库</button></div>' +
+      '<div id="marketQuantCheckup"></div>' +
+      btHtml +
+      '<form class="market-quick-rule" onsubmit="event.preventDefault();App._quickEvalRuleOnStock()">' +
+        '<input id="marketQuickRuleInp" type="text" maxlength="80" placeholder="一句话测本股胜率，如：RSI低于35 / 放量突破…">' +
+        '<button id="marketQuickRuleBtn" type="submit">快测</button>' +
+      '</form>' +
+      listHtml +
+      '<button type="button" class="market-dock-scan" onclick="App._showMarketWorkspace(\'screener\')">用指标扫描全市场 ↗</button>';
+    var qBadge = typeof document !== "undefined" && document.getElementById ? document.getElementById("marketAsideQuantBadge") : null;
+    if (qBadge) {
+      qBadge.textContent = bt ? " · 已叠图" : "";
     }
-    dock.innerHTML = html + '</div><button type="button" class="market-dock-scan" onclick="App._showMarketWorkspace(\'screener\')">用指标扫描全市场</button>';
+    this._renderQuantCheckupDom();
   }
 
 });

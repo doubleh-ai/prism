@@ -201,6 +201,61 @@ def _env_key_for_slot(slot_meta: dict[str, Any]) -> str:
     return val.strip()
 
 
+_DYNAMIC_GEMINI_MODEL_IDS: set[str] = set()
+
+
+def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
+    """Read shared platform Gemini key and discovered Google models from Event Radar tables if present."""
+    radar_key = ""
+    discovered: dict[str, dict[str, Any]] = {}
+    with get_db() as db:
+        try:
+            row = db.execute(
+                "SELECT api_key, model FROM user_radar_ai_config WHERE username='__system__'"
+            ).fetchone()
+            if row:
+                if row["api_key"]:
+                    radar_key = str(row["api_key"]).strip()
+                sel_m = str(row["model"] or "").strip()
+                if (
+                    sel_m
+                    and sel_m.startswith("gemini-")
+                    and (sel_m not in config.MODELS or sel_m in _DYNAMIC_GEMINI_MODEL_IDS)
+                ):
+                    discovered[sel_m] = {
+                        "id": sel_m,
+                        "display_name": sel_m,
+                        "context_window": "1M",
+                        "input_usd_per_1m": 0.30,
+                        "output_usd_per_1m": 2.50,
+                    }
+        except Exception:
+            pass
+        try:
+            for r in db.execute(
+                "SELECT model_id, display_name, input_limit, output_limit, input_usd_per_1m, output_usd_per_1m "
+                "FROM radar_discovered_models ORDER BY model_id"
+            ).fetchall():
+                mid = str(r["model_id"] or "").strip()
+                if mid:
+                    in_lim = int(r["input_limit"] or 0)
+                    ctx = (
+                        f"{round(in_lim / 1_000_000)}M"
+                        if in_lim >= 1_000_000
+                        else (f"{round(in_lim / 1000)}K" if in_lim > 0 else "1M")
+                    )
+                    discovered[mid] = {
+                        "id": mid,
+                        "display_name": str(r["display_name"] or mid),
+                        "context_window": ctx,
+                        "input_usd_per_1m": float(r["input_usd_per_1m"] or 0.30),
+                        "output_usd_per_1m": float(r["output_usd_per_1m"] or 2.50),
+                    }
+        except Exception:
+            pass
+    return radar_key, discovered
+
+
 def sync_ops_provider_credentials() -> list[dict[str, Any]]:
     """Apply Ops-saved provider credentials strictly per-slot without cross-provider inheritance."""
     init_billing_ops_db()
@@ -210,11 +265,49 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
                 "api_key": str(r["api_key"] or ""),
                 "model_override": str(r["model_override"] or ""),
                 "updated_at": float(r["updated_at"] or 0.0),
+                "from_radar": False,
             }
             for r in db.execute(
                 "SELECT slot, api_key, model_override, updated_at FROM ops_provider_credentials"
             ).fetchall()
         }
+
+    radar_gemini_key, discovered_gemini = _load_radar_gemini_state()
+    if "gemini" not in rows and radar_gemini_key:
+        rows["gemini"] = {
+            "api_key": radar_gemini_key,
+            "model_override": "",
+            "updated_at": 0.0,
+            "from_radar": True,
+        }
+
+    # Reconcile dynamically discovered Gemini models with current database state (hermetic across test DBs)
+    for stale_id in list(_DYNAMIC_GEMINI_MODEL_IDS):
+        if stale_id not in discovered_gemini:
+            config.MODELS.pop(stale_id, None)
+            MODEL_RATE_CARD.pop(stale_id, None)
+            _DYNAMIC_GEMINI_MODEL_IDS.discard(stale_id)
+
+    for mid, dmeta in discovered_gemini.items():
+        if mid not in config.MODELS:
+            config.MODELS[mid] = {
+                "name": dmeta["display_name"],
+                "protocol": "gemini_generate_content",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta",
+                "api_key": config.GEMINI_API_KEY,
+                "model": mid,
+                "_dynamic_loaded": True,
+            }
+            _DYNAMIC_GEMINI_MODEL_IDS.add(mid)
+        if mid not in MODEL_RATE_CARD:
+            MODEL_RATE_CARD[mid] = {
+                "vendor": "Google Gemini",
+                "upstream_model": mid,
+                "input_usd_per_1m": dmeta["input_usd_per_1m"],
+                "output_usd_per_1m": dmeta["output_usd_per_1m"],
+                "context_window": dmeta["context_window"],
+                "note": "Google 官方动态加载模型 · 可用 Ultra 赠金抵扣",
+            }
 
     # Only mutate config.MODELS for slots explicitly managed in ops_provider_credentials
     # so synthetic test fixtures (when ops_provider_credentials is empty) remain untouched.
@@ -226,7 +319,12 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
         effective_key = rec["api_key"] or _env_key_for_slot(meta)
         setattr(config, str(meta["config_attr"]), effective_key)
         expected_ep = str(meta["endpoint"]).rstrip("/")
-        for mid in meta["models"]:
+        slot_model_ids = (
+            [*meta["models"], *(m for m in discovered_gemini if m not in meta["models"])]
+            if slot == "gemini"
+            else list(meta["models"])
+        )
+        for mid in slot_model_ids:
             m_entry = config.MODELS.get(mid)
             if not m_entry or str(m_entry.get("base_url", "")).rstrip("/") != expected_ep:
                 continue
@@ -261,7 +359,7 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
         eff_key = "" if is_synthetic_test else live_key
         source = "none"
         if rec and rec["api_key"]:
-            source = "ops"
+            source = "radar" if rec.get("from_radar") else "ops"
         elif eff_key:
             source = "env"
         model_override = (
@@ -269,13 +367,18 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
             if meta.get("needs_model_name")
             else ""
         )
+        slot_models = (
+            [*meta["models"], *(m for m in discovered_gemini if m not in meta["models"])]
+            if slot == "gemini"
+            else list(meta["models"])
+        )
         out.append(
             {
                 "slot": slot,
                 "label": meta["label"],
                 "endpoint": meta["endpoint"],
                 "placeholder": meta["placeholder"],
-                "models": list(meta["models"]),
+                "models": slot_models,
                 "configured": bool(eff_key) and (not meta.get("needs_model_name") or bool(model_override)),
                 "source": source,
                 "masked_key": _mask_key(eff_key),
@@ -343,6 +446,18 @@ def save_ops_provider_credential(
                  updated_at=excluded.updated_at""",
             [slot, clean_key, clean_model, now],
         )
+        if slot == "gemini" and clean_key:
+            try:
+                existing_radar = db.execute(
+                    "SELECT api_key FROM user_radar_ai_config WHERE username='__system__'"
+                ).fetchone()
+                if existing_radar and not existing_radar["api_key"]:
+                    db.execute(
+                        "UPDATE user_radar_ai_config SET api_key=?, updated_at=? WHERE username='__system__'",
+                        [clean_key, now],
+                    )
+            except Exception:
+                pass
     return sync_ops_provider_credentials()
 
 
@@ -540,6 +655,22 @@ def compute_prism_spend_summary() -> dict[str, Any]:
             GROUP BY model_id, day, status
             """
         ).fetchall()
+        try:
+            radar_rows = db.execute(
+                """
+                SELECT model, day, month,
+                       COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS in_tok,
+                       COALESCE(SUM(output_tokens), 0) AS out_tok,
+                       COALESCE(SUM(cost_usd), 0.0) AS cost_usd
+                FROM radar_ai_call_ledger
+                WHERE month=?
+                GROUP BY model, day, month
+                """,
+                [month_prefix],
+            ).fetchall()
+        except Exception:
+            radar_rows = []
 
     today_stats = {"calls": 0, "unknown_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
     month_stats = {"calls": 0, "unknown_calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
@@ -575,21 +706,60 @@ def compute_prism_spend_summary() -> dict[str, Any]:
             m_acc["output_tokens"] += out_tok
             m_acc["cost_usd"] = round(m_acc["cost_usd"] + cost, 6)
 
+    for rr in radar_rows:
+        mid = str(rr["model"] or "gemini-3.8-flash")
+        calls = int(rr["calls"] or 0)
+        in_tok = int(rr["in_tok"] or 0)
+        out_tok = int(rr["out_tok"] or 0)
+        cost = round(float(rr["cost_usd"] or 0.0), 6)
+        m_acc = by_model_month.setdefault(
+            mid, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
+        )
+        m_acc["calls"] += calls
+        m_acc["input_tokens"] += in_tok
+        m_acc["output_tokens"] += out_tok
+        m_acc["cost_usd"] = round(m_acc["cost_usd"] + cost, 6)
+
     today_stats["cost_cny"] = round(today_stats["cost_usd"] * USD_TO_CNY, 4)
     month_stats["cost_cny"] = round(month_stats["cost_usd"] * USD_TO_CNY, 4)
+
+    slot_by_model: dict[str, dict[str, Any]] = {}
+    for ps in provider_slots:
+        for pm in ps.get("models") or []:
+            slot_by_model[str(pm)] = ps
+
+    probes_map = (
+        (_provider_probe_cache.get("providers") or {}) if isinstance(_provider_probe_cache, dict) else {}
+    )
 
     catalog = []
     for mid, mcfg in config.MODELS.items():
         st = configuration_status(mcfg)
         rc = MODEL_RATE_CARD.get(mid, {})
         m_use = by_model_month.get(mid, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
+        ps = slot_by_model.get(mid, {})
+        slot_id = str(ps.get("slot") or "")
+        probe_slot_key = "minimax_global" if slot_id == "minimax" else slot_id
+        p_info = probes_map.get(probe_slot_key) or {}
+        probed_models = p_info.get("models") if isinstance(p_info.get("models"), list) else []
+        upstream_id = str(mcfg.get("model") or rc.get("upstream_model") or "")
+        upstream_verified = bool(
+            mcfg.get("_dynamic_loaded")
+            or (probed_models and (upstream_id in probed_models or mid in probed_models))
+        )
         catalog.append(
             {
                 "id": mid,
                 "name": mcfg.get("name", mid),
-                "upstream_model": mcfg.get("model") or rc.get("upstream_model") or "",
+                "upstream_model": upstream_id,
                 "vendor": rc.get("vendor") or st.get("endpoint_host"),
+                "slot": slot_id,
+                "slot_label": ps.get("label") or rc.get("vendor") or "",
                 "configured": st["configured"],
+                "credential_source": ps.get("source") or ("env" if st["configured"] else "none"),
+                "masked_key": ps.get("masked_key") or "",
+                "dynamic_loaded": bool(mcfg.get("_dynamic_loaded")),
+                "upstream_verified": upstream_verified,
                 "context_window": rc.get("context_window", "—"),
                 "input_usd_per_1m": rc.get("input_usd_per_1m"),
                 "output_usd_per_1m": rc.get("output_usd_per_1m"),
@@ -619,6 +789,7 @@ def probe_upstream_providers() -> dict[str, Any]:
 
     Never returns, logs, or echoes any API key material.
     """
+    sync_ops_provider_credentials()
     providers: dict[str, Any] = {}
 
     # 1. DeepSeek (/user/balance + /models)
@@ -750,24 +921,17 @@ def probe_upstream_providers() -> dict[str, Any]:
     else:
         providers["kimi"] = {"configured": False}
 
-    # 5. Google Gemini (/v1beta/models)
+    # 5. Google Gemini (/v1beta/models + sync into radar_discovered_models)
     gm_key = (config.GEMINI_API_KEY or "").strip()
-    if gm_key:
+    if gm_key and gm_key != "synthetic-isolated-test":
         gm_info: dict[str, Any] = {"configured": True, "models": [], "status": "ok"}
         try:
-            with public_network.sync_client(timeout=6.0) as client:
-                r = client.get(
-                    "https://generativelanguage.googleapis.com/v1beta/models",
-                    headers={"x-goog-api-key": gm_key},
-                )
-                if r.status_code == 200:
-                    gm_info["models"] = [
-                        str(m.get("name", "")).removeprefix("models/")
-                        for m in ((r.json() or {}).get("models") or [])
-                        if isinstance(m, dict) and "gemini-" in str(m.get("name", ""))
-                    ][:20]
-                else:
-                    gm_info["status"] = f"http_{r.status_code}"
+            from . import event_radar
+
+            disc = event_radar.discover_gemini_models(event_radar.SYSTEM_OWNER)
+            gm_info["models"] = [str(m["id"]) for m in disc if m.get("discovered")][:25] or [
+                str(m["id"]) for m in disc[:10]
+            ]
         except Exception as exc:
             gm_info["status"] = f"error:{type(exc).__name__}"
         providers["gemini"] = gm_info

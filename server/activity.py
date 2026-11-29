@@ -39,10 +39,12 @@ _SKIP_PREFIXES = (
 _SKIP_PATHS = {
     "/api/activity",
     "/api/me",
+    "/api/ops/me",
     "/api/models",
     "/api/skills",
     "/api/admin/stats",
     "/api/admin/health",
+    "/api/admin/futures-ops",
 }
 
 
@@ -69,12 +71,16 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path == "/api/releases":
         return ActivityEventSpec("release", "open_changelog")
 
+    if path == "/api/admin/users-batch/quota" and method == "PUT":
+        return ActivityEventSpec("admin", "batch_user_quota")
     if path.startswith("/api/admin/users"):
         username = _part(path, 3)
         if path == "/api/admin/users" and method == "GET":
-            return ActivityEventSpec("admin", "open_users")
+            return None
         if path == "/api/admin/users" and method == "POST":
             return ActivityEventSpec("admin", "create_user")
+        if path.endswith("/quota"):
+            return ActivityEventSpec("admin", "update_user_quota", "user", username)
         if path.endswith("/password"):
             return ActivityEventSpec("admin", "reset_password", "user", username)
         if path.endswith("/status"):
@@ -168,6 +174,11 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path.startswith("/api/reports/"):
         return ActivityEventSpec("report", "open_file")
 
+    if path.startswith("/api/industry/stock-radar/"):
+        ticker = _part(path, 3)
+        if path.endswith("/deep-mine"):
+            return ActivityEventSpec("industry", "deep_mine", "ticker", ticker)
+        return ActivityEventSpec("industry", "stock_radar", "ticker", ticker)
     if path.startswith("/api/industry/"):
         action = _part(path, 2) or "open"
         return ActivityEventSpec("industry", action)
@@ -192,6 +203,14 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("intel", "feed")
     if path == "/api/intel" and method == "POST":
         return ActivityEventSpec("intel", "submit")
+    if path == "/api/intel/wechat-config":
+        return ActivityEventSpec("intel", "save_wechat_config" if method != "GET" else "open_wechat_config")
+    if path == "/api/intel/wechat-config/rotate":
+        return ActivityEventSpec("intel", "rotate_wechat_key")
+    if path == "/api/intel/ingest/wecom":
+        return ActivityEventSpec("intel", "ingest_wecom")
+    if path.startswith("/api/intel/ingest/"):
+        return ActivityEventSpec("intel", "ingest_webhook")
     if path.startswith("/api/intel/"):
         if path.endswith("/endorse"):
             return ActivityEventSpec("intel", "endorse")
@@ -237,10 +256,58 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path.startswith("/api/scans") or path.startswith("/api/screener"):
         return ActivityEventSpec("screener", _part(path, 2) or method.lower())
 
+    if path == "/api/admin/wecom-callback":
+        return ActivityEventSpec("admin", "save_wecom_callback") if method != "GET" else None
+    if path.startswith("/api/admin/radar-ops"):
+        if method == "GET":
+            return None
+        if path.endswith("/ai/test"):
+            return ActivityEventSpec("admin", "test_radar_ai")
+        if path.endswith("/ai/discover-models"):
+            return ActivityEventSpec("admin", "discover_radar_models")
+        if path.endswith("/ai"):
+            return ActivityEventSpec("admin", "save_radar_ai")
+        if path.endswith("/push/test") or "/push/channels/" in path and path.endswith("/test"):
+            return ActivityEventSpec("admin", "test_radar_push")
+        return ActivityEventSpec("admin", "save_radar_push")
+    if path.startswith("/api/admin/billing-ops"):
+        if method == "GET":
+            return None
+        if path.endswith("/probe"):
+            return ActivityEventSpec("admin", "probe_providers")
+        if "/providers/" in path:
+            return ActivityEventSpec("admin", "save_provider_key", "provider", _part(path, 4))
+        return ActivityEventSpec("admin", "billing-ops")
+    if path.startswith("/api/admin/model-routes"):
+        if method == "GET":
+            return None
+        return ActivityEventSpec("admin", "update_model_route", "route", _part(path, 3))
     if path.startswith("/api/admin/"):
+        if method == "GET":
+            return None
         return ActivityEventSpec("admin", _part(path, 2) or method.lower())
 
     return ActivityEventSpec("api", method.lower(), "path", path)
+
+
+def _resolve_request_actor(request: Request) -> str:
+    """Resolve authenticated actor from session cookie or loopback Ops 2FA gateway."""
+    cookie_user = username_from_request_token(request.cookies.get("token") or "")
+    if cookie_user:
+        return cookie_user
+    state_user = getattr(request.state, "authenticated_user", "")
+    if state_user:
+        return str(state_user)
+    if request.headers.get("X-Prism-Ops-Token"):
+        try:
+            from .auth import ops_gateway_identity
+
+            gw = ops_gateway_identity(request)
+            if gw and gw.get("user"):
+                return str(gw["user"])
+        except Exception:
+            pass
+    return ""
 
 
 class ActivityMiddleware(BaseHTTPMiddleware):
@@ -256,7 +323,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                 from .diagnostics import record_diagnostic
 
                 record_diagnostic(
-                    username=username_from_request_token(request.cookies.get("token") or "") or "",
+                    username=_resolve_request_actor(request),
                     kind="server_exception",
                     severity="critical",
                     component="api",
@@ -281,7 +348,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                 from .diagnostics import record_diagnostic
 
                 record_diagnostic(
-                    username=username_from_request_token(request.cookies.get("token") or "") or "",
+                    username=_resolve_request_actor(request),
                     kind="server_http_5xx",
                     severity="error",
                     component="api",
@@ -299,10 +366,14 @@ class ActivityMiddleware(BaseHTTPMiddleware):
         if not spec:
             return response
         try:
-            username = username_from_request_token(request.cookies.get("token") or "")
+            username = _resolve_request_actor(request)
             status = "success" if response.status_code < 400 else "failed"
+            meta = {**spec.meta, "method": request.method.upper(), "status_code": response.status_code}
+            ops_principal = getattr(request.state, "ops_principal", "")
+            if ops_principal:
+                meta["via"] = f"ops_sso:{ops_principal}"
             record_activity(
-                username=username or "",
+                username=username,
                 feature=spec.feature,
                 action=spec.action,
                 target_type=spec.target_type,
@@ -310,7 +381,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                 target_label=spec.target_label,
                 status=status,
                 duration_ms=int((time.perf_counter() - started) * 1000),
-                meta={**spec.meta, "method": request.method.upper(), "status_code": response.status_code},
+                meta=meta,
                 request=request,
             )
         except Exception:

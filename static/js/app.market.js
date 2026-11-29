@@ -4,8 +4,16 @@
 
 Object.assign(App, {
   _currentKlineLimit: 120,
-  _klinePeriodLimits: {'1d':120, '1w':104, '1m':60},
+  _klinePeriodLimits: {'60m':80, '1d':120, '1w':104, '1m':60},
   _klineMaVisible: {MA5:true, MA10:true, MA20:true, MA60:false},
+  _currentAdjustment: 'qfq',
+  _klineSubPane: 'macd',
+  _klineBollVisible: false,
+  _klineVpocVisible: true,
+  _klineCompare: null,
+  _privateStockAnnotations: null,
+  _lastQuantCheckup: null,
+  _activeDockBacktest: null,
   _cockpitChains: null,
   _currentLatestPrice: null,
 
@@ -416,19 +424,40 @@ Object.assign(App, {
     this._currentTicker = ticker;
     this._currentName = name || '';
     this._currentLatestPrice = null;
+    this._privateStockAnnotations = null;
+    this._activeDockBacktest = null;
+    if (this._klineCompare && this._klineCompare.kind === 'stock' && this._normalizeTicker(this._klineCompare.code) === this._normalizeTicker(ticker)) {
+      this._klineCompare = null;
+    }
     this._renderWatchlist();
     this._renderQuoteCard(ticker, name);
     this._renderKline(ticker, this._currentPeriod);
     this._renderFundamentals(ticker);
     if (this._renderStockIndustryAnchor) this._renderStockIndustryAnchor(ticker);
+    if (this._klineCompare && this._refreshKlineCompareSeries) this._refreshKlineCompareSeries();
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     this._closeMobileSidebar();
   },
   _invalidateKline: function() {
     this._lastKline = null;
     this._klineIdentity = null;
+    this._klineLoadedKey = null;
+    this._lastQuantCheckup = null;
     this._indicatorOverlays = []; this._indicatorMarkers = []; this._indicatorTracks = []; this._indicatorZones = [];
     this._indicatorEvalSeq = (this._indicatorEvalSeq || 0) + 1;
+  },
+  _stockAsideTab: 'chain',
+  _setStockAsideTab: function(tab) {
+    if (tab !== 'chain' && tab !== 'quant') return;
+    this._stockAsideTab = tab;
+    var chainEl = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketChainAnchor') : null;
+    var quantEl = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketIndicatorDock') : null;
+    if (chainEl && chainEl.classList) chainEl.classList.toggle('aside-tab-hidden', tab !== 'chain');
+    if (quantEl && quantEl.classList) quantEl.classList.toggle('aside-tab-hidden', tab !== 'quant');
+    var btns = typeof document !== 'undefined' && document.querySelectorAll ? document.querySelectorAll('[data-stock-aside-tab]') : [];
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-stock-aside-tab') === tab);
+    }
   },
   _fmtVolume: function(v) {
     var n = Number(v);
@@ -441,12 +470,22 @@ Object.assign(App, {
     var sequence = this._marketSelectionSeq;
     var inner = document.getElementById('marketPanelInner');
     if (!inner) return;
+    var curAside = this._stockAsideTab || 'chain';
     inner.innerHTML =
       '<div class="market-detail-layout"><div class="market-detail-primary">' +
         '<div class="market-quote-card"><div class="market-loading-state">加载 ' + esc(ticker) + ' 行情中…</div></div>' +
+        '<div class="market-fundamentals market-fund-strip"></div>' +
         '<div class="market-kline-wrap"></div>' +
-      '</div><aside class="market-detail-aside"><div class="market-fundamentals"></div><div class="market-chain-anchor" id="marketChainAnchor"><h4>产业链与商品锚</h4><div class="market-fund-unavailable">同步中…</div></div><div class="market-indicator-dock" id="marketIndicatorDock"></div></aside></div>';
+      '</div><aside class="market-detail-aside">' +
+        '<div class="market-aside-tabs" role="tablist">' +
+          '<button type="button" class="market-aside-tab' + (curAside === 'chain' ? ' active' : '') + '" data-stock-aside-tab="chain" onclick="App._setStockAsideTab(\'chain\')">产业链与商品锚</button>' +
+          '<button type="button" class="market-aside-tab' + (curAside === 'quant' ? ' active' : '') + '" data-stock-aside-tab="quant" onclick="App._setStockAsideTab(\'quant\')">量价体检与回测<span id="marketAsideQuantBadge"></span></button>' +
+        '</div>' +
+        '<div class="market-chain-anchor' + (curAside !== 'chain' ? ' aside-tab-hidden' : '') + '" id="marketChainAnchor"><h4>产业链与商品锚</h4><div class="market-fund-unavailable">同步中…</div></div>' +
+        '<div class="market-indicator-dock' + (curAside !== 'quant' ? ' aside-tab-hidden' : '') + '" id="marketIndicatorDock"></div>' +
+      '</aside></div>';
     if (this._renderIndicatorDock) this._renderIndicatorDock();
+    if (this._loadPrivateStockAnnotations) this._loadPrivateStockAnnotations(ticker);
     var r;
     try { r = await this.api('/api/quote/' + encodeURIComponent(ticker)); }
     catch (error) { r = {ok:false}; }
@@ -547,38 +586,249 @@ Object.assign(App, {
     var adjustments = {none:"不复权", qfq:"前复权", hfq:"后复权"};
     var adjustment = Object.prototype.hasOwnProperty.call(adjustments, data.adjustment) ? adjustments[data.adjustment] : "未记录";
     var cache = data.stale === true ? '已过期，使用备用记录' : data.stale === false ? '有效期内' : '未记录';
-    return '<div class="market-kline-provenance"><div class="market-kline-facts">' +
+    var lastShort = dateLabel(lastDate, true);
+    return '<details class="market-kline-provenance">' +
+      '<summary class="market-kline-prov-summary">' +
+        '<span class="market-kline-prov-pill">' + esc(adjustment) + ' · ' + esc(source) + ' · 截至 ' + esc(lastShort) + '</span>' +
+        '<span class="market-kline-prov-toggle">溯源与口径详情 ▾</span>' +
+      '</summary>' +
+      '<div class="market-kline-facts">' +
       '<p><span>数据来源</span>' + sourceHtml + '</p>' +
       (channel ? '<p><span>获取渠道</span>' + esc(channel) + '</p>' : '') +
       '<p><span>价格口径</span>' + esc(adjustment) + '</p>' +
-      '<p><span>最后数据日期</span>' + esc(dateLabel(lastDate, true)) + '</p>' +
+      '<p><span>最后数据日期</span>' + esc(lastShort) + '</p>' +
       '<p><span>采集时间</span>' + esc(dateLabel(data.retrieved_at, false)) + '</p>' +
       '<p><span>缓存状态</span>' + esc(cache) + '</p></div>' +
-      '<p class="market-kline-note">数据日期为最后一根记录所含的日期，不代表采集时间；尚未确认当日收盘或周、月数据的完整性。缓存状态不代表行情新鲜度。</p></div>';
+      '<p class="market-kline-note">数据日期为最后一根记录所含的日期，不代表采集时间；尚未确认当日收盘或周、月数据的完整性。缓存状态不代表行情新鲜度。</p></details>';
+  },
+  _setKlineAdjustment: function(adj) {
+    if (['qfq', 'none', 'hfq'].indexOf(adj) < 0) return;
+    if (this._currentAdjustment === adj && this._currentPeriod !== '60m') return;
+    this._currentAdjustment = adj;
+    if (this._currentPeriod === '60m') this._currentPeriod = '1d';
+    if (this._currentTicker) this._renderKline(this._currentTicker, this._currentPeriod, this._currentKlineLimit);
+  },
+  _setKlineSubPane: function(pane) {
+    if (['macd', 'kdj', 'rsi', 'vol'].indexOf(pane) < 0) return;
+    this._klineSubPane = pane;
+    var btns = document.querySelectorAll('[data-kline-subpane]');
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].classList.toggle('active', btns[i].getAttribute('data-kline-subpane') === pane);
+    }
+    if (this._reRenderKline) this._reRenderKline();
+  },
+  _toggleKlineExtraOverlay: function(kind, btnEl) {
+    if (kind === 'boll') this._klineBollVisible = !this._klineBollVisible;
+    else if (kind === 'vpoc') this._klineVpocVisible = !this._klineVpocVisible;
+    if (btnEl) {
+      var on = kind === 'boll' ? this._klineBollVisible : this._klineVpocVisible;
+      btnEl.classList.toggle('active', !!on);
+    }
+    if (this._reRenderKline) this._reRenderKline();
+  },
+  toggleKlineCompare: async function(code, label, kind) {
+    if (!code) {
+      this._klineCompare = null;
+      this._syncKlineCompareButtons();
+      if (this._reRenderKline) this._reRenderKline();
+      return;
+    }
+    var normCode = String(code).trim();
+    if (this._klineCompare && this._klineCompare.code === normCode) {
+      this._klineCompare = null;
+      this._syncKlineCompareButtons();
+      if (this._reRenderKline) this._reRenderKline();
+      return;
+    }
+    this._klineCompare = {code: normCode, label: label || normCode, kind: kind || 'index', map: null, loading: true};
+    this._syncKlineCompareButtons();
+    await this._refreshKlineCompareSeries();
+  },
+  _refreshKlineCompareSeries: async function() {
+    var cmp = this._klineCompare;
+    if (!cmp || !cmp.code) return;
+    var reqCode = cmp.code;
+    var period = (this._currentPeriod === '60m') ? '1d' : (this._currentPeriod || '1d');
+    var limit = Math.max(120, Number(this._currentKlineLimit || 120));
+    var adj = (cmp.kind === 'stock' && period !== '60m') ? (this._currentAdjustment || 'qfq') : 'none';
+    try {
+      var r = await this.api('/api/quote/' + encodeURIComponent(reqCode) + '/kline?period=' + encodeURIComponent(period) + '&limit=' + limit + '&adjustment=' + encodeURIComponent(adj));
+      if (!this._klineCompare || this._klineCompare.code !== reqCode) return;
+      if (!r.ok && adj !== 'none') {
+        r = await this.api('/api/quote/' + encodeURIComponent(reqCode) + '/kline?period=' + encodeURIComponent(period) + '&limit=' + limit + '&adjustment=none');
+      }
+      if (!r.ok) {
+        if (this._toast) this._toast('对比标的 K 线暂不可用：' + (cmp.label || reqCode));
+        this._klineCompare = null;
+        this._syncKlineCompareButtons();
+        return;
+      }
+      var d = await r.json();
+      var bars = d.kline || [];
+      var map = {};
+      var fmt = new Intl.DateTimeFormat('sv-SE', {timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'});
+      for (var i = 0; i < bars.length; i++) {
+        var ts = bars[i].ts || bars[i].timestamp || 0;
+        if (!ts) continue;
+        map[fmt.format(new Date(ts * 1000))] = Number(bars[i].close);
+      }
+      this._klineCompare = {code: reqCode, label: cmp.label, kind: cmp.kind, map: map, loading: false};
+      this._syncKlineCompareButtons();
+      if (this._reRenderKline) this._reRenderKline();
+    } catch (e) {
+      if (this._klineCompare && this._klineCompare.code === reqCode) {
+        this._klineCompare = null;
+        this._syncKlineCompareButtons();
+      }
+    }
+  },
+  _syncKlineCompareButtons: function() {
+    var activeCode = this._klineCompare ? this._klineCompare.code : '';
+    var btns = document.querySelectorAll('[data-kline-cmp]');
+    for (var i = 0; i < btns.length; i++) {
+      var c = btns[i].getAttribute('data-kline-cmp') || '';
+      var isOn = c === activeCode;
+      btns[i].classList.toggle('active', isOn);
+      var onLbl = btns[i].getAttribute('data-cmp-on');
+      var offLbl = btns[i].getAttribute('data-cmp-off');
+      if (onLbl && offLbl) btns[i].textContent = isOn ? onLbl : offLbl;
+    }
+    var customSlot = document.getElementById('marketKlineCustomCmp');
+    if (customSlot) {
+      if (activeCode && activeCode !== 'sh000300' && activeCode !== 'sz399006') {
+        customSlot.innerHTML = '<button type="button" class="market-kline-subbtn active" onclick="App.toggleKlineCompare(null)" title="点击移除叠加对比">对比: ' + esc(this._klineCompare.label) + ' ×</button>';
+      } else {
+        customSlot.innerHTML = '';
+      }
+    }
+  },
+  _loadPrivateStockAnnotations: async function(ticker) {
+    var sequence = this._marketSelectionSeq;
+    var clean = this._normalizeTicker(ticker);
+    if (!clean) return;
+    var costPrice = null, weightPct = null, targetPrice = null, invalidationPrice = null, stance = '';
+    try {
+      var now = Date.now();
+      if (!this._privHubCache || (now - (this._privHubCacheTs || 0)) > 20000 || this._privHubCacheUser !== this.user) {
+        var hr = await this.api('/api/private-agent/hub');
+        if (hr.ok) {
+          this._privHubCache = await hr.json();
+          this._privHubCacheTs = now;
+          this._privHubCacheUser = this.user;
+        }
+      }
+      var hub = this._privHubCache;
+      var posState = (hub && (hub.position_state || hub.state)) || {};
+      var holdings = Array.isArray(posState.holdings) ? posState.holdings : (Array.isArray(posState.positions) ? posState.positions : []);
+      for (var i = 0; i < holdings.length; i++) {
+        if (this._normalizeTicker(holdings[i].code || holdings[i].ticker) === clean) {
+          if (holdings[i].cost_price > 0) costPrice = Number(holdings[i].cost_price);
+          weightPct = holdings[i].weight_note || holdings[i].weight_pct || null;
+          break;
+        }
+      }
+    } catch (e) {}
+    try {
+      var jr = await this.api('/api/journal/overview?limit=30');
+      if (jr.ok) {
+        var jd = await jr.json();
+        var entries = jd.entries || [];
+        for (var j = 0; j < entries.length; j++) {
+          var ent = entries[j];
+          if (this._normalizeTicker(ent.symbol) === clean && (ent.status === 'pending_review' || ent.status === 'watching')) {
+            if (ent.target_price > 0) targetPrice = Number(ent.target_price);
+            if (ent.invalidation_price > 0) invalidationPrice = Number(ent.invalidation_price);
+            stance = ent.stance || '';
+            break;
+          }
+        }
+      }
+    } catch (e2) {}
+    if (sequence !== this._marketSelectionSeq || this._normalizeTicker(this._currentTicker) !== clean) return;
+    if (costPrice || targetPrice || invalidationPrice) {
+      this._privateStockAnnotations = {
+        ticker: clean,
+        costPrice: costPrice,
+        weightPct: weightPct,
+        targetPrice: targetPrice,
+        invalidationPrice: invalidationPrice,
+        stance: stance
+      };
+      if (this._reRenderKline) this._reRenderKline();
+    }
+  },
+  _setKlineViewportBars: function(viewBars) {
+    if (!this._currentTicker || !this._lastKline || !this._klineChart) return false;
+    var period = this._currentPeriod || '1d';
+    viewBars = Math.max(12, Math.min(500, Number(viewBars || 120)));
+    this._currentKlineLimit = viewBars;
+    this._klineViewBars = viewBars;
+    this._klinePeriodLimits[period] = viewBars;
+    var rBtns = typeof document !== 'undefined' && document.querySelectorAll ? document.querySelectorAll('[data-kline-range]') : [];
+    for (var i = 0; i < rBtns.length; i++) {
+      rBtns[i].classList.toggle('active', Number(rBtns[i].getAttribute('data-kline-range')) === viewBars);
+    }
+    var total = this._lastKline.length;
+    var startV = Math.max(0, total - viewBars);
+    var endV = Math.max(0, total - 1);
+    this._klineZoomBounds = {startValue: startV, endValue: endV, total: total};
+    try {
+      this._klineChart.dispatchAction({type: 'dataZoom', startValue: startV, endValue: endV});
+      return true;
+    } catch (e) {
+      return false;
+    }
+  },
+  _stepKlineZoom: function(factor) {
+    if (!this._klineChart || !this._lastKline || !this._lastKline.length) return;
+    var total = this._lastKline.length;
+    var zb = this._klineZoomBounds || {startValue: Math.max(0, total - (this._klineViewBars || 120)), endValue: total - 1};
+    var curSpan = Math.max(12, (zb.endValue - zb.startValue + 1));
+    var nextSpan = Math.max(16, Math.min(total, Math.round(curSpan * factor)));
+    var endV = Math.min(total - 1, zb.endValue != null ? zb.endValue : (total - 1));
+    var startV = Math.max(0, endV - nextSpan + 1);
+    this._klineZoomBounds = {startValue: startV, endValue: endV, total: total};
+    try {
+      this._klineChart.dispatchAction({type: 'dataZoom', startValue: startV, endValue: endV});
+    } catch (e) {}
   },
   _renderKline: async function(ticker, period, limit) {
     if (ticker !== this._currentTicker) return;
+    var effectiveAdj = period === '60m' ? 'none' : (this._currentAdjustment || 'qfq');
+    var loadKey = ticker + ':' + period + ':' + effectiveAdj;
+    var defaults = {'60m':80, '1d':120, '1w':104, '1m':60};
+    limit = Math.max(12, Math.min(500, Number(limit || this._klinePeriodLimits[period] || defaults[period] || 120)));
+    if (this._klineLoadedKey === loadKey && this._lastKline && this._lastKline.length >= limit && this._klineChart) {
+      if (this._setKlineViewportBars(limit)) return;
+    }
     var sequence = this._klineRequestSeq = (this._klineRequestSeq || 0) + 1;
     this._invalidateKline();
     this._currentPeriod = period;
-    var defaults = {'1d':120, '1w':104, '1m':60};
-    limit = Math.max(12, Math.min(500, Number(limit || this._klinePeriodLimits[period] || defaults[period] || 120)));
     this._currentKlineLimit = limit;
+    this._klineViewBars = limit;
     this._klinePeriodLimits[period] = limit;
+    var fetchMaxMap = {'60m':240, '1d':500, '1w':260, '1m':120};
+    var fetchLimit = Math.max(limit, fetchMaxMap[period] || 250);
     var inner = document.getElementById('marketPanelInner');
     var wrap = inner ? inner.querySelector('.market-kline-wrap') : null;
     if (!wrap) return;
-    var periods = [['1d', '日线'], ['1w', '周线'], ['1m', '月线']];
+    var periods = [['60m', '60分'], ['1d', '日线'], ['1w', '周线'], ['1m', '月线']];
     var tabs = periods.map(function(p) {
       return '<button class="market-kline-period' + (p[0] === period ? ' active' : '') + '" onclick="App._renderKline(' + JSON.stringify(ticker).replace(/"/g,'&quot;') + ',' + JSON.stringify(p[0]).replace(/"/g,'&quot;') + ')">' + p[1] + '</button>';
     }).join('');
     var rangeSets = {
+      '60m': [[40,'2周'],[80,'1月'],[160,'2月'],[240,'季度']],
       '1d': [[60,'3月'],[120,'半年'],[250,'1年'],[500,'全部']],
       '1w': [[26,'半年'],[52,'1年'],[104,'2年'],[260,'5年']],
       '1m': [[12,'1年'],[24,'2年'],[60,'5年'],[120,'10年']]
     };
     var ranges = (rangeSets[period] || rangeSets['1d']).map(function(item) {
-      return '<button class="market-kline-range' + (item[0] === limit ? ' active' : '') + '" onclick="App._renderKline(' + JSON.stringify(ticker).replace(/"/g,'&quot;') + ',' + JSON.stringify(period).replace(/"/g,'&quot;') + ',' + item[0] + ')">' + item[1] + '</button>';
+      return '<button class="market-kline-range' + (item[0] === limit ? ' active' : '') + '" data-kline-range="' + item[0] + '" onclick="App._renderKline(' + JSON.stringify(ticker).replace(/"/g,'&quot;') + ',' + JSON.stringify(period).replace(/"/g,'&quot;') + ',' + item[0] + ')">' + item[1] + '</button>';
+    }).join('');
+    var adjTabs = [['qfq','前复权'],['none','不复权'],['hfq','后复权']].map(function(a) {
+      var active = effectiveAdj === a[0];
+      var dis = (period === '60m' && a[0] !== 'none') ? ' title="60分线默认采用实时不复权口径"' : '';
+      return '<button type="button" class="market-kline-adj' + (active ? ' active' : '') + '"' + dis + ' onclick="App._setKlineAdjustment(\'' + a[0] + '\')">' + a[1] + '</button>';
     }).join('');
     var maNames = ['MA5','MA10','MA20','MA60'];
     var self = this;
@@ -586,10 +836,54 @@ Object.assign(App, {
       var checked = self._klineMaVisible[ma] !== false;
       return '<label class="market-kline-ma' + (checked ? ' active' : '') + '"><input type="checkbox" ' + (checked ? 'checked ' : '') + 'onchange="App._toggleKlineSeries(\'' + ma + '\',this.checked);this.parentNode.classList.toggle(\'active\',this.checked)"><span>' + ma + '</span></label>';
     }).join('');
-    wrap.innerHTML = '<div class="market-kline-hd"><h4>K 线</h4><div class="market-kline-segment">' + tabs + '</div><div class="market-kline-segment range">' + ranges + '</div><div class="market-kline-tools"><div class="market-kline-ma-list">' + maToggles + '</div><button class="market-kline-icon" title="复位缩放" aria-label="复位缩放" onclick="App._resetKlineZoom()">↺</button><button class="market-kline-icon" title="全屏查看" aria-label="全屏查看" onclick="App._toggleKlineFullscreen()">⛶</button></div></div><div class="market-kline-empty">加载 K 线中…</div>';
+    var bollCls = this._klineBollVisible ? ' active' : '';
+    var vpocCls = this._klineVpocVisible !== false ? ' active' : '';
+    var subPane = this._klineSubPane || 'macd';
+    var subTabs = [['macd','MACD'],['kdj','KDJ'],['rsi','RSI'],['vol','仅量能']].map(function(sp) {
+      return '<button type="button" class="market-kline-subbtn' + (subPane === sp[0] ? ' active' : '') + '" data-kline-subpane="' + sp[0] + '" onclick="App._setKlineSubPane(\'' + sp[0] + '\')">' + sp[1] + '</button>';
+    }).join('');
+    var activeCmp = this._klineCompare ? this._klineCompare.code : '';
+    var customCmpHtml = (activeCmp && activeCmp !== 'sh000300' && activeCmp !== 'sz399006')
+      ? '<button type="button" class="market-kline-subbtn active" onclick="App.toggleKlineCompare(null)" title="点击移除叠加对比">对比: ' + esc(this._klineCompare.label) + ' ×</button>'
+      : '';
+    wrap.innerHTML =
+      '<div class="market-kline-hd">' +
+        '<div class="market-kline-segment">' + tabs + '</div>' +
+        '<div class="market-kline-segment range">' + ranges + '</div>' +
+        '<div class="market-kline-segment adj">' + adjTabs + '</div>' +
+        '<div class="market-kline-tools">' +
+          '<div class="market-kline-ma-list">' + maToggles +
+            '<button type="button" class="market-kline-ma-btn' + bollCls + '" onclick="App._toggleKlineExtraOverlay(\'boll\',this)" title="叠加 20 日布林带通道 (BOLL)">BOLL</button>' +
+            '<button type="button" class="market-kline-ma-btn' + vpocCls + '" onclick="App._toggleKlineExtraOverlay(\'vpoc\',this)" title="标出区间成交最密集筹码峰 (VPOC) 与 70% 价值区">筹码峰</button>' +
+          '</div>' +
+          '<div class="market-kline-zoom-grp" title="滚轮缩放 · 按住画布左右拖拽平移历史">' +
+            '<button type="button" class="market-kline-icon" title="放大 K 线柱体" aria-label="放大" onclick="App._stepKlineZoom(0.7)">＋</button>' +
+            '<button type="button" class="market-kline-icon" title="缩小看更多历史" aria-label="缩小" onclick="App._stepKlineZoom(1.4)">－</button>' +
+            '<button type="button" class="market-kline-icon" title="复位默认区间" aria-label="复位缩放" onclick="App._resetKlineZoom()">↺</button>' +
+            '<button type="button" class="market-kline-icon" title="全屏查看" aria-label="全屏查看" onclick="App._toggleKlineFullscreen()">⛶</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="market-kline-subbar">' +
+        '<div class="market-kline-subgroup"><span class="mks-lbl">副图</span>' + subTabs + '</div>' +
+        '<div class="market-kline-subgroup"><span class="mks-lbl">叠加对比</span>' +
+          '<button type="button" class="market-kline-subbtn' + (!activeCmp ? ' active' : '') + '" data-kline-cmp="" onclick="App.toggleKlineCompare(null)">无</button>' +
+          '<button type="button" class="market-kline-subbtn' + (activeCmp === 'sh000300' ? ' active' : '') + '" data-kline-cmp="sh000300" onclick="App.toggleKlineCompare(\'sh000300\',\'沪深300\',\'index\')">沪深300</button>' +
+          '<button type="button" class="market-kline-subbtn' + (activeCmp === 'sz399006' ? ' active' : '') + '" data-kline-cmp="sz399006" onclick="App.toggleKlineCompare(\'sz399006\',\'创业板指\',\'index\')">创业板指</button>' +
+          '<span id="marketKlineCustomCmp">' + customCmpHtml + '</span>' +
+        '</div>' +
+        '<span class="market-kline-gesture-hint">滚轮缩放 · 按住左右拖看历史</span>' +
+      '</div>' +
+      '<div id="marketKlineHud" class="market-kline-hud"></div>' +
+      '<div class="market-kline-empty">加载 K 线中…</div>';
+    var klineUrl = '/api/quote/' + encodeURIComponent(ticker) + '/kline?period=' + encodeURIComponent(period) + '&limit=' + fetchLimit + (effectiveAdj !== 'none' ? '&adjustment=' + encodeURIComponent(effectiveAdj) : '');
     var r;
-    try { r = await this.api('/api/quote/' + encodeURIComponent(ticker) + '/kline?period=' + encodeURIComponent(period) + '&limit=' + limit); }
+    try { r = await this.api(klineUrl); }
     catch (error) { r = {ok:false}; }
+    if (!r.ok && effectiveAdj !== 'none') {
+      try { r = await this.api('/api/quote/' + encodeURIComponent(ticker) + '/kline?period=' + encodeURIComponent(period) + '&limit=' + fetchLimit); }
+      catch (error2) { r = {ok:false}; }
+    }
     if (sequence !== this._klineRequestSeq || ticker !== this._currentTicker || period !== this._currentPeriod) return;
     var emptyEl = wrap.querySelector('.market-kline-empty');
     if (!r.ok) { if (emptyEl) emptyEl.textContent = 'K 线数据加载失败'; return; }
@@ -604,8 +898,10 @@ Object.assign(App, {
     var chartDiv = document.createElement('div');
     chartDiv.id = 'marketKlineChart';
     wrap.appendChild(chartDiv);
-    this._klineIdentity = {ticker:ticker,period:period,limit:limit,request_id:sequence,data_as_of:data.data_timestamp || null};
+    this._klineLoadedKey = ticker + ':' + period + ':' + (data.adjustment || effectiveAdj);
+    this._klineIdentity = {ticker:ticker,period:period,limit:limit,adjustment:data.adjustment || effectiveAdj,request_id:sequence,data_as_of:data.data_timestamp || null};
     this.renderKlineChart(chartDiv, kline);
+    if (this._klineCompare && !this._klineCompare.map) this._refreshKlineCompareSeries();
   },
   _toggleKlineSeries: function(name, visible) {
     this._klineMaVisible[name] = !!visible;
@@ -616,6 +912,13 @@ Object.assign(App, {
   },
   _resetKlineZoom: function() {
     if (!this._klineChart) return;
+    var total = this._lastKline ? this._lastKline.length : 0;
+    var span = Math.max(16, Number(this._klineViewBars || this._currentKlineLimit || 120));
+    if (total > 0) {
+      var st = Math.max(0, total - span), ed = Math.max(0, total - 1);
+      this._klineZoomBounds = {startValue: st, endValue: ed, total: total};
+      try { this._klineChart.dispatchAction({type:'dataZoom', startValue:st, endValue:ed}); return; } catch (e0) {}
+    }
     try { this._klineChart.dispatchAction({type:'dataZoom', start:0, end:100}); } catch (e) {}
   },
   _toggleKlineFullscreen: function() {
@@ -740,89 +1043,307 @@ Object.assign(App, {
     var inner = document.getElementById('marketPanelInner');
     var wrap = inner ? inner.querySelector('.market-fundamentals') : null;
     if (!wrap) return;
-    wrap.innerHTML = '<h4>基本面</h4><div class="market-fund-unavailable">加载中…</div>';
+    wrap.innerHTML = '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">同步中…</span>';
     var r;
     try { r = await this.api('/api/fundamentals/' + encodeURIComponent(ticker)); }
     catch (error) { r = {ok:false}; }
     if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-    if (!r.ok) { wrap.innerHTML = '<h4>基本面</h4><div class="market-fund-unavailable">基本面数据暂不可用</div>'; return; }
+    if (!r.ok) { wrap.innerHTML = '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">估值数据暂不可用</span>'; return; }
     var f = await r.json();
     if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-    function cell(label, val, suffix) {
+    function chip(label, val, suffix) {
       var v = (val == null || val === '') ? '—' : esc(Number(val).toFixed(2) + (suffix || ''));
-      return '<div class="market-fund-cell"><span class="market-fund-cell__label">' + label + '</span><span class="market-fund-cell__val">' + v + '</span></div>';
+      return '<span class="mfs-item"><i>' + label + '</i><b>' + v + '</b></span>';
     }
     var mcapYi = (f.market_cap != null && f.market_cap > 0) ? (Number(f.market_cap) / 1e8) : null;
     var hasAny = (f.pe_ttm != null || f.pb != null || f.pe_static != null || f.ps_ttm != null || mcapYi != null);
-    var fourthCell = f.ps_ttm != null
-      ? cell('PS(TTM)', f.ps_ttm)
-      : cell('总市值', mcapYi, '亿');
-    wrap.innerHTML = '<h4>基本面</h4>' +
-      (hasAny
-        ? '<div class="market-fund-grid">' + cell('PE(TTM)', f.pe_ttm) + cell('PE(静态)', f.pe_static) + cell('PB', f.pb) + fourthCell + '</div>' +
-          '<div class="market-qc-src">数据来源: ' + esc(f.source || '—') +
-          '<br>财报期间：'+esc(f.reporting_period || '未知')+' · 币种/单位：'+esc((f.currency || '未知')+' / '+(f.monetary_unit || '未知'))+
-          '<br>口径：'+esc(f.accounting_scope || '未知')+' · 采集：'+esc(ChatRender.formatTime(f.retrieved_at || f.timestamp))+'</div>'
-        : '<div class="market-fund-unavailable">基本面数据暂不可用</div>');
+    var fourthChip = f.ps_ttm != null ? chip('PS(TTM)', f.ps_ttm) : chip('总市值', mcapYi, '亿');
+    var srcTip = '来源: ' + (f.source || '—') + ' · 期间: ' + (f.reporting_period || '未知') + ' · 币种: ' + (f.currency || 'CNY') + ' · 口径: ' + (f.accounting_scope || '未知');
+    wrap.innerHTML = hasAny
+      ? '<span class="mfs-kicker">核心估值</span><div class="mfs-items">' + chip('PE(TTM)', f.pe_ttm) + chip('PE(静)', f.pe_static) + chip('PB', f.pb) + fourthChip + '</div><span class="mfs-meta" title="' + escAttr(srcTip) + '">口径 · ' + esc(f.source || '—') + '</span>'
+      : '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">估值数据暂不可用</span>';
+  },
+  _renderDeepChainDom: function(cleanCode, stockTitle, deepData, loading) {
+    var slot = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketDeepChainBox') : null;
+    if (!slot) return;
+    var activeCmpCode = this._klineCompare ? this._klineCompare.code : '';
+    function fmtPct(v) {
+      if (v == null || isNaN(Number(v))) return {txt: '', cls: 'flat'};
+      var n = Number(v);
+      return {txt: (n >= 0 ? '+' : '') + n.toFixed(2) + '%', cls: n > 0.05 ? 'up' : (n < -0.05 ? 'down' : 'flat')};
+    }
+    var askBtnHtml = '<button type="button" class="chain-agent-ask-btn" onclick="App.intervene(\'请穿透最新定期报告与公开披露，梳理 ' + escAttr(stockTitle) + ' 的核心客户/供应商集中度、上游大宗成本弹性及与同业龙头的利润率剪刀差。\',\'bottleneck-hunter\',\'compact\')">Agent 对话深研 ↗</button>';
+    if (loading) {
+      slot.innerHTML =
+        '<div class="chain-deep-loading">' +
+          '<span class="rp-orbit" aria-hidden="true"></span>' +
+          '<span>正在结合财报F10主营评述与全网检索穿透二阶隐性关系…</span>' +
+        '</div>';
+      return;
+    }
+    if (!deepData || !deepData.bottleneck_verdict) {
+      slot.innerHTML =
+        '<div class="chain-deep-cta">' +
+          '<button type="button" class="chain-deep-mine-btn" onclick="App._triggerDeepMineChain(\'' + escAttr(cleanCode) + '\',false)">穿透深挖二阶隐性上下游与瓶颈</button>' +
+          askBtnHtml +
+        '</div>';
+      return;
+    }
+    var links = deepData.hidden_links || [];
+    var cps = deepData.key_counterparties || [];
+    var leads = deepData.leading_indicators || [];
+    var linksHtml = links.map(function(lk) {
+      var tk = lk.ticker || '';
+      var tkName = lk.ticker_name || '';
+      var fs = lk.futures_symbol || '';
+      var fsName = lk.futures_name || fs;
+      var fp = fmtPct(lk.change_pct);
+      var cmpKey = tk || (fs ? (fs + '0') : '');
+      var cmpOn = cmpKey && activeCmpCode === cmpKey;
+      var targetBar = '';
+      if (tk) {
+        var dispName = tkName || tk;
+        var cmpTitle = tkName ? (tkName + ' (' + tk + ')') : (lk.node_name || tk);
+        targetBar = '<div class="cdl-target-bar">' +
+          '<span class="cdl-target-lbl">代表股 · <b>' + esc(dispName) + '</b> <small>' + esc(tk) + '</small>' +
+            (fp.txt ? ' <em class="cnp-pct ' + fp.cls + '">' + fp.txt + '</em>' : '') +
+          '</span>' +
+          '<div class="cdl-acts">' +
+            '<button type="button" class="cnp-jump" title="切换到 ' + escAttr(dispName) + ' 查看个股详情" onclick="App._selectStock(\'' + escAttr(tk) + '\',\'' + escAttr(tkName) + '\')">查看该股 ↗</button>' +
+            '<button type="button" class="cnp-cmp' + (cmpOn ? ' active' : '') + '" data-kline-cmp="' + escAttr(tk) + '" data-cmp-on="已叠K线×" data-cmp-off="+叠K线" title="将 ' + escAttr(cmpTitle) + ' 走势叠加到左侧主图 K 线做对比" onclick="App.toggleKlineCompare(\'' + escAttr(tk) + '\',\'' + escAttr(dispName) + '\',\'stock\')">' + (cmpOn ? '已叠K线×' : '+叠K线') + '</button>' +
+          '</div>' +
+        '</div>';
+      } else if (fs) {
+        targetBar = '<div class="cdl-target-bar">' +
+          '<span class="cdl-target-lbl">关联期货 · <b>' + esc(fsName) + '</b> <small>' + esc(fs) + '</small>' +
+            (fp.txt ? ' <em class="cnp-pct ' + fp.cls + '">' + fp.txt + '</em>' : '') +
+          '</span>' +
+          '<div class="cdl-acts">' +
+            '<a class="cnp-jump" href="/futures?symbol=' + escAttr(fs) + '" title="打开 ' + escAttr(fsName) + ' 期货因果工作台">看期货 ↗</a>' +
+            '<button type="button" class="cnp-cmp' + (cmpOn ? ' active' : '') + '" data-kline-cmp="' + escAttr(fs + '0') + '" data-cmp-on="已叠K线×" data-cmp-off="+叠K线" title="将 ' + escAttr(fsName) + ' 主力走势叠加到左侧主图 K 线做对比" onclick="App.toggleKlineCompare(\'' + escAttr(fs + '0') + '\',\'' + escAttr(fsName + '主力') + '\',\'futures\')">' + (cmpOn ? '已叠K线×' : '+叠K线') + '</button>' +
+          '</div>' +
+        '</div>';
+      }
+      return '<div class="chain-deep-link">' +
+        '<div class="cdl-top"><span class="cdl-dir">' + esc(lk.direction || '二阶传导') + '</span><b>' + esc(lk.node_name || '') + '</b></div>' +
+        '<p class="cdl-logic">' + esc(lk.logic || '') + '</p>' +
+        targetBar +
+      '</div>';
+    }).join('');
+
+    var cpHtml = cps.length ? (
+      '<div class="chain-deep-sub"><div class="cds-t">关键客户与供应线索</div>' +
+      cps.map(function(cp) {
+        return '<div class="cds-row"><span class="cds-role">' + esc(cp.role || '') + '</span><b>' + esc(cp.entity || '') + '</b><i class="cds-src">' + esc(cp.source_tag || '') + '</i><p>' + esc(cp.note || '') + '</p></div>';
+      }).join('') + '</div>'
+    ) : '';
+
+    var leadHtml = leads.length ? (
+      '<div class="chain-deep-sub"><div class="cds-t">高频先行跟踪路标</div><ul class="cds-leads">' +
+      leads.map(function(li) { return '<li>' + esc(li) + '</li>'; }).join('') +
+      '</ul></div>'
+    ) : '';
+
+    var srcBadge = deepData.grounded ? '全网检索+财报' : '财报+模型穿透';
+    var srcs = (deepData.sources || []).filter(function(s) { return s && safeUrl(s.url); });
+    var srcHtml = srcs.length ? (
+      '<div class="chain-deep-sub"><div class="cds-t">检索溯源</div><div class="cf10-themes">' +
+      srcs.map(function(s) {
+        return '<a href="' + escAttr(safeUrl(s.url)) + '" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-size:9.5px;padding:1px 5px;border:1px solid var(--border);border-radius:4px;">' + esc(s.title || '公开来源') + ' ↗</a>';
+      }).join('') + '</div></div>'
+    ) : '';
+    slot.innerHTML =
+      '<div class="chain-deep-panel">' +
+        '<div class="cdp-hd">' +
+          '<span class="cdp-title">二阶隐性环节与卡脖子 <i>' + esc(srcBadge) + '</i></span>' +
+          '<button type="button" class="cdp-refresh" onclick="App._triggerDeepMineChain(\'' + escAttr(cleanCode) + '\',true)" title="强制重新检索深挖">↻ 刷新</button>' +
+        '</div>' +
+        '<div class="cdp-verdict">' + esc(deepData.bottleneck_verdict) + '</div>' +
+        (linksHtml ? '<div class="cdp-links">' + linksHtml + '</div>' : '') +
+        cpHtml +
+        leadHtml +
+        srcHtml +
+        '<div class="cdp-foot">' + askBtnHtml + '</div>' +
+      '</div>';
+  },
+  _triggerDeepMineChain: async function(cleanCode, force) {
+    var stockTitle = (this._currentName || '') + '（' + cleanCode + '）';
+    this._renderDeepChainDom(cleanCode, stockTitle, null, true);
+    try {
+      var url = '/api/industry/stock-radar/' + encodeURIComponent(cleanCode) + '/deep-mine' + (force ? '?force=true' : '');
+      var r = await this.api(url, {method: 'POST'});
+      if (this._normalizeTicker(this._currentTicker) !== cleanCode) return;
+      if (!r.ok) {
+        var err = await r.json().catch(function() { return {}; });
+        this._toast(err.detail || '深层产业链挖掘暂不可用');
+        this._renderDeepChainDom(cleanCode, stockTitle, null, false);
+        return;
+      }
+      var res = await r.json();
+      if (this._normalizeTicker(this._currentTicker) !== cleanCode) return;
+      this._renderDeepChainDom(cleanCode, stockTitle, res.deep_chain, false);
+      this._toast('已完成二阶隐性上下游与瓶颈穿透');
+    } catch (e) {
+      if (this._normalizeTicker(this._currentTicker) === cleanCode) {
+        this._renderDeepChainDom(cleanCode, stockTitle, null, false);
+        this._toast('深挖请求超时，请稍后重试');
+      }
+    }
   },
   _renderStockIndustryAnchor: async function(ticker) {
     var sequence = this._marketSelectionSeq;
     var cleanCode = this._normalizeTicker(ticker);
+    var box = document.getElementById('marketChainAnchor');
+    if (!box) return;
     try {
-      var r = await this.api('/api/industry/graph?ticker=' + encodeURIComponent(cleanCode) + '&depth=1');
+      var r = await this.api('/api/industry/stock-radar/' + encodeURIComponent(cleanCode));
       if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-      var box = document.getElementById('marketChainAnchor');
-      if (!box) return;
       if (!r.ok) {
         box.innerHTML = '<h4>产业链与商品锚</h4><div class="market-fund-unavailable">暂无预置链路，可点右侧随行 Agent 深挖公告上下游</div>';
         return;
       }
       var d = await r.json();
-      var nodes = d.nodes || [];
-      if (!nodes.length) {
-        var discoveredHtml = '';
-        try {
-          var rr = await this.api('/api/industry/research?q=' + encodeURIComponent(cleanCode) + '&limit=6');
-          if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-          if (rr.ok) {
-            var rd = await rr.json();
-            var rels = Array.isArray(rd.edges) ? rd.edges : (Array.isArray(rd.relations) ? rd.relations : []);
-            if (rels.length) {
-              discoveredHtml = '<div style="font-size:12px;color:var(--text-muted,#687076);margin-bottom:6px;">已沉淀研究关系（' + rels.length + ' 条）：</div>' +
-                '<div class="market-chain-mini__chips">' + rels.slice(0, 5).map(function(rel) {
-                  var src = rel.source_name || rel.from_entity || rel.source || '';
-                  var dst = rel.target_name || rel.to_entity || rel.target || '';
-                  var label = (src && dst) ? (src + ' → ' + dst) : (rel.product || rel.mechanism || '产业链关系');
-                  return '<span class="chain-jump-chip">' + esc(label) + '</span>';
-                }).join('') + '</div>';
-            }
-          }
-        } catch (e) {}
-        box.innerHTML = '<h4>产业链与商品锚</h4>' + discoveredHtml +
-          '<div style="font-size:12px;color:var(--text-muted,#687076);">' + (discoveredHtml ? '继续补全 · ' : '未命中预置种子节点 · ') +
-          '<button type="button" class="copilot-trigger-chip" onclick="App.intervene(\'请检索最新公开披露，梳理 ' + escAttr((this._currentName || '') + '（' + cleanCode + '）') + ' 的真实上下游客户供应商与原材料价格敏感度。\',\'bottleneck-hunter\',\'compact\')">让 Agent 查上下游</button></div>';
-        return;
-      }
-      var selfNode = nodes.find(function(n) { return n.source_ticker === cleanCode; }) || nodes[0];
-      var cat = selfNode.category || '';
-      var tierMap = {0:'上游资源/材料', 1:'中游制造/加工', 2:'下游终端/应用'};
-      var peers = nodes.filter(function(n) { return n.source_ticker && n.source_ticker !== cleanCode && /^\d{6}$/.test(n.source_ticker); }).slice(0, 5);
-      var futs = [];
-      var overviewCats = await this._ensureIndustryOverview();
       if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-      if (overviewCats && overviewCats.length) {
-        var foundCat = overviewCats.find(function(c) { return c.category === cat; });
-        if (foundCat && Array.isArray(foundCat.linked_futures)) futs = foundCat.linked_futures;
+      var res = d.resonance || {};
+      var stages = d.stages || {};
+      var commodities = d.commodities || [];
+      var discovered = d.discovered_relations || [];
+      var f10 = d.f10_profile || {};
+      var activeCmpCode = this._klineCompare ? this._klineCompare.code : '';
+
+      function fmtPct(v) {
+        if (v == null || isNaN(Number(v))) return {txt: '—', cls: 'flat'};
+        var n = Number(v);
+        return {txt: (n >= 0 ? '+' : '') + n.toFixed(2) + '%', cls: n > 0.05 ? 'up' : (n < -0.05 ? 'down' : 'flat')};
       }
+
+      function renderStageBlock(label, stageKey, items) {
+        if (!items || !items.length) return '';
+        var cards = items.map(function(it) {
+          var p = fmtPct(it.change_pct);
+          var hasTk = !!it.ticker;
+          var cmpActive = hasTk && activeCmpCode === it.ticker;
+          var roleShort = String(it.role || '').replace(/（.*?）/g, '').trim() || (stageKey === 'up' ? '上游环节' : (stageKey === 'peer' ? '同赛道对标' : '下游应用'));
+          var roleTip = it.role ? (' title="' + escAttr((it.direct ? '直接传导 · ' : '') + it.role) + '"') : '';
+          if (!hasTk) {
+            return '<div class="chain-node-card static"' + roleTip + '><span class="cnc-static-name">' + esc(it.name) + '</span>' + (it.role ? '<small>' + esc(it.role) + '</small>' : '') + '</div>';
+          }
+          var corrTag = '';
+          if (it.leads_self) {
+            corrTag = '<span class="cnc-corr lead" title="近60个交易日呈 T-1 领先本股特征">T-1领先</span>';
+          } else if (it.corr_60d != null && Math.abs(Number(it.corr_60d)) >= 0.35) {
+            corrTag = '<span class="cnc-corr" title="近60日收益率相关系数 r=' + Number(it.corr_60d).toFixed(2) + '">r=' + Number(it.corr_60d).toFixed(2) + '</span>';
+          }
+          return '<div class="chain-node-card' + (it.direct ? ' is-direct' : '') + '"' + roleTip + '>' +
+            '<button type="button" class="cnc-top" onclick="App._selectStock(\'' + escAttr(it.ticker) + '\',\'' + escAttr(it.name) + '\')">' +
+              '<span class="cnc-name">' + esc(it.name) + '</span>' +
+              '<em class="cnp-pct ' + p.cls + '">' + p.txt + '</em>' +
+            '</button>' +
+            '<div class="cnc-bot">' +
+              '<span class="cnc-role">' + esc(roleShort) + '</span>' +
+              '<div class="cnc-actions">' + corrTag +
+                '<button type="button" class="cnp-cmp' + (cmpActive ? ' active' : '') + '" data-kline-cmp="' + escAttr(it.ticker) + '" data-cmp-on="已叠×" data-cmp-off="+叠K线" title="将 ' + escAttr(it.name) + ' 叠加到当前 K 线对比相对强弱" onclick="App.toggleKlineCompare(\'' + escAttr(it.ticker) + '\',\'' + escAttr(it.name) + '\',\'stock\')">' + (cmpActive ? '已叠×' : '+叠K线') + '</button>' +
+              '</div>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+        return '<div class="chain-stage-block">' +
+          '<div class="chain-stage-hd stage-' + stageKey + '"><span>' + label + '</span></div>' +
+          '<div class="chain-stage-grid">' + cards + '</div>' +
+        '</div>';
+      }
+
+      var f10Html = '';
+      var prods = f10.products || [];
+      if (prods.length || f10.smile_verdict) {
+        var prodRows = prods.slice(0, 2).map(function(pr) {
+          var gmStr = pr.gross_margin_pct != null ? ('毛利 ' + pr.gross_margin_pct.toFixed(1) + '%') : '';
+          var dlt = pr.margin_delta_pct;
+          var dltStr = (dlt != null && Math.abs(dlt) >= 0.2)
+            ? (' <i class="' + (dlt >= 0 ? 'up' : 'down') + '">' + (dlt >= 0 ? '+' : '') + dlt.toFixed(1) + 'pct</i>')
+            : '';
+          return '<div class="cf10-row">' +
+            '<div class="cf10-top"><span class="cf10-name">' + esc(pr.name) + '</span><span class="cf10-meta">营收 <b>' + pr.revenue_pct.toFixed(1) + '%</b>' + (gmStr ? (' · ' + gmStr + dltStr) : '') + '</span></div>' +
+            '<div class="cf10-bar"><b style="width:' + Math.max(4, Math.min(100, pr.revenue_pct)) + '%"></b></div>' +
+          '</div>';
+        }).join('');
+        var ovTag = f10.overseas_pct ? ('<span class="cf10-ov">海外敞口 ' + Number(f10.overseas_pct).toFixed(1) + '%</span>') : '';
+        var themePills = (f10.chain_themes || []).slice(0, 4).map(function(t) { return '<span>' + esc(t) + '</span>'; }).join('');
+        f10Html = '<div class="chain-f10-box">' +
+          '<div class="cf10-hd"><span>财报主营与议价水位' + (f10.report_date ? (' · ' + esc(f10.report_date.slice(0, 7))) : '') + '</span>' + ovTag + '</div>' +
+          (f10.smile_verdict ? '<div class="cf10-verdict tone-' + escAttr(f10.smile_tone || 'neutral') + '">' + esc(f10.smile_verdict) + '</div>' : '') +
+          prodRows +
+          (themePills ? '<div class="cf10-themes">' + themePills + '</div>' : '') +
+        '</div>';
+      }
+
+      var avgBits = [];
+      if (res.upstream_avg_pct != null) avgBits.push('上游 ' + fmtPct(res.upstream_avg_pct).txt);
+      if (res.peer_avg_pct != null) avgBits.push('同业 ' + fmtPct(res.peer_avg_pct).txt);
+      if (res.downstream_avg_pct != null) avgBits.push('下游 ' + fmtPct(res.downstream_avg_pct).txt);
+      if (d.self_change_pct != null) avgBits.push('本股 ' + fmtPct(d.self_change_pct).txt);
+
+      var commHtml = '';
+      if (commodities.length) {
+        commHtml = '<div class="chain-comm-sec">' +
+          '<div class="chain-sec-kicker">大宗成本 / 顺价传导锚 <small>点「+叠K线」同屏对比剪刀差</small></div>' +
+          '<div class="chain-comm-grid">' + commodities.map(function(c) {
+            var fp = fmtPct(c.change_pct);
+            var futCode = c.symbol + '0';
+            var cmpOn = activeCmpCode === futCode;
+            var pxTxt = c.price != null ? Number(c.price).toFixed(Number(c.price) >= 100 ? 0 : 2) : '—';
+            var polShort = String(c.polarity_label || '大宗锚').replace(/^原料/, '').replace(/^产品/, '');
+            return '<div class="chain-comm-card tone-' + escAttr(c.impact_tone || 'neutral') + '" title="' + escAttr(c.role || '') + '">' +
+              '<div class="ccc-top">' +
+                '<a class="ccc-name" href="/futures?symbol=' + escAttr(encodeURIComponent(c.symbol)) + '">' + esc(c.name) + ' <small>' + esc(c.symbol) + '↗</small></a>' +
+                '<div class="ccc-top-right">' +
+                  '<span class="ccc-pol">' + esc(polShort) + '</span>' +
+                  '<button type="button" class="cnp-cmp' + (cmpOn ? ' active' : '') + '" data-kline-cmp="' + escAttr(futCode) + '" data-cmp-on="已叠×" data-cmp-off="+叠K线" title="将 ' + escAttr(c.name) + ' 连续合约叠加至 K 线对比" onclick="App.toggleKlineCompare(\'' + escAttr(futCode) + '\',\'' + escAttr(c.name + '主力') + '\',\'futures\')">' + (cmpOn ? '已叠×' : '+叠K线') + '</button>' +
+                '</div>' +
+              '</div>' +
+              '<div class="ccc-mid">' +
+                '<b class="ccc-px">' + esc(pxTxt) + '</b>' +
+                '<span class="cnp-pct ' + fp.cls + '">' + fp.txt + '</span>' +
+              '</div>' +
+              '<div class="ccc-bot">' +
+                '<span class="ccc-note">' + esc(c.impact_note || '价格平稳') + '</span>' +
+              '</div>' +
+            '</div>';
+          }).join('') + '</div>' +
+        '</div>';
+      }
+
+      var discHtml = discovered.length
+        ? '<div class="chain-disc-sec"><span>已沉淀证据链：</span>' + discovered.map(function(rel) { return '<i>' + esc(rel) + '</i>'; }).join('') + '</div>'
+        : '';
+
+      var stockTitle = (this._currentName || d.name || '') + '（' + cleanCode + '）';
+      var roleDisplay = f10.em_industry || d.role || '';
       box.innerHTML =
-        '<h4>产业链与商品锚 · ' + esc(cat) + '</h4>' +
-        '<div style="font-size:12px;color:var(--text-muted,#687076);">环节定位：<b>' + esc(tierMap[selfNode.tier] || '链内节点') + '</b>' + (selfNode.description ? '（' + esc(selfNode.description) + '）' : '') + '</div>' +
-        (futs.length ? '<div class="market-chain-mini__chips">' + futs.map(function(f) {
-          return '<a class="chain-jump-chip futures" href="/futures?symbol=' + escAttr(encodeURIComponent(f.symbol)) + '">大宗锚：' + esc(f.name + ' ' + f.symbol) + ' ↗</a>';
-        }).join('') + '</div>' : '') +
-        (peers.length ? '<div class="market-chain-mini__chips">' + peers.map(function(p) {
-          return '<button type="button" class="chain-jump-chip" onclick="App._selectStock(\'' + escAttr(p.source_ticker) + '\',\'' + escAttr(p.name) + '\')">' + esc(p.name) + '</button>';
-        }).join('') + '</div>' : '');
+        '<div class="chain-anchor-hd">' +
+          '<h4>产业链传导 · ' + esc(d.category || '核心赛道') + '</h4>' +
+          '<span class="chain-tier-badge">' + esc(d.tier_label || '链内环节') + '</span>' +
+        '</div>' +
+        (roleDisplay ? '<div class="chain-role-sub">' + esc(roleDisplay) + (d.match_kind === 'inferred' ? ' · <i>财报赛道映射</i>' : '') + '</div>' : '') +
+        f10Html +
+        '<div class="chain-resonance-bar tone-' + escAttr(res.tone || 'sync') + '">' +
+          '<div class="crb-head"><span class="crb-tag">' + esc(res.tag || '链内联动') + '</span>' +
+            (avgBits.length ? '<span class="crb-avgs">' + esc(avgBits.join(' · ')) + '</span>' : '') +
+          '</div>' +
+          '<p class="crb-desc">' + esc(res.summary || '') + '</p>' +
+        '</div>' +
+        '<div class="chain-stages-wrap">' +
+          renderStageBlock('↑ 上游供给', 'up', stages.upstream) +
+          renderStageBlock('⇄ 中游同业', 'peer', stages.peers) +
+          renderStageBlock('↓ 下游终端', 'down', stages.downstream) +
+        '</div>' +
+        commHtml +
+        discHtml +
+        '<div id="marketDeepChainBox"></div>';
+      this._renderDeepChainDom(cleanCode, stockTitle, d.deep_chain || null, false);
+      if (window.PrismGlossary && typeof window.PrismGlossary.scan === 'function') {
+        window.PrismGlossary.scan(box);
+      }
     } catch (e) {}
   },
 
