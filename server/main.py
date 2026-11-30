@@ -25,6 +25,8 @@ from .agent.runtime import init_runtime_db
 from .analysis_engine import _sse as _analysis_sse
 from .analysis_engine import get_analysis_record, require_analysis_execution
 from .analysis_graph import router as graph_router
+from .ashare_trade import init_ashare_trade_db
+from .ashare_trade import router as ashare_trade_router
 from .auth import (
     hash_password,
     is_admin_user,
@@ -36,9 +38,13 @@ from .auth import (
 from .auth import login as auth_login
 from .auth import logout as auth_logout
 from .billing_ops import (
+    USER_FEATURE_DEFS,
     AdminBatchUserQuotaUpdateRequest,
     AdminUserQuotaUpdateRequest,
+    _resolve_user_features,
     all_users_quota_and_spend_map,
+    get_user_features,
+    has_user_feature,
     save_admin_batch_user_quota,
     save_admin_user_quota,
     sync_ops_provider_credentials,
@@ -154,6 +160,7 @@ init_journal_hub_db()
 init_private_agent_db()
 init_model_routes_db()
 init_event_radar_db()
+init_ashare_trade_db()
 sync_ops_provider_credentials()
 if os.environ.get("PRISM_SINGLE_WORKER") == "1":
     from .capabilities import recover_interrupted_calls
@@ -400,13 +407,23 @@ async def index(request: Request):
 
 @app.get("/prism", response_class=HTMLResponse)
 async def prism_page(request: Request):
-    if not require_auth(request, optional=True):
+    u = require_auth(request, optional=True)
+    if not u:
         return RedirectResponse("/login")
     if _has_legacy_futures_link(request):
         return _legacy_futures_redirect(request)
-    if request.query_params.get("mode") in {"admin", "analysis", "industry", "chat"}:
-        target_mode = "reports" if request.query_params.get("mode") == "analysis" else "market"
+    req_mode = request.query_params.get("mode")
+    if req_mode in {"admin", "analysis", "industry", "chat"}:
+        target_mode = "reports" if req_mode == "analysis" else "market"
         return RedirectResponse(f"/prism?mode={target_mode}", headers={"Cache-Control": "no-store"})
+    if req_mode == "screener" and not has_user_feature(u, "quant_screener"):
+        return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
+    if req_mode == "indicators" and not has_user_feature(u, "indicator_lab"):
+        return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
+    if req_mode == "trade" and not any(
+        has_user_feature(u, fk) for fk in ("exec_ticket", "shadow_paper", "holdings_ocr")
+    ):
+        return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
     return HTMLResponse(render_template("app.html"), headers={"Cache-Control": "no-store"})
 
 
@@ -487,7 +504,7 @@ async def api_me(request: Request):
     u = require_auth(request, optional=True)
     if not u:
         raise HTTPException(401)
-    return {"user": u, "is_admin": False}
+    return {"user": u, "is_admin": False, "features": get_user_features(u)}
 
 
 @app.get("/api/releases")
@@ -509,6 +526,7 @@ _UI_ACTIVITY_RULES = {
     "intel": {"open"},
     "private_agent": {"open"},
     "industry": {"open"},
+    "trade": {"open"},
 }
 
 
@@ -741,12 +759,13 @@ async def api_admin_list_users(request: Request):
                 "unlimited_quota": bool(q.get("unlimited_quota", False)),
                 "daily_calls_limit": q.get("daily_calls_limit"),
                 "monthly_budget_usd": q.get("monthly_budget_usd"),
+                "features": _resolve_user_features(uname, q.get("feature_flags_raw")),
                 "today_calls": int(q.get("today_calls", 0)),
                 "month_calls": int(q.get("month_calls", 0)),
                 "month_cost_usd": float(q.get("month_cost_usd", 0.0)),
             }
         )
-    return {"users": users, "current_user": current}
+    return {"users": users, "current_user": current, "feature_catalog": list(USER_FEATURE_DEFS)}
 
 
 @app.put("/api/admin/users/{username}/quota")
@@ -762,10 +781,13 @@ async def api_admin_set_user_quota(username: str, body: AdminUserQuotaUpdateRequ
             daily_calls_limit=body.daily_calls_limit,
             monthly_budget_usd=body.monthly_budget_usd,
             preferred_model=body.preferred_model,
+            feature_flags=body.feature_flags,
         )
     except ValueError as exc:
         if str(exc) == "model_not_available":
             raise HTTPException(status_code=422, detail="所选模型尚未配置凭证或不可用") from None
+        if str(exc) == "unknown_feature_flag":
+            raise HTTPException(status_code=422, detail="包含未知的功能权限标识") from None
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return {"ok": True, "username": username, "quota": quota}
 
@@ -777,16 +799,20 @@ async def api_admin_batch_set_user_quota(body: AdminBatchUserQuotaUpdateRequest,
     try:
         res = save_admin_batch_user_quota(
             body.usernames,
+            quota_mode=body.quota_mode,
             unlimited_quota=body.unlimited_quota,
             daily_calls_limit=body.daily_calls_limit,
             monthly_budget_usd=body.monthly_budget_usd,
             preferred_model_mode=body.preferred_model_mode,
             preferred_model=body.preferred_model,
+            feature_modes=body.feature_modes,
         )
     except ValueError as exc:
         code = str(exc)
         if code == "model_not_available":
             raise HTTPException(status_code=422, detail="所选模型尚未配置凭证或不可用") from None
+        if code in {"unknown_feature_flag", "invalid_feature_mode"}:
+            raise HTTPException(status_code=422, detail="批量功能权限参数无效") from None
         if code in {"no_users_selected", "no_valid_users"}:
             raise HTTPException(status_code=404, detail="未匹配到有效账号") from None
         raise HTTPException(status_code=422, detail=code) from None
@@ -957,6 +983,7 @@ async def api_chat_cancel(request: Request):
 # ── Market data (v0.6) ──
 
 app.include_router(market_router)
+app.include_router(ashare_trade_router)
 app.include_router(intel_router)
 app.include_router(private_router)
 app.include_router(private_admin_router)

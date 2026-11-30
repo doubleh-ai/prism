@@ -78,7 +78,10 @@ async def test_prism_sidebar_removes_admin_entry_and_deprivileges_admin_account(
 
     me = await client.get("/api/me", cookies=admin_cookies)
     assert me.status_code == 200
-    assert me.json() == {"user": "admin", "is_admin": False}
+    body = me.json()
+    assert body["user"] == "admin"
+    assert body["is_admin"] is False
+    assert isinstance(body.get("features"), dict)
 
     for path in ("/api/ops/me", "/api/admin/stats", "/api/admin/users"):
         denied = await client.get(path, cookies=admin_cookies)

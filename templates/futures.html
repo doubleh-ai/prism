@@ -14,15 +14,15 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=185">
-  <link rel="stylesheet" href="/static/css/portal.css?v=185">
-  <link rel="stylesheet" href="/static/css/futures.css?v=185">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=185">
-  <script src="/static/js/futures-brief.js?v=185" defer></script>
-  <script src="/static/js/futures.js?v=185" defer></script>
-  <script src="/static/js/futures-copilot.js?v=185" defer></script>
-  <script src="/static/js/app.radar.js?v=185" defer></script>
-  <script src="/static/js/app.intel.js?v=185" defer></script>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=193">
+  <link rel="stylesheet" href="/static/css/portal.css?v=193">
+  <link rel="stylesheet" href="/static/css/futures.css?v=193">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=193">
+  <script src="/static/js/futures-brief.js?v=193" defer></script>
+  <script src="/static/js/futures.js?v=193" defer></script>
+  <script src="/static/js/futures-copilot.js?v=193" defer></script>
+  <script src="/static/js/app.radar.js?v=193" defer></script>
+  <script src="/static/js/app.intel.js?v=193" defer></script>
 </head>
 <body class="futures-with-rail">
   <a class="skip-link" href="#main">跳至主要内容</a>
@@ -30,7 +30,7 @@
   <div class="futures-shell" id="futuresShell">
     <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
       <a class="icon-rail-brand" href="/prism" title="Prism">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=185#mark"/></svg>
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=193#mark"/></svg>
         <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
       </a>
 
@@ -56,14 +56,18 @@
         <span class="rail-label">研究与复盘</span>
       </a>
 
-      <span class="rail-section-label rail-section-second">筛选与验证</span>
-      <a class="icon-rail-btn" href="/prism?mode=screener" title="全市场选股">
+      <span class="rail-section-label rail-section-second" data-feature-gate="quant_screener,indicator_lab,exec_ticket,shadow_paper,holdings_ocr" hidden>筛选与实盘</span>
+      <a class="icon-rail-btn" data-feature-gate="quant_screener" hidden href="/prism?mode=screener" title="全市场选股">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h9m4 0h3M13 5v4M4 12h4m4 0h8M8 10v4M4 17h11m4 0h1M15 15v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         <span class="rail-label">全市场选股</span>
       </a>
-      <a class="icon-rail-btn mobile-rail-hide" href="/prism?mode=indicators" title="指标实验室">
+      <a class="icon-rail-btn mobile-rail-hide" data-feature-gate="indicator_lab" hidden href="/prism?mode=indicators" title="指标实验室">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15.5 4.5c-2.1 0-3 1.3-3.4 3.6l-1.2 7.8c-.4 2.3-1.3 3.6-3.4 3.6M8.5 10.5h6.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="rail-label">指标实验室</span>
+      </a>
+      <a class="icon-rail-btn" data-feature-gate="exec_ticket,shadow_paper,holdings_ocr" hidden href="/prism?mode=trade" title="实盘算仓·条件单·T+1模拟盘">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.5-2.9 7.6-7 8.8-4.1-1.2-7-4.3-7-8.8V6.5l7-3z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9.2 12.2l2 2 3.8-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span class="rail-label">实盘与模拟</span>
       </a>
 
       <div class="rail-foot">

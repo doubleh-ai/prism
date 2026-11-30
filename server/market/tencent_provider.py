@@ -139,6 +139,56 @@ def _fetch_tencent_quotes(codes: list[str], timeout: float = 8) -> dict:
     return result
 
 
+def _safe_nonneg_float(raw) -> float | None:
+    if raw in (None, "", "-"):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not (val >= 0) or val != val:
+        return None
+    return val
+
+
+def parse_tencent_quote_metrics(fields: list[str]) -> dict[str, float | int | str | None]:
+    """Extract standardized price, volume, turnover_rate (%), volume_ratio, float_shares, and float_market_cap."""
+    price = _safe_nonneg_float(fields[3]) if len(fields) > 3 else None
+    prev_close = _safe_nonneg_float(fields[4]) if len(fields) > 4 else None
+    price_val = price if price is not None else 0.0
+    change_pct = (
+        ((price_val - prev_close) / prev_close * 100.0)
+        if (prev_close and prev_close > 0 and price_val > 0)
+        else None
+    )
+    vol_lots = _safe_nonneg_float(fields[6]) if len(fields) > 6 else None
+    vol_shares = (vol_lots * 100.0) if vol_lots is not None else 0.0
+    amt_wan = _safe_nonneg_float(fields[37]) if len(fields) > 37 else None
+    turnover_cny = (amt_wan * 10_000.0) if amt_wan is not None else 0.0
+    turnover_rate = _safe_nonneg_float(fields[38]) if len(fields) > 38 else None
+    float_mcap_yi = _safe_nonneg_float(fields[44]) if len(fields) > 44 else None
+    volume_ratio = _safe_nonneg_float(fields[49]) if len(fields) > 49 else None
+    float_shares: float | None = None
+    if float_mcap_yi and float_mcap_yi > 0 and price_val > 0:
+        float_shares = round(float_mcap_yi * 1e8 / price_val, 2)
+    elif turnover_rate and turnover_rate > 0 and vol_shares > 0:
+        float_shares = round(vol_shares / (turnover_rate / 100.0), 2)
+        if price_val > 0:
+            float_mcap_yi = round(float_shares * price_val / 1e8, 2)
+    data_ts = market_timestamp(fields[30], "%Y%m%d%H%M%S") if len(fields) > 30 else None
+    return {
+        "price": price_val,
+        "change_pct": change_pct,
+        "volume": vol_shares,
+        "turnover": turnover_cny,
+        "turnover_rate": turnover_rate,
+        "volume_ratio": volume_ratio,
+        "float_shares": float_shares,
+        "float_market_cap": float_mcap_yi,
+        "data_timestamp": data_ts,
+    }
+
+
 class TencentProvider:
     """Tencent + Sina direct-HTTP market data provider."""
 
@@ -153,20 +203,25 @@ class TencentProvider:
             raise ProviderNotFound(f"tencent: no quote for {ticker}")
         f = quotes[ticker]
         try:
+            metrics = parse_tencent_quote_metrics(f)
             price = float(f[3]) if f[3] else 0.0
             prev_close = float(f[4]) if f[4] else 0.0
             change = price - prev_close
             change_pct = (change / prev_close * 100.0) if prev_close else 0.0
             retrieved_at = int(time.time())
-            data_timestamp = market_timestamp(f[30], "%Y%m%d%H%M%S") if len(f) > 30 else None
+            data_timestamp = metrics["data_timestamp"]
             return Quote(
                 ticker=ticker,
                 name=f[1] if len(f) > 1 else ticker,
                 price=price,
                 change=change,
                 change_pct=change_pct,
-                volume=float(f[6]) * 100 if len(f) > 6 and f[6] else 0.0,  # lots -> shares
-                turnover=float(f[37]) * 10_000 if len(f) > 37 and f[37] else 0.0,  # 10k CNY -> CNY
+                volume=float(metrics["volume"] or 0.0),  # lots -> shares
+                turnover=float(metrics["turnover"] or 0.0),  # 10k CNY -> CNY
+                turnover_rate=metrics["turnover_rate"],
+                volume_ratio=metrics["volume_ratio"],
+                float_shares=metrics["float_shares"],
+                float_market_cap=metrics["float_market_cap"],
                 high=float(f[33]) if len(f) > 33 and f[33] else None,
                 low=float(f[34]) if len(f) > 34 and f[34] else None,
                 open=float(f[5]) if len(f) > 5 and f[5] else None,

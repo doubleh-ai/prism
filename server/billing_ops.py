@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import time
@@ -126,22 +127,65 @@ class UserModelPreferenceUpdateRequest(BaseModel):
     preferred_model: str = Field(default="", max_length=80)
 
 
+USER_FEATURE_DEFS: tuple[dict[str, str], ...] = (
+    {
+        "key": "quant_screener",
+        "group": "量化选股与指标",
+        "label": "全市场量价口诀选股",
+        "short": "量价选股",
+        "desc": "解锁全市场选股舱、口诀快选宫格、个股换手×量比四象限诊断卡及后台扫描接口",
+    },
+    {
+        "key": "indicator_lab",
+        "group": "量化选股与指标",
+        "label": "指标实验室与公式构建",
+        "short": "指标实验室",
+        "desc": "解锁指标实验室自定义公式管理、参数精调及高阶量价口诀自然语言翻译",
+    },
+    {
+        "key": "exec_ticket",
+        "group": "大A实盘与模拟协同",
+        "label": "以损定量执行单与条件单配方",
+        "short": "算仓条件单",
+        "desc": "自动算准A股100/200股手数、涨跌停与双创±2%价格笼子、同花顺/东方财富条件单配方及手机推送",
+    },
+    {
+        "key": "shadow_paper",
+        "group": "大A实盘与模拟协同",
+        "label": "A股 T+1 影子模拟盘",
+        "short": "T+1模拟盘",
+        "desc": "独立虚拟资金账本：支持选股/个股一键模拟建仓，真实计入万5印花税、5元最低佣金、T+1隔日解冻与净值曲线",
+    },
+    {
+        "key": "holdings_ocr",
+        "group": "大A实盘与模拟协同",
+        "label": "持仓截图一键识别同步",
+        "short": "截图识持仓",
+        "desc": "粘贴/上传同花顺或东方财富持仓截图，内存多模态解析阅后即焚，核对后自动同步底牌与K线成本止损虚线",
+    },
+)
+USER_FEATURE_KEYS: tuple[str, ...] = tuple(item["key"] for item in USER_FEATURE_DEFS)
+
+
 class AdminUserQuotaUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     unlimited_quota: bool = False
     daily_calls_limit: int | None = Field(default=None, ge=1, le=100000)
     monthly_budget_usd: float | None = Field(default=None, gt=0.0, le=100000.0)
     preferred_model: str | None = Field(default=None, max_length=64)
+    feature_flags: dict[str, bool] | None = None
 
 
 class AdminBatchUserQuotaUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     usernames: list[str] = Field(min_length=1, max_length=200)
+    quota_mode: Literal["keep", "set"] = "set"
     unlimited_quota: bool = False
     daily_calls_limit: int | None = Field(default=None, ge=1, le=100000)
     monthly_budget_usd: float | None = Field(default=None, gt=0.0, le=100000.0)
     preferred_model_mode: Literal["keep", "set"] = "keep"
     preferred_model: str = Field(default="", max_length=64)
+    feature_modes: dict[str, Literal["keep", "enable", "disable"]] | None = None
 
 
 def init_billing_ops_db() -> None:
@@ -160,10 +204,100 @@ def init_billing_ops_db() -> None:
                 unlimited_quota INTEGER NOT NULL DEFAULT 0,
                 daily_calls_limit INTEGER,
                 monthly_budget_usd REAL,
+                feature_flags TEXT NOT NULL DEFAULT '{}',
                 updated_at REAL NOT NULL
             );
             """
         )
+        cols = {str(r["name"]) for r in db.execute("PRAGMA table_info(user_model_settings)").fetchall()}
+        if "feature_flags" not in cols:
+            db.execute("ALTER TABLE user_model_settings ADD COLUMN feature_flags TEXT NOT NULL DEFAULT '{}'")
+
+
+def _parse_stored_feature_flags(raw: Any) -> dict[str, bool]:
+    if isinstance(raw, dict):
+        parsed = raw
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {}
+    else:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return {}
+    out: dict[str, bool] = {}
+    if isinstance(parsed.get("trade_copilot"), bool):
+        for sub_k in ("exec_ticket", "shadow_paper", "holdings_ocr"):
+            out[sub_k] = parsed["trade_copilot"]
+    for k in USER_FEATURE_KEYS:
+        if k in parsed and isinstance(parsed[k], bool):
+            out[k] = parsed[k]
+    return out
+
+
+def _normalize_feature_flags_input(flags: dict[str, bool]) -> dict[str, bool]:
+    unknown = set(flags.keys()) - set(USER_FEATURE_KEYS)
+    if unknown:
+        raise ValueError("unknown_feature_flag")
+    return {k: bool(flags[k]) for k in USER_FEATURE_KEYS if k in flags}
+
+
+def _resolve_user_features(username: str | None, raw_flags: Any) -> dict[str, bool]:
+    uname = str(username or "").strip()
+    default_on = bool(uname and uname in config.ADMIN_USERS)
+    stored = _parse_stored_feature_flags(raw_flags)
+    return {k: stored.get(k, default_on) for k in USER_FEATURE_KEYS}
+
+
+def get_user_features(username: str | None) -> dict[str, bool]:
+    uname = str(username or "").strip()
+    if not uname:
+        return {k: False for k in USER_FEATURE_KEYS}
+    init_billing_ops_db()
+    with get_db() as db:
+        row = db.execute("SELECT feature_flags FROM user_model_settings WHERE username=?", [uname]).fetchone()
+    return _resolve_user_features(uname, row["feature_flags"] if row else None)
+
+
+def has_user_feature(username: str | None, feature_key: str) -> bool:
+    if feature_key not in USER_FEATURE_KEYS:
+        return False
+    return bool(get_user_features(username).get(feature_key, False))
+
+
+def require_user_feature(username: str | None, feature_key: str) -> None:
+    if not has_user_feature(username, feature_key):
+        label = next((d["label"] for d in USER_FEATURE_DEFS if d["key"] == feature_key), feature_key)
+        raise HTTPException(
+            status_code=403,
+            detail=f"「{label}」仅对授权账号开放，请联系管理员在运维台开通权限",
+        )
+
+
+def set_user_feature_flags(username: str, feature_flags: dict[str, bool]) -> dict[str, bool]:
+    uname = str(username or "").strip()
+    if not uname:
+        raise ValueError("invalid_username")
+    clean_patch = _normalize_feature_flags_input(feature_flags)
+    init_billing_ops_db()
+    now = time.time()
+    with get_db() as db:
+        row = db.execute("SELECT feature_flags FROM user_model_settings WHERE username=?", [uname]).fetchone()
+        merged = _parse_stored_feature_flags(row["feature_flags"] if row else None)
+        merged.update(clean_patch)
+        raw_json = json.dumps(merged, separators=(",", ":"), sort_keys=True)
+        db.execute(
+            """
+            INSERT INTO user_model_settings(username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at)
+            VALUES (?, '', 0, NULL, NULL, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                feature_flags=excluded.feature_flags,
+                updated_at=excluded.updated_at
+            """,
+            [uname, raw_json, now],
+        )
+    return get_user_features(uname)
 
 
 def _mask_key(key: str) -> str:
@@ -202,6 +336,9 @@ def _env_key_for_slot(slot_meta: dict[str, Any]) -> str:
 
 
 _DYNAMIC_GEMINI_MODEL_IDS: set[str] = set()
+_STATIC_GEMINI_MODEL_IDS: frozenset[str] = frozenset(
+    next((m["models"] for m in PROVIDER_SLOTS_META if m["slot"] == "gemini"), ())
+)
 
 
 def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
@@ -217,11 +354,7 @@ def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
                 if row["api_key"]:
                     radar_key = str(row["api_key"]).strip()
                 sel_m = str(row["model"] or "").strip()
-                if (
-                    sel_m
-                    and sel_m.startswith("gemini-")
-                    and (sel_m not in config.MODELS or sel_m in _DYNAMIC_GEMINI_MODEL_IDS)
-                ):
+                if sel_m and sel_m.startswith("gemini-") and sel_m not in _STATIC_GEMINI_MODEL_IDS:
                     discovered[sel_m] = {
                         "id": sel_m,
                         "display_name": sel_m,
@@ -724,7 +857,9 @@ def compute_prism_spend_summary() -> dict[str, Any]:
     month_stats["cost_cny"] = round(month_stats["cost_usd"] * USD_TO_CNY, 4)
 
     slot_by_model: dict[str, dict[str, Any]] = {}
+    slot_by_id: dict[str, dict[str, Any]] = {}
     for ps in provider_slots:
+        slot_by_id[str(ps.get("slot") or "")] = ps
         for pm in ps.get("models") or []:
             slot_by_model[str(pm)] = ps
 
@@ -737,7 +872,11 @@ def compute_prism_spend_summary() -> dict[str, Any]:
         st = configuration_status(mcfg)
         rc = MODEL_RATE_CARD.get(mid, {})
         m_use = by_model_month.get(mid, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
-        ps = slot_by_model.get(mid, {})
+        ps = slot_by_model.get(mid) or (
+            slot_by_id.get("gemini", {})
+            if mid.startswith("gemini-") or mcfg.get("protocol") == "gemini_generate_content"
+            else {}
+        )
         slot_id = str(ps.get("slot") or "")
         probe_slot_key = "minimax_global" if slot_id == "minimax" else slot_id
         p_info = probes_map.get(probe_slot_key) or {}
@@ -993,7 +1132,7 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
     with get_db() as db:
         row = db.execute(
             """
-            SELECT preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, updated_at
+            SELECT preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
             FROM user_model_settings
             WHERE username=?
             """,
@@ -1005,6 +1144,7 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
             "unlimited_quota": False,
             "daily_calls_limit": None,
             "monthly_budget_usd": None,
+            "features": _resolve_user_features(username, None),
             "updated_at": 0.0,
         }
     return {
@@ -1014,6 +1154,7 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
         "monthly_budget_usd": (
             round(float(row["monthly_budget_usd"]), 4) if row["monthly_budget_usd"] is not None else None
         ),
+        "features": _resolve_user_features(username, row["feature_flags"]),
         "updated_at": float(row["updated_at"] or 0.0),
     }
 
@@ -1161,6 +1302,7 @@ def save_admin_user_quota(
     daily_calls_limit: int | None,
     monthly_budget_usd: float | None,
     preferred_model: str | None = None,
+    feature_flags: dict[str, bool] | None = None,
 ) -> dict[str, Any]:
     sync_ops_provider_credentials()
     init_billing_ops_db()
@@ -1171,6 +1313,9 @@ def save_admin_user_quota(
             mcfg = config.MODELS.get(clean_model)
             if not mcfg or not configuration_status(mcfg)["configured"]:
                 raise ValueError("model_not_available")
+    clean_flags: dict[str, bool] | None = None
+    if feature_flags is not None:
+        clean_flags = _normalize_feature_flags_input(feature_flags)
     now = time.time()
     eff_daily = None if unlimited_quota else daily_calls_limit
     eff_budget = (
@@ -1179,33 +1324,35 @@ def save_admin_user_quota(
         else (round(float(monthly_budget_usd), 4) if monthly_budget_usd is not None else None)
     )
     with get_db() as db:
-        if clean_model is not None:
-            db.execute(
-                """
-                INSERT INTO user_model_settings(username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(username) DO UPDATE SET
-                    preferred_model=excluded.preferred_model,
-                    unlimited_quota=excluded.unlimited_quota,
-                    daily_calls_limit=excluded.daily_calls_limit,
-                    monthly_budget_usd=excluded.monthly_budget_usd,
-                    updated_at=excluded.updated_at
-                """,
-                [username, clean_model, 1 if unlimited_quota else 0, eff_daily, eff_budget, now],
+        cur_row = db.execute(
+            "SELECT preferred_model, feature_flags FROM user_model_settings WHERE username=?",
+            [username],
+        ).fetchone()
+        eff_model = (
+            clean_model
+            if clean_model is not None
+            else (str(cur_row["preferred_model"] or "") if cur_row else "")
+        )
+        merged_flags = _parse_stored_feature_flags(cur_row["feature_flags"] if cur_row else None)
+        if clean_flags is not None:
+            merged_flags.update(clean_flags)
+        flags_json = json.dumps(merged_flags, separators=(",", ":"), sort_keys=True)
+        db.execute(
+            """
+            INSERT INTO user_model_settings(
+                username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
             )
-        else:
-            db.execute(
-                """
-                INSERT INTO user_model_settings(username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, updated_at)
-                VALUES (?, '', ?, ?, ?, ?)
-                ON CONFLICT(username) DO UPDATE SET
-                    unlimited_quota=excluded.unlimited_quota,
-                    daily_calls_limit=excluded.daily_calls_limit,
-                    monthly_budget_usd=excluded.monthly_budget_usd,
-                    updated_at=excluded.updated_at
-                """,
-                [username, 1 if unlimited_quota else 0, eff_daily, eff_budget, now],
-            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                preferred_model=excluded.preferred_model,
+                unlimited_quota=excluded.unlimited_quota,
+                daily_calls_limit=excluded.daily_calls_limit,
+                monthly_budget_usd=excluded.monthly_budget_usd,
+                feature_flags=excluded.feature_flags,
+                updated_at=excluded.updated_at
+            """,
+            [username, eff_model, 1 if unlimited_quota else 0, eff_daily, eff_budget, flags_json, now],
+        )
     return get_user_quota_config(username)
 
 
@@ -1215,8 +1362,10 @@ def save_admin_batch_user_quota(
     unlimited_quota: bool,
     daily_calls_limit: int | None,
     monthly_budget_usd: float | None,
+    quota_mode: str = "set",
     preferred_model_mode: str = "keep",
     preferred_model: str = "",
+    feature_modes: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     sync_ops_provider_credentials()
     init_billing_ops_db()
@@ -1227,6 +1376,17 @@ def save_admin_batch_user_quota(
             mcfg = config.MODELS.get(clean_model)
             if not mcfg or not configuration_status(mcfg)["configured"]:
                 raise ValueError("model_not_available")
+
+    clean_fmodes: dict[str, str] = {}
+    if feature_modes:
+        unknown = set(feature_modes.keys()) - set(USER_FEATURE_KEYS)
+        if unknown:
+            raise ValueError("unknown_feature_flag")
+        for fk, mv in feature_modes.items():
+            if mv not in {"keep", "enable", "disable"}:
+                raise ValueError("invalid_feature_mode")
+            if mv != "keep":
+                clean_fmodes[fk] = mv
 
     deduped = []
     seen = set()
@@ -1257,34 +1417,49 @@ def save_admin_batch_user_quota(
             raise ValueError("no_valid_users")
         db.execute("BEGIN IMMEDIATE")
         try:
+            t_placeholders = ",".join("?" for _ in target_users)
+            existing_map = {
+                str(r["username"]): r
+                for r in db.execute(
+                    f"SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags FROM user_model_settings WHERE username IN ({t_placeholders})",
+                    target_users,
+                ).fetchall()
+            }
             for uname in target_users:
-                if clean_model is not None:
-                    db.execute(
-                        """
-                        INSERT INTO user_model_settings(username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(username) DO UPDATE SET
-                            preferred_model=excluded.preferred_model,
-                            unlimited_quota=excluded.unlimited_quota,
-                            daily_calls_limit=excluded.daily_calls_limit,
-                            monthly_budget_usd=excluded.monthly_budget_usd,
-                            updated_at=excluded.updated_at
-                        """,
-                        [uname, clean_model, 1 if unlimited_quota else 0, eff_daily, eff_budget, now],
-                    )
+                cur_row = existing_map.get(uname)
+                eff_model = (
+                    clean_model
+                    if clean_model is not None
+                    else (str(cur_row["preferred_model"] or "") if cur_row else "")
+                )
+                if quota_mode == "keep":
+                    u_unl = int(cur_row["unlimited_quota"] or 0) if cur_row else 0
+                    u_daily = cur_row["daily_calls_limit"] if cur_row else None
+                    u_budget = cur_row["monthly_budget_usd"] if cur_row else None
                 else:
-                    db.execute(
-                        """
-                        INSERT INTO user_model_settings(username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, updated_at)
-                        VALUES (?, '', ?, ?, ?, ?)
-                        ON CONFLICT(username) DO UPDATE SET
-                            unlimited_quota=excluded.unlimited_quota,
-                            daily_calls_limit=excluded.daily_calls_limit,
-                            monthly_budget_usd=excluded.monthly_budget_usd,
-                            updated_at=excluded.updated_at
-                        """,
-                        [uname, 1 if unlimited_quota else 0, eff_daily, eff_budget, now],
+                    u_unl = 1 if unlimited_quota else 0
+                    u_daily = eff_daily
+                    u_budget = eff_budget
+                merged_flags = _parse_stored_feature_flags(cur_row["feature_flags"] if cur_row else None)
+                for fk, mv in clean_fmodes.items():
+                    merged_flags[fk] = mv == "enable"
+                flags_json = json.dumps(merged_flags, separators=(",", ":"), sort_keys=True)
+                db.execute(
+                    """
+                    INSERT INTO user_model_settings(
+                        username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
                     )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(username) DO UPDATE SET
+                        preferred_model=excluded.preferred_model,
+                        unlimited_quota=excluded.unlimited_quota,
+                        daily_calls_limit=excluded.daily_calls_limit,
+                        monthly_budget_usd=excluded.monthly_budget_usd,
+                        feature_flags=excluded.feature_flags,
+                        updated_at=excluded.updated_at
+                    """,
+                    [uname, eff_model, u_unl, u_daily, u_budget, flags_json, now],
+                )
                 updated_users.append(uname)
             db.execute("COMMIT")
         except BaseException:
@@ -1303,7 +1478,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     with get_db() as db:
         for row in db.execute(
-            "SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd FROM user_model_settings"
+            "SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags FROM user_model_settings"
         ).fetchall():
             out[str(row["username"])] = {
                 "preferred_model": str(row["preferred_model"] or ""),
@@ -1316,6 +1491,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
                     if row["monthly_budget_usd"] is not None
                     else None
                 ),
+                "feature_flags_raw": row["feature_flags"],
                 "today_calls": 0,
                 "month_calls": 0,
                 "month_cost_usd": 0.0,
@@ -1342,6 +1518,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
                 "unlimited_quota": False,
                 "daily_calls_limit": None,
                 "monthly_budget_usd": None,
+                "feature_flags_raw": None,
                 "today_calls": 0,
                 "month_calls": 0,
                 "month_cost_usd": 0.0,

@@ -206,3 +206,93 @@ def test_rsi14_wilder_reversal_reference():
     assert actual.iloc[14:].tolist() == pytest.approx(
         [86.6667, 71.3080, 59.8801, 51.0665, 46.1859, 43.9254], abs=1e-3
     )
+
+
+def test_turnover_rate_vol_ratio_and_price_pos_dsl():
+    from server.indicators.dsl import MissingData
+
+    df = pd.DataFrame(
+        {
+            "open": [10.0] * 9 + [10.2],
+            "high": [10.5] * 9 + [11.0],
+            "low": [9.5] * 9 + [10.1],
+            "close": [10.0] * 9 + [10.9],
+            "volume": [1_000_000.0] * 9 + [3_200_000.0],
+        }
+    )
+    with pytest.raises(MissingData):
+        evaluate({"gt": [{"turnover_rate": 0}, 6]}, df, {})
+
+    dsl = {
+        "and": [
+            {
+                "and": [
+                    {"gt": [{"vol": 0}, {"ma_vol": 5}]},
+                    {"gt": [{"turnover_rate": 0}, 6]},
+                ]
+            },
+            {
+                "and": [
+                    {"ge": [{"vol_ratio": 5}, 2.8]},
+                    {"le": [{"vol_ratio": 5}, 3.8]},
+                ]
+            },
+        ]
+    }
+    # float_shares = 50,000,000 -> last bar turnover_rate = 3.2M / 50M * 100 = 6.4%, vol_ratio = 3.2
+    res = evaluate(dsl, df, {"float_shares": 50_000_000.0})
+    assert is_signal(res)
+    assert bool(res.iloc[-1]) is True
+    assert bool(res.iloc[-2]) is False
+    assert validate(dsl) is True
+
+    pos = evaluate({"price_pos": 10}, df)
+    assert pos.iloc[-1] == pytest.approx((10.9 - 9.5) / (11.0 - 9.5) * 100.0, abs=1e-3)
+
+
+def test_rule_translate_volume_above_mavol_and_turnover_formulas():
+    from server.indicators.translator import _rule_translate
+
+    mav = _rule_translate("成交量在5日线之上")
+    assert mav is not None
+    assert mav["name"] == "成交量在5日均量之上"
+
+    typo_tr = _rule_translate("换收率大于6")
+    assert typo_tr is not None
+    assert {i["key"]: i["value"] for i in typo_tr["params"]["items"]}["turnover_min"] == 6.0
+
+    vr_rng = _rule_translate("量比大于2.8到3.8")
+    assert vr_rng is not None
+    vr_vals = {i["key"]: i["value"] for i in vr_rng["params"]["items"]}
+    assert vr_vals["vol_ratio_min"] == 2.8
+    assert vr_vals["vol_ratio_max"] == 3.8
+
+    combo = _rule_translate("换收率大于6，量比大于2.8到3.8，成交量在5日线之上")
+    assert combo is not None
+    assert combo["name"] == "量价启动严选(换手>6%·量比2.8-3.8·量上5日线)"
+
+    trap = _rule_translate("虚涨诱多")
+    assert trap is not None
+    assert trap["visual"]["marker"] == "▼"
+
+
+def test_parse_tencent_quote_metrics_extracts_turnover_and_vol_ratio():
+    from server.market.tencent_provider import parse_tencent_quote_metrics
+
+    fields = [""] * 52
+    fields[1] = "浪潮信息"
+    fields[2] = "000977"
+    fields[3] = "50.00"
+    fields[4] = "48.00"
+    fields[6] = "640000"  # lots -> 64,000,000 shares
+    fields[30] = "20261127150003"
+    fields[37] = "320000"  # 10k CNY -> 3.2B CNY
+    fields[38] = "6.40"
+    fields[44] = "500.00"  # 50B CNY float mcap -> 1,000,000,000 shares
+    fields[49] = "3.15"
+
+    m = parse_tencent_quote_metrics(fields)
+    assert m["turnover_rate"] == pytest.approx(6.40)
+    assert m["volume_ratio"] == pytest.approx(3.15)
+    assert m["float_market_cap"] == pytest.approx(500.0)
+    assert m["float_shares"] == pytest.approx(1_000_000_000.0)

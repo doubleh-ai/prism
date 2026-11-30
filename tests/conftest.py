@@ -29,6 +29,18 @@ def temp_data_dir(monkeypatch):
                 for key, value in server.config.MODELS.items()
             },
         )
+        monkeypatch.setattr(server.config, "DEFAULT_MODEL", "minimax-m3")
+        for key_attr in (
+            "DEEPSEEK_API_KEY",
+            "MINIMAX_API_KEY",
+            "MINIMAX_CN_API_KEY",
+            "KIMI_API_KEY",
+            "GLM_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            monkeypatch.setattr(server.config, key_attr, "")
         server.config.DATA_DIR = Path(td)
         server.config.DATA_DIR.mkdir(parents=True, exist_ok=True)
         # Reset DB_PATH
@@ -71,6 +83,7 @@ def temp_data_dir(monkeypatch):
 def test_user():
     """Create a test user and return credentials."""
     from server.auth import hash_password
+    from server.billing_ops import set_user_feature_flags
     from server.database import get_db
 
     username = "testuser"
@@ -78,6 +91,7 @@ def test_user():
     pw_hash = hash_password(password)
     with get_db() as db:
         db.execute("INSERT OR REPLACE INTO users (username, password_hash) VALUES (?,?)", [username, pw_hash])
+    set_user_feature_flags(username, {"quant_screener": True, "indicator_lab": True})
     return {"username": username, "password": password}
 
 

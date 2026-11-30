@@ -13,17 +13,17 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/css/app.css?v=185">
-  <link rel="stylesheet" href="/static/css/research-library.css?v=185">
-  <link rel="stylesheet" href="/static/css/research-preferences.css?v=185">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=185">
-  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=185">
+  <link rel="stylesheet" href="/static/css/app.css?v=193">
+  <link rel="stylesheet" href="/static/css/research-library.css?v=193">
+  <link rel="stylesheet" href="/static/css/research-preferences.css?v=193">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=193">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=193">
 </head>
 <body>
-<div class="app-shell" id="appShell" data-mode="market">
+<div class="app-shell" id="appShell" data-mode="market" data-market-subview="quote">
   <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
     <div class="icon-rail-brand" title="Prism">
-      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=185#mark"/></svg>
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=193#mark"/></svg>
       <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
     </div>
 
@@ -49,14 +49,18 @@
       <span class="rail-label">研究与复盘</span>
     </button>
 
-    <span class="rail-section-label rail-section-second">筛选与验证</span>
-    <button type="button" class="icon-rail-btn" data-workbench-view="screener" data-market-tab="screener" aria-selected="false" title="全市场选股" onclick="App._openMarketNav('screener')">
+    <span class="rail-section-label rail-section-second" data-feature-gate="quant_screener,indicator_lab,exec_ticket,shadow_paper,holdings_ocr" hidden>筛选与实盘</span>
+    <button type="button" class="icon-rail-btn" data-feature-gate="quant_screener" hidden data-workbench-view="screener" data-market-tab="screener" aria-selected="false" title="全市场选股" onclick="App._openMarketNav('screener')">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h9m4 0h3M13 5v4M4 12h4m4 0h8M8 10v4M4 17h11m4 0h1M15 15v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
       <span class="rail-label">全市场选股</span>
     </button>
-    <button type="button" class="icon-rail-btn mobile-rail-hide" data-workbench-view="indicators" data-market-tab="library" aria-selected="false" title="指标实验室" onclick="App._openMarketNav('library')">
+    <button type="button" class="icon-rail-btn mobile-rail-hide" data-feature-gate="indicator_lab" hidden data-workbench-view="indicators" data-market-tab="library" aria-selected="false" title="指标实验室" onclick="App._openMarketNav('library')">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15.5 4.5c-2.1 0-3 1.3-3.4 3.6l-1.2 7.8c-.4 2.3-1.3 3.6-3.4 3.6M8.5 10.5h6.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span class="rail-label">指标实验室</span>
+    </button>
+    <button type="button" class="icon-rail-btn" data-feature-gate="exec_ticket,shadow_paper,holdings_ocr" hidden data-mode="trade" data-workbench-view="trade" aria-selected="false" title="实盘算仓·条件单·T+1模拟盘" onclick="App.switchMode('trade')">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.5-2.9 7.6-7 8.8-4.1-1.2-7-4.3-7-8.8V6.5l7-3z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9.2 12.2l2 2 3.8-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span class="rail-label">实盘与模拟</span>
     </button>
 
     <div class="rail-foot">
@@ -139,19 +143,107 @@
             </div>
             <div class="market-screener-layout">
               <aside class="market-scan-config">
-                <label class="market-field"><span>指标</span><select id="marketScanIndicator" onchange="App._selectScannerIndicator(this.value)"></select></label>
-                <div class="market-field"><span>股票池</span><div class="market-segment" data-scan-segment="scope"><input type="hidden" id="marketScanScope" value="market"><button type="button" data-value="market" class="active" onclick="App._setScanSegment('scope','market')">全部 A 股</button><button type="button" data-value="watchlist" onclick="App._setScanSegment('scope','watchlist')">我的自选</button></div></div>
-                <div class="market-field"><span>周期</span><div class="market-segment" data-scan-segment="period"><input type="hidden" id="marketScanPeriod" value="1d"><button type="button" data-value="1d" class="active" onclick="App._setScanSegment('period','1d')">日线</button><button type="button" data-value="1w" onclick="App._setScanSegment('period','1w')">周线</button><button type="button" data-value="1m" onclick="App._setScanSegment('period','1m')">月线</button></div></div>
-                <div class="market-scan-number-grid">
-                  <label class="market-field"><span>回看 K 线</span><input type="number" id="marketScanLookback" min="30" max="500" step="10" value="120"></label>
-                  <label class="market-field"><span>信号回溯</span><input type="number" id="marketScanWindow" min="1" max="30" step="1" value="5"></label>
-                  <label class="market-field"><span>最低成交额（万元）</span><input type="number" id="marketScanTurnover" min="0" max="1000000" step="100" value="0"></label>
-                  <label class="market-field"><span>结果上限</span><input type="number" id="marketScanMaxResults" min="10" max="300" step="10" value="100"></label>
+                <div class="market-field">
+                  <div class="scan-sec-hd">
+                    <span>实战口诀快选 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="四象限与实战口诀速查" data-prism-tip-d="【四象限 × 高低位定性】&#10;1. 高换手+高量比：低位→主力吸筹；高位→分歧出货&#10;2. 高换手+低量比：低位→低调洗盘；高位→对倒诱多&#10;3. 低换手+高量比：低位→少量试盘；高位→承接不足&#10;4. 低换手+低量比：低位→缩量筑底；高位→主力控盘&#10;&#10;悬停下方任一按钮可查看具体量化参数，点击一键填入。">?</i></span>
+                    <button type="button" class="scan-reset-link" onclick="App._applyScanQuickPreset('clear')">重置</button>
+                  </div>
+                  <div class="scan-quick-presets" id="marketScanQuickPresets">
+                    <button type="button" data-preset="strict_launch" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="严选启动（核心战法）" data-prism-tip-d="• 成交量站上 5 日均量线 (VOL > MAVOL5)&#10;• 换手率 ≥ 6%&#10;• 量比 2.8 ~ 3.8&#10;• 信号回溯 = 1（仅抓最新一根K线）" onclick="App._applyScanQuickPreset('strict_launch')">严选启动</button>
+                    <button type="button" data-preset="strict_bull" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="右侧真阳防坑严选" data-prism-tip-d="在「严选启动」基础上叠加防骗炮过滤：&#10;• 收真阳线且防冲高回落长上影&#10;• 股价站上 20 日生命线&#10;• 当日涨幅 1%~8.5% · 流通市值 ≥ 25亿" onclick="App._applyScanQuickPreset('strict_bull')">右侧防坑</button>
+                    <button type="button" data-preset="std_launch" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="口诀一 · 启动信号" data-prism-tip-d="• 成交量站上 5 日均量线&#10;• 换手率 > 5%&#10;• 量比 2 ~ 3（温和放量择机入场）" onclick="App._applyScanQuickPreset('std_launch')">口诀启动</button>
+                    <button type="button" data-preset="accelerate" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="口诀二 · 行情加速" data-prism-tip-d="• 换手率 5% ~ 10%&#10;• 量比 3 ~ 5&#10;• 成交量站上 5 日均量线（主升段持仓）" onclick="App._applyScanQuickPreset('accelerate')">行情加速</button>
+                    <button type="button" data-preset="surge_low" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="口诀三 · 低位巨量吸筹" data-prism-tip-d="• 近 60 日低位区间（≤38%分位）&#10;• 换手率 > 10% 且 量比 > 5&#10;• 底部筹码松动放量吸筹跟踪" onclick="App._applyScanQuickPreset('surge_low')">低位吸筹</button>
+                    <button type="button" data-preset="trap_high" class="prism-tip-host" data-prism-tip-static="1" data-prism-tip-t="口诀四 · 高位诱多排查" data-prism-tip-d="• 近 60 日高位区间（≥68%分位）&#10;• 换手率 > 5% 但 量比 < 2&#10;• 高换手缺真实增量支撑，警惕虚涨诱多" onclick="App._applyScanQuickPreset('trap_high')">诱多排查</button>
+                  </div>
                 </div>
-                <div class="market-field"><span>市场</span><div class="market-check-grid"><label><input type="checkbox" name="scanMarket" value="SH" checked> 沪市</label><label><input type="checkbox" name="scanMarket" value="SZ" checked> 深市</label><label><input type="checkbox" name="scanMarket" value="BJ" checked> 北交所</label></div></div>
-                <div class="market-field"><span>板块</span><div class="market-check-grid"><label><input type="checkbox" name="scanBoard" value="main" checked> 主板</label><label><input type="checkbox" name="scanBoard" value="gem" checked> 创业板</label><label><input type="checkbox" name="scanBoard" value="star" checked> 科创板</label><label><input type="checkbox" name="scanBoard" value="bse" checked> 北交所</label></div></div>
-                <label class="market-switch"><input type="checkbox" id="marketScanExcludeST" checked><span>排除 ST 与退市整理股票</span></label>
-                <div class="market-scan-params" id="marketScanParams"></div>
+
+                <div class="scan-extra-filter-box" id="marketScanExtraBox">
+                  <div class="scan-mavol-row">
+                    <label class="market-switch"><input type="checkbox" id="marketScanVolAboveMa" onchange="App._syncScanExtraLogic()"><span>站上均量线 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="成交量在均量线之上" data-prism-tip-d="当日成交量柱高过副图 5/10/20 日均量线（如 VOL > MAVOL5），代表资金活跃度突破近期均值、脱离缩量休眠。">?</i></span></label>
+                    <select id="marketScanMavolWin" onchange="App._syncScanExtraLogic()" aria-label="均量线周期"><option value="5" selected>5日线</option><option value="10">10日线</option><option value="20">20日线</option></select>
+                  </div>
+                  <div class="scan-core-pair-grid">
+                    <div class="market-field">
+                      <span>换手率 (%) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="换手率区间说明" data-prism-tip-d="当日成交股数占流通总股本比例：&#10;• < 3%：交投冷清或高位主力锁仓&#10;• > 5%：进入启动活跃区&#10;• > 6%：实战严选启动门槛&#10;• 5%~10%：主升行情加速&#10;• > 15%：筹码剧烈换手分歧">?</i></span>
+                      <div class="scan-range-pair">
+                        <input type="number" id="marketScanMinTurnoverRate" min="0" max="100" step="0.1" placeholder="最低" oninput="App._syncScanExtraLogic()">
+                        <span>—</span>
+                        <input type="number" id="marketScanMaxTurnoverRate" min="0" max="100" step="0.1" placeholder="不限" oninput="App._syncScanExtraLogic()">
+                      </div>
+                    </div>
+                    <div class="market-field">
+                      <span>量比 (倍) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="量比区间说明" data-prism-tip-d="当日成交速度对比近 5 日平均水平：&#10;• < 1：缩量休整&#10;• 2 ~ 3：温和放量启动信号&#10;• 2.8 ~ 3.8：实战黄金启动带&#10;• 3 ~ 5：行情加速&#10;• > 5：巨量异动（低吸高离）">?</i></span>
+                      <div class="scan-range-pair">
+                        <input type="number" id="marketScanMinVolRatio" min="0" max="50" step="0.1" placeholder="下限" oninput="App._syncScanExtraLogic()">
+                        <span>—</span>
+                        <input type="number" id="marketScanMaxVolRatio" min="0" max="50" step="0.1" placeholder="不限" oninput="App._syncScanExtraLogic()">
+                      </div>
+                    </div>
+                  </div>
+                  <div class="market-field">
+                    <span>股价位置 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="近60日股价高低分位" data-prism-tip-d="衡量当前股价在近 60 个交易日最高/最低区间所处水位：&#10;• 低位 (≤38%)：配合放量多为主力吸筹/试盘&#10;• 中位 (38%~68%)：趋势换挡接力区&#10;• 高位 (≥68%)：高换手高量比需防分歧出货，缩量则为控盘锁仓">?</i></span>
+                    <div class="market-segment scan-pos-seg" data-scan-segment="pos">
+                      <input type="hidden" id="marketScanPosZone" value="any">
+                      <button type="button" data-value="any" class="active" onclick="App._setScanPosZone('any')">不限</button>
+                      <button type="button" data-value="low" onclick="App._setScanPosZone('low')">低位</button>
+                      <button type="button" data-value="mid" onclick="App._setScanPosZone('mid')">中位</button>
+                      <button type="button" data-value="high" onclick="App._setScanPosZone('high')">高位</button>
+                    </div>
+                  </div>
+                </div>
+
+                <details class="scan-fold" id="marketScanAdvFold">
+                  <summary><span>防骗炮与指标叠加</span><em id="scanAdvSummary">默认未启用</em></summary>
+                  <div class="scan-fold-body">
+                    <div class="scan-guard-checks">
+                      <label class="market-switch"><input type="checkbox" id="marketScanRequireYang" onchange="App._syncScanExtraLogic()"><span>真阳线防长上影 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="真阳线且防冲高回落" data-prism-tip-d="要求当日收盘价 > 开盘价，且收盘位于全天振幅上半区，一键剔除“放量大阴线砸盘”或“冲高回落墓碑避雷针”。">?</i></span></label>
+                      <label class="market-switch"><input type="checkbox" id="marketScanRequireMa20" onchange="App._syncScanExtraLogic()"><span>站上 20 日生命线 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="20日均线趋势保护" data-prism-tip-d="要求收盘价 > MA20，过滤空头阴跌通道中的超跌一日游反抽，只做趋势走平或向上右侧标的。">?</i></span></label>
+                    </div>
+                    <div class="scan-core-pair-grid">
+                      <div class="market-field">
+                        <span>涨跌幅 (%) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="当日涨跌幅过滤" data-prism-tip-d="抓启动建议填 1 ~ 8.5：&#10;• 下限 ≥ 1%：排除放量滞涨或绿盘下跌&#10;• 上限 ≤ 8.5%：避开已封死涨停买不进或尾盘炸板标的">?</i></span>
+                        <div class="scan-range-pair">
+                          <input type="number" id="marketScanMinChangePct" min="-30" max="30" step="0.5" placeholder="最低" oninput="App._syncScanExtraLogic()">
+                          <span>—</span>
+                          <input type="number" id="marketScanMaxChangePct" min="-30" max="30" step="0.5" placeholder="最高" oninput="App._syncScanExtraLogic()">
+                        </div>
+                      </div>
+                      <div class="market-field">
+                        <span>流通市值 (亿) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="流通市值规模过滤" data-prism-tip-d="盘子大小决定换手含金量：&#10;• 30 ~ 300 亿：游资与机构共振甜点区，弹性与承接俱佳&#10;• < 20 亿：微盘/次新天然高换手，易虚晃&#10;• > 500 亿：大盘股换手 > 3% 即属显著放量">?</i></span>
+                        <div class="scan-range-pair">
+                          <input type="number" id="marketScanMinFloatMcap" min="0" max="100000" step="5" placeholder="最小" oninput="App._syncScanExtraLogic()">
+                          <span>—</span>
+                          <input type="number" id="marketScanMaxFloatMcap" min="0" max="100000" step="10" placeholder="最大" oninput="App._syncScanExtraLogic()">
+                        </div>
+                      </div>
+                    </div>
+                    <label class="market-field">
+                      <span>叠加技术指标 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="技术指标叠加说明" data-prism-tip-d="• 默认「仅按上方量价条件筛选」：不附加均线交叉门槛，直接跑上方口诀&#10;• 选择「均线金叉 / MACD金叉」等：与上方换手/量比条件取交集同时满足">?</i></span>
+                      <select id="marketScanIndicator" onchange="App._selectScannerIndicator(this.value)"></select>
+                    </label>
+                    <div class="market-scan-params" id="marketScanParams"></div>
+                  </div>
+                </details>
+
+                <details class="scan-fold" id="marketScanScopeFold">
+                  <summary><span>股票池与扫描参数</span><em id="scanScopeSummary">全部A股 · 日线 · 回溯5根</em></summary>
+                  <div class="scan-fold-body">
+                    <div class="market-field"><span>股票池</span><div class="market-segment" data-scan-segment="scope"><input type="hidden" id="marketScanScope" value="market"><button type="button" data-value="market" class="active" onclick="App._setScanSegment('scope','market')">全部 A 股</button><button type="button" data-value="watchlist" onclick="App._setScanSegment('scope','watchlist')">我的自选</button></div></div>
+                    <div class="market-field"><span>K 线周期</span><div class="market-segment" data-scan-segment="period"><input type="hidden" id="marketScanPeriod" value="1d"><button type="button" data-value="1d" class="active" onclick="App._setScanSegment('period','1d')">日线</button><button type="button" data-value="1w" onclick="App._setScanSegment('period','1w')">周线</button><button type="button" data-value="1m" onclick="App._setScanSegment('period','1m')">月线</button></div></div>
+                    <div class="market-scan-number-grid">
+                      <label class="market-field"><span>信号回溯 (根) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="信号回溯窗口" data-prism-tip-d="往回看最近几根 K 线内触发过算命中：&#10;• 填 1：只抓今天/最新一根 K 线刚触发的标的（抓盘中/收盘启动必选 1）&#10;• 填 3~5：近一周内触发过均纳入，适合找刚金叉回踩标的">?</i></span><input type="number" id="marketScanWindow" min="1" max="30" step="1" value="5" oninput="App._syncScanExtraLogic()"></label>
+                      <label class="market-field"><span>最低成交额 (万) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="最低成交额流动性门槛" data-prism-tip-d="单位为万元（10000 = 1 亿元，0 = 不限）。&#10;用于过滤全天仅几百万成交、大资金进出困难的冷门僵尸股。">?</i></span><input type="number" id="marketScanTurnover" min="0" max="1000000" step="100" value="0" oninput="App._syncScanExtraLogic()"></label>
+                      <label class="market-field"><span>回看 K 线 <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="历史样本回看长度" data-prism-tip-d="读取多少根历史 K 线用于预热均线（MA20/MA60）和计算 60 日高低分位，默认 120 根（约半年）即可。">?</i></span><input type="number" id="marketScanLookback" min="30" max="500" step="10" value="120"></label>
+                      <label class="market-field"><span>结果上限 (只) <i class="scan-tip-q prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="最多展示结果数" data-prism-tip-d="命中标的较多时最多保留前 N 只，按最新触发时间与成交活跃度排序。">?</i></span><input type="number" id="marketScanMaxResults" min="10" max="300" step="10" value="100"></label>
+                    </div>
+                    <div class="market-field"><span>市场</span><div class="market-check-grid"><label><input type="checkbox" name="scanMarket" value="SH" checked> 沪市</label><label><input type="checkbox" name="scanMarket" value="SZ" checked> 深市</label><label><input type="checkbox" name="scanMarket" value="BJ" checked> 北交所</label></div></div>
+                    <div class="market-field"><span>板块</span><div class="market-check-grid"><label><input type="checkbox" name="scanBoard" value="main" checked> 主板</label><label><input type="checkbox" name="scanBoard" value="gem" checked> 创业板</label><label><input type="checkbox" name="scanBoard" value="star" checked> 科创板</label><label><input type="checkbox" name="scanBoard" value="bse" checked> 北交所</label></div></div>
+                    <label class="market-switch"><input type="checkbox" id="marketScanExcludeST" checked onchange="App._syncScanExtraLogic()"><span>排除 ST 与退市整理股票</span></label>
+                  </div>
+                </details>
+
+                <div class="scan-live-summary" id="marketScanActiveSummary">请点选上方口诀，或输入均量 / 换手 / 量比条件</div>
                 <div class="market-universe-meta" id="marketUniverseMeta">正在读取股票池...</div>
                 <div class="market-scan-actions"><button type="button" class="market-primary-btn" id="marketScanStart" onclick="App._startMarketScan()"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>开始扫描</button><button type="button" class="market-secondary-btn" id="marketScanCancel" onclick="App._cancelMarketScan()" disabled>取消</button></div>
               </aside>
@@ -164,9 +256,10 @@
                 </div>
                 <div class="market-scan-results-head">
                   <div><h4>筛选结果</h4><span id="marketScanResultHint">结果会按信号强度与触发时间排序</span></div>
-                  <div style="display:flex;gap:8px;align-items:center;">
+                  <div class="market-scan-head-tools">
+                    <span class="scan-guide-pill prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="换手率 × 量比 · 四象限与口诀速查" data-prism-tip-d="【四象限 × 高低位】&#10;• 高换手+高量比：低位→主力吸筹(跟踪)；高位→分歧出货(减仓)&#10;• 高换手+低量比：低位→低调洗盘(观望)；高位→对倒诱多(撤退)&#10;• 低换手+高量比：低位→少量试盘(观望)；高位→承接不足(回落)&#10;• 低换手+低量比：低位→缩量筑底(等放量)；高位→主力控盘(锁仓)&#10;&#10;【实战口诀】&#10;• 严选启动：量上5日线 + 换手≥6% + 量比2.8~3.8&#10;• 启动信号：换手>5% + 量比2~3&#10;• 行情加速：换手5%~10% + 量比3~5&#10;• 虚涨诱多：换手>5% + 量比<2">口诀速查 ?</span>
                     <button type="button" class="copilot-trigger-chip" onclick="App.intervene('请读取当前量化选股任务命中标的与我的投研画像（含负面回避清单），逐一核查前排候选股的基本面与流动性，帮我优中选优筛出 2-3 只核心观察标的并说明风险。','prism-research')">按画像优中选优</button>
-                    <button type="button" onclick="App._loadRecentScans()">刷新任务</button>
+                    <button type="button" class="market-scan-refresh-btn" onclick="App._loadRecentScans()">↻ 刷新任务</button>
                   </div>
                 </div>
                 <div class="market-scan-results" id="marketScanResults"><div class="market-scan-empty">尚未执行扫描</div></div>
@@ -182,8 +275,16 @@
               <div><h3>指标实验室</h3><p>用自然语言例如「5日线上穿10日线，10日线上穿20日线，成交量大于前5日均量3倍」生成可调指标。</p></div>
             </div>
             <div class="indicator-translate-bar">
-              <input type="search" id="indicatorInput" name="prism_indicator_formula" inputmode="text" placeholder="例如：5日线上穿10日线，10日线上穿20日线，成交量大于前5日均量3倍" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other">
+              <input type="search" id="indicatorInput" name="prism_indicator_formula" inputmode="text" placeholder="例如：换手率大于6，量比大于2.8到3.8，成交量在5日线之上" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other">
               <button type="button" class="market-primary-btn" onclick="App._translateIndicator()">生成可调指标</button>
+            </div>
+            <div class="scan-quick-presets library-presets">
+              <span>常用口诀模板：</span>
+              <button type="button" class="accent" onclick="App._runPresetFormula('换手率大于6，量比大于2.8到3.8，成交量在5日线之上','library')">换手&gt;6 + 量比2.8~3.8 + 量上5日线</button>
+              <button type="button" onclick="App._runPresetFormula('成交量在5日线之上','library')">成交量在5日线之上</button>
+              <button type="button" onclick="App._runPresetFormula('换手>5%且量比2到3','library')">启动信号(换&gt;5·量比2-3)</button>
+              <button type="button" onclick="App._runPresetFormula('行情加速','library')">行情加速(换5-10·量比3-5)</button>
+              <button type="button" onclick="App._runPresetFormula('虚涨诱多','library')">虚涨诱多(换&gt;5·量比&lt;2)</button>
             </div>
             <div class="indicator-library-layout">
               <div class="indicator-library-list"><div class="indicator-list" id="indicatorList"></div></div>
@@ -202,6 +303,10 @@
       <div class="market-panel-inner" id="intelPanelInner"></div>
     </div>
 
+    <div class="market-panel" id="tradePanel" style="display:none">
+      <div class="market-panel-inner" id="tradePanelInner"></div>
+    </div>
+
     <div class="market-panel" id="reportsPanel" style="display:none"><div class="market-panel-inner">
       <div id="reportsPanelInner" hidden></div>
       <section id="journalVaultPanel" class="journal-vault" aria-label="全域判断与自动复盘账本"></section>
@@ -211,7 +316,7 @@
 
 <!-- ═══ Cross-Module Resizable Omni-Agent Copilot ═══ -->
 <button type="button" id="copilotLauncher" class="copilot-launcher" onclick="App.openCopilot('docked')">
-  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=185" width="30" height="30" alt="" aria-hidden="true"></span>
+  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=193" width="30" height="30" alt="" aria-hidden="true"></span>
   <span class="copilot-launcher__meta">
     <span>随行投研 Agent</span>
     <span class="copilot-launcher__sub" id="copilotLauncherSub">已感知当前盘面上下文</span>
@@ -223,7 +328,7 @@
   <div class="copilot-resizer" id="copilotResizer" role="separator" aria-orientation="vertical" title="左右拖拽调整 Agent 窗口宽度 · 双击恢复默认"></div>
   <div class="copilot-hd">
     <div class="copilot-hd__left">
-      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=185" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
+      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=193" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
       <button type="button" class="copilot-pill-btn" id="copilotPrivateBtn" onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open('position')" title="设置私人仓位底牌、0-Token 盯盘与专属通知">底牌</button>
       <button type="button" class="copilot-pill-btn" id="copilotPersonaBtn" onclick="App.openPersonaDialog()" title="定制我的投研流派与风控纪律">画像 · 待设置 ▾</button>
     </div>
@@ -393,25 +498,26 @@
   <nav id="researchTabs" class="workbench-dialog-tabs" role="tablist" aria-label="研究视图"><button role="tab" data-research-tab="overview">研究概览</button><button role="tab" data-research-tab="report">网页研报</button><button role="tab" data-research-tab="evidence">来源证据</button><button role="tab" data-research-tab="industry">产业关系</button></nav>
   <div class="research-layout"><main id="researchBody" class="workbench-dialog-body"></main><aside id="researchEvidence" class="research-evidence-drawer" aria-label="证据详情" hidden></aside></div>
 </dialog>
-<script src="/static/lib/marked.min.js?v=185"></script>
-<script src="/static/lib/echarts.min.js?v=185" async></script>
-<script src="/static/js/app.util.js?v=185"></script>
-<script src="/static/js/app.chat-render.js?v=185"></script>
-<script src="/static/js/app.core.js?v=185"></script>
-<script src="/static/js/app.diagnostics.js?v=185"></script>
-<script src="/static/js/app.chat.js?v=185"></script>
-<script src="/static/js/app.market.js?v=185"></script>
-<script src="/static/js/app.reports.js?v=185"></script>
-<script src="/static/js/app.indicators.js?v=185"></script>
-<script src="/static/js/app.screener.js?v=185"></script>
-<script src="/static/js/app.indicator-chart.js?v=185"></script>
-<script src="/static/js/app.release.js?v=185"></script>
-<script src="/static/js/app.tour.js?v=185"></script>
-<script src="/static/js/app.workbench.js?v=185"></script>
-<script src="/static/js/app.research.js?v=185"></script>
-<script src="/static/js/app.hub.js?v=185"></script>
-<script src="/static/js/app.copilot.js?v=185"></script>
-<script src="/static/js/app.radar.js?v=185"></script>
-<script src="/static/js/app.intel.js?v=185"></script>
+<script src="/static/lib/marked.min.js?v=193"></script>
+<script src="/static/lib/echarts.min.js?v=193" async></script>
+<script src="/static/js/app.util.js?v=193"></script>
+<script src="/static/js/app.chat-render.js?v=193"></script>
+<script src="/static/js/app.core.js?v=193"></script>
+<script src="/static/js/app.diagnostics.js?v=193"></script>
+<script src="/static/js/app.chat.js?v=193"></script>
+<script src="/static/js/app.market.js?v=193"></script>
+<script src="/static/js/app.reports.js?v=193"></script>
+<script src="/static/js/app.indicators.js?v=193"></script>
+<script src="/static/js/app.screener.js?v=193"></script>
+<script src="/static/js/app.indicator-chart.js?v=193"></script>
+<script src="/static/js/app.release.js?v=193"></script>
+<script src="/static/js/app.tour.js?v=193"></script>
+<script src="/static/js/app.workbench.js?v=193"></script>
+<script src="/static/js/app.research.js?v=193"></script>
+<script src="/static/js/app.hub.js?v=193"></script>
+<script src="/static/js/app.copilot.js?v=193"></script>
+<script src="/static/js/app.radar.js?v=193"></script>
+<script src="/static/js/app.intel.js?v=193"></script>
+<script src="/static/js/app.trade.js?v=193"></script>
 </body>
 </html>

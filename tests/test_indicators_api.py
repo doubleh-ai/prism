@@ -468,3 +468,231 @@ async def test_background_scan_returns_partial_signal_results():
     assert [row["days_ago"] for row in rows] == [0, 1, 6, 8, 15]
     scanner._sort_matches(rows, {"sort": "recent_signal", "direction": "asc"}, signal=True)
     assert [row["days_ago"] for row in rows] == [15, 8, 6, 1, 0]
+
+
+@pytest.mark.asyncio
+async def test_scanner_applies_extra_turnover_vol_ratio_and_yang_filters(client, auth_cookies):
+    import pandas as pd
+
+    from server.indicators import scanner
+
+    indicator = {
+        "id": "ind-free-base",
+        "name": "量价换手自由筛选(配合左侧均量/换手/量比面板)",
+        "kind": "signal",
+        "dsl": {"gt": [{"vol": 0}, {"const": 0}]},
+        "params": {"items": []},
+    }
+    config = {
+        "scope": "watchlist",
+        "tickers": ["000977", "601138", "002230"],
+        "ticker_names": {"000977": "浪潮信息", "601138": "工业富联", "002230": "科大讯飞"},
+        "period": "1d",
+        "lookback": 60,
+        "trigger_window": 1,
+        "params": {},
+        "markets": ["SH", "SZ"],
+        "boards": ["main"],
+        "exclude_st": True,
+        "min_turnover": 0,
+        "require_vol_above_mavol": True,
+        "mavol_window": 5,
+        "require_yang_candle": True,
+        "require_above_ma20": True,
+        "min_turnover_rate": 6.0,
+        "min_vol_ratio": 2.8,
+        "max_vol_ratio": 3.8,
+        "min_float_mcap": 30.0,
+        "max_float_mcap": 800.0,
+        "position_zone": "low",
+        "max_results": 20,
+        "sort": "recent_signal",
+        "direction": "desc",
+    }
+    job = scanner.create_job("testuser", indicator, config)
+
+    async def fake_build_df(ticker, period, limit, include_fundamentals=True, **kwargs):
+        n = 30
+        if ticker == "000977":
+            # Low position, above MA20, solid Yang candle, turnover_rate 6.4%, vol_ratio 3.2, above MAVOL5
+            closes = [12.0] * 10 + [10.0] * 19 + [10.6]
+            opens = [12.0] * 10 + [10.0] * 19 + [10.1]
+            highs = [13.5] * 10 + [10.3] * 19 + [10.7]
+            lows = [11.5] * 10 + [9.8] * 19 + [10.05]
+            vols = [1_000_000.0] * 29 + [3_200_000.0]
+            fund = {"float_shares": 50_000_000.0, "float_market_cap": 120.0}
+        elif ticker == "601138":
+            # High volume ratio 6.0 -> outside [2.8, 3.8]
+            closes = [10.0] * 29 + [10.6]
+            opens = [10.0] * 29 + [10.1]
+            highs = [10.3] * 29 + [10.7]
+            lows = [9.8] * 29 + [10.0]
+            vols = [1_000_000.0] * 29 + [6_000_000.0]
+            fund = {"float_shares": 50_000_000.0, "float_market_cap": 120.0}
+        else:
+            # Bearish gravestone candle (close < open) -> filtered by require_yang_candle
+            closes = [12.0] * 10 + [10.0] * 19 + [10.2]
+            opens = [12.0] * 10 + [10.0] * 19 + [10.6]
+            highs = [13.5] * 10 + [10.3] * 19 + [10.8]
+            lows = [11.5] * 10 + [9.8] * 19 + [10.1]
+            vols = [1_000_000.0] * 29 + [3_200_000.0]
+            fund = {"float_shares": 50_000_000.0, "float_market_cap": 120.0}
+        df = pd.DataFrame(
+            {
+                "t": list(range(1, n + 1)),
+                "open": opens,
+                "high": highs,
+                "low": lows,
+                "close": closes,
+                "volume": vols,
+                "amount": [v * 10 for v in vols],
+            }
+        )
+        return df, fund
+
+    with patch("server.indicators.scanner._prefetch_quote_meta_batch", return_value={}):
+        await scanner._run_job(job, indicator, fake_build_df)
+    done = scanner.get_job(job["id"], "testuser")
+    assert done["status"] == "completed"
+    assert done["matched"] == 1
+    hit = done["matches"][0]
+    assert hit["ticker"] == "000977"
+    assert hit["turnover_rate"] == pytest.approx(6.4)
+    assert hit["volume_ratio"] == pytest.approx(3.2)
+    assert hit["vol_above_ma5"] is True
+    assert hit["formula_tag"] == "严选启动"
+    assert "主力吸筹" in hit["quadrant_tag"]
+
+
+@pytest.mark.asyncio
+async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, ops_headers):
+    from server.auth import create_session, hash_password
+    from server.database import get_db
+
+    with get_db() as db:
+        for u in ("regular_viewer", "vip_trader", "admin"):
+            db.execute(
+                "INSERT OR REPLACE INTO users(username, password_hash) VALUES(?, ?)",
+                [u, hash_password("pass123456")],
+            )
+    reg_cookies = {"token": create_session("regular_viewer")}
+    admin_cookies = {"token": create_session("admin")}
+
+    # 1. Default state: regular user is closed across all 5 sub-features; admin is enabled
+    me_reg = (await client.get("/api/me", cookies=reg_cookies)).json()
+    assert me_reg["features"] == {
+        "quant_screener": False,
+        "indicator_lab": False,
+        "exec_ticket": False,
+        "shadow_paper": False,
+        "holdings_ocr": False,
+    }
+    me_adm = (await client.get("/api/me", cookies=admin_cookies)).json()
+    assert me_adm["features"] == {
+        "quant_screener": True,
+        "indicator_lab": True,
+        "exec_ticket": True,
+        "shadow_paper": True,
+        "holdings_ocr": True,
+    }
+
+    # Direct URL navigation to /prism?mode=screener redirects regular user to /prism?mode=market
+    nav_reg = await client.get("/prism?mode=screener", cookies=reg_cookies, follow_redirects=False)
+    assert nav_reg.status_code in {302, 307}
+    assert nav_reg.headers["location"] == "/prism?mode=market"
+
+    # 2. Regular user only sees classic seed_version=1 built-ins and receives 403 on all gated APIs
+    lib_reg = (await client.get("/api/indicators", cookies=reg_cookies)).json()["indicators"]
+    reg_names = {item["name"] for item in lib_reg}
+    assert "均线金叉(5/20)" in reg_names
+    assert "量价启动严选(换手>6%·量比2.8-3.8·量上5日线)" not in reg_names
+
+    any_ind_id = lib_reg[0]["id"]
+    assert (await client.get("/api/indicators/universe/summary", cookies=reg_cookies)).status_code == 403
+    assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403
+    assert (
+        await client.post(
+            f"/api/indicators/{any_ind_id}/scan-jobs",
+            cookies=reg_cookies,
+            json={"scope": "watchlist", "tickers": ["600519"]},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            f"/api/indicators/{any_ind_id}/scan",
+            cookies=reg_cookies,
+            json={"scope": "watchlist", "tickers": ["600519"]},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            "/api/indicators/translate",
+            cookies=reg_cookies,
+            json={"input": "换手率大于6，量比2.8到3.8，成交量在5日线之上"},
+        )
+    ).status_code == 403
+    assert (
+        await client.post(
+            "/api/indicators",
+            cookies=reg_cookies,
+            json={"name": "sneak_pro", "kind": "signal", "dsl": {"gt": [{"turnover_rate": 0}, 6]}},
+        )
+    ).status_code == 403
+
+    # 3. Ops Admin grants quant_screener + custom quota to regular_viewer via single-user endpoint
+    grant_res = await client.put(
+        "/api/admin/users/regular_viewer/quota",
+        headers=ops_headers,
+        json={
+            "unlimited_quota": False,
+            "daily_calls_limit": 88,
+            "monthly_budget_usd": 12.5,
+            "preferred_model": "",
+            "feature_flags": {"quant_screener": True, "exec_ticket": False},
+        },
+    )
+    assert grant_res.status_code == 200
+    assert grant_res.json()["quota"]["features"]["quant_screener"] is True
+    assert grant_res.json()["quota"]["features"]["exec_ticket"] is False
+
+    # Immediately unlocked: /api/me reflects grant, seed_version=2 templates backfill, scan & translate return 200
+    assert (await client.get("/api/me", cookies=reg_cookies)).json()["features"]["quant_screener"] is True
+    lib_after = (await client.get("/api/indicators", cookies=reg_cookies)).json()["indicators"]
+    assert any(i["name"] == "量价启动严选(换手>6%·量比2.8-3.8·量上5日线)" for i in lib_after)
+    assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 200
+    assert (
+        await client.post(
+            "/api/indicators/translate",
+            cookies=reg_cookies,
+            json={"input": "换手率大于6，量比2.8到3.8，成交量在5日线之上"},
+        )
+    ).status_code == 200
+
+    # 4. Ops Admin batch updates permissions with quota_mode="keep" (must preserve daily_calls_limit=88!)
+    batch_res = await client.put(
+        "/api/admin/users-batch/quota",
+        headers=ops_headers,
+        json={
+            "usernames": ["regular_viewer", "vip_trader"],
+            "quota_mode": "keep",
+            "preferred_model_mode": "keep",
+            "feature_modes": {"quant_screener": "disable", "exec_ticket": "enable", "shadow_paper": "enable"},
+        },
+    )
+    assert batch_res.status_code == 200
+    users_list = (await client.get("/api/admin/users", headers=ops_headers)).json()
+    assert len(users_list["feature_catalog"]) == 5
+    by_u = {u["username"]: u for u in users_list["users"]}
+    assert by_u["regular_viewer"]["daily_calls_limit"] == 88
+    assert by_u["regular_viewer"]["monthly_budget_usd"] == pytest.approx(12.5)
+    assert by_u["regular_viewer"]["features"] == {
+        "quant_screener": False,
+        "indicator_lab": False,
+        "exec_ticket": True,
+        "shadow_paper": True,
+        "holdings_ocr": False,
+    }
+    assert by_u["vip_trader"]["features"]["exec_ticket"] is True
+    assert by_u["vip_trader"]["features"]["holdings_ocr"] is False
+    # Revoked quant_screener immediately returns 403 again!
+    assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403

@@ -95,9 +95,11 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '185',
+  _clientAssetVersion: '193',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
+  features: {},
+  _featuresLoaded: false,
   _userScrolledUp: false, // Smart scroll — true when user manually scrolls away from bottom
   _activeReader: null,    // AbortController for stop button
   _bulkMode: false,       // Bulk select mode — true when checkboxes are visible
@@ -105,12 +107,34 @@ var App = {
   _activeSkills: new Set(['prism-research']), // One native research workflow.
   _telemetryRecent: {},
 
+  hasFeature: function(key) {
+    if (!this._featuresLoaded) return true;
+    var parts = String(key || '').split(',');
+    for (var i = 0; i < parts.length; i++) {
+      var k = parts[i].trim();
+      if (k && this.features && this.features[k]) return true;
+    }
+    return false;
+  },
+
+  _applyFeatureGates: function() {
+    if (typeof document === 'undefined' || !document.querySelectorAll) return;
+    var nodes = document.querySelectorAll('[data-feature-gate]');
+    for (var i = 0; i < nodes.length; i++) {
+      var gate = nodes[i].getAttribute('data-feature-gate');
+      nodes[i].hidden = !this.hasFeature(gate);
+    }
+  },
+
   /* ═══ Init ═══ */
   init: async function() {
     var r = await this.api('/api/me'); if (!r.ok) return;
     var me = await r.json();
     this.user = me.user;
     this.isAdmin = false;
+    this.features = (me && me.features && typeof me.features === 'object') ? me.features : {};
+    this._featuresLoaded = true;
+    this._applyFeatureGates();
     if (this._initDiagnostics) this._initDiagnostics();
     var ub = document.getElementById('userBadge');
     if (ub) ub.textContent = this.user;
@@ -150,15 +174,18 @@ var App = {
     } else if (reqMode === 'intel') {
       this._mode = '';
       this.switchMode('intel');
+    } else if (reqMode === 'trade' && this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) {
+      this._mode = '';
+      this.switchMode('trade');
     } else if (reqMode === 'reports' || params.has('claim')) {
       this._researchLibraryTab = 'journal';
       this._mode = '';
       this.switchMode('reports');
-    } else if (reqMode === 'screener') {
+    } else if (reqMode === 'screener' && this.hasFeature('quant_screener')) {
       this._marketWorkspaceTab = 'screener';
       this._mode = '';
       this.switchMode('market');
-    } else if (reqMode === 'indicators') {
+    } else if (reqMode === 'indicators' && this.hasFeature('indicator_lab')) {
       this._marketWorkspaceTab = 'library';
       this._mode = '';
       this.switchMode('market');
@@ -173,6 +200,9 @@ var App = {
     } else if (savedPillar === 'intel') {
       this._mode = '';
       this.switchMode('intel');
+    } else if (savedPillar === 'trade' && this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) {
+      this._mode = '';
+      this.switchMode('trade');
     } else if (savedPillar === 'reports') {
       this._mode = '';
       this.switchMode('reports');
@@ -345,6 +375,8 @@ var App = {
 
   _openMarketNav: function(tab) {
     var target = ['quote', 'screener', 'library'].indexOf(tab) >= 0 ? tab : 'quote';
+    if (target === 'screener' && !this.hasFeature('quant_screener')) target = 'quote';
+    if (target === 'library' && !this.hasFeature('indicator_lab')) target = 'quote';
     if (this._mode !== 'market') {
       this._marketWorkspaceTab = target;
       this.switchMode('market');

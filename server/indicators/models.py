@@ -36,6 +36,9 @@ class EvalRequest(BaseModel):
     period: str = Field(default="1d", max_length=8)
     kline: list[dict[str, Any]] | None = Field(default=None, max_length=500)
     params: dict[str, Any] = Field(default_factory=dict)
+    float_shares: float | None = Field(default=None, ge=0)
+    turnover_rate: float | None = Field(default=None, ge=0)
+    volume_ratio: float | None = Field(default=None, ge=0)
 
 
 class ScanRequest(BaseModel):
@@ -50,6 +53,19 @@ class ScanRequest(BaseModel):
     boards: list[str] = Field(default_factory=lambda: ["main", "gem", "star", "bse"], max_length=4)
     exclude_st: bool = True
     min_turnover: float = Field(default=0, ge=0, le=100000000000)
+    require_vol_above_mavol: bool = False
+    mavol_window: int = Field(default=5, ge=2, le=120)
+    min_turnover_rate: float | None = Field(default=None, ge=0, le=100)
+    max_turnover_rate: float | None = Field(default=None, ge=0, le=100)
+    min_vol_ratio: float | None = Field(default=None, ge=0, le=100)
+    max_vol_ratio: float | None = Field(default=None, ge=0, le=100)
+    min_change_pct: float | None = Field(default=None, ge=-35, le=35)
+    max_change_pct: float | None = Field(default=None, ge=-35, le=35)
+    min_float_mcap: float | None = Field(default=None, ge=0, le=100000)
+    max_float_mcap: float | None = Field(default=None, ge=0, le=100000)
+    require_yang_candle: bool = False
+    require_above_ma20: bool = False
+    position_zone: str = Field(default="any", pattern="^(any|low|mid|high)$")
     max_universe: int = Field(default=0, ge=0, le=6000)
     max_results: int = Field(default=100, ge=10, le=300)
     sort: str = Field(default="recent_signal", pattern="^(recent_signal|latest_value)$")

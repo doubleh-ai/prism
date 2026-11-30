@@ -256,6 +256,25 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path.startswith("/api/scans") or path.startswith("/api/screener"):
         return ActivityEventSpec("screener", _part(path, 2) or method.lower())
 
+    if path.startswith("/api/trade/"):
+        if path == "/api/trade/risk-prefs":
+            return ActivityEventSpec("trade", "save_risk_prefs" if method != "GET" else "get_risk_prefs")
+        if path == "/api/trade/sizing-ticket/push":
+            return ActivityEventSpec("trade", "push_ticket")
+        if path == "/api/trade/sizing-ticket":
+            return ActivityEventSpec("trade", "sizing_ticket")
+        if path == "/api/trade/shadow/state":
+            return ActivityEventSpec("trade", "open_shadow")
+        if path == "/api/trade/shadow/order":
+            return ActivityEventSpec("trade", "shadow_order")
+        if path == "/api/trade/shadow/reset":
+            return ActivityEventSpec("trade", "shadow_reset")
+        if path == "/api/trade/holdings-ocr/parse":
+            return ActivityEventSpec("trade", "ocr_parse")
+        if path == "/api/trade/holdings-ocr/apply":
+            return ActivityEventSpec("trade", "ocr_apply")
+        return ActivityEventSpec("trade", _part(path, 2) or method.lower())
+
     if path == "/api/admin/wecom-callback":
         return ActivityEventSpec("admin", "save_wecom_callback") if method != "GET" else None
     if path.startswith("/api/admin/radar-ops"):

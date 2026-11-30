@@ -903,7 +903,16 @@
     'T-1领先': { t: 'T-1 领先共振特征', d: '基于近 60 个交易日实证收益率测算：该上下游标的昨日（T-1）涨跌对本股今日（T）具有显著先行指示效应，适合盘前重点盯防。' },
     '成本锚': { t: '上游原材料成本锚', d: '该大宗商品是本股的重要生产原料：商品大跌通常缓和成本、增厚毛利；商品暴涨则需关注公司能否向下游顺价。' },
     '顺价锚': { t: '主营产品顺价锚', d: '该大宗商品/运价直接挂钩公司主营售价：商品走强往往直接带来业绩与估值弹性。' },
-    '+叠K线': { t: '叠加走势到主图 K 线对比', d: '点击即可把该上下游代表股或商品期货的区间涨跌曲线叠加到当前个股主图上，直观对比谁先启动、谁存在补涨或剪刀差。' }
+    '+叠K线': { t: '叠加走势到主图 K 线对比', d: '点击即可把该上下游代表股或商品期货的区间涨跌曲线叠加到当前个股主图上，直观对比谁先启动、谁存在补涨或剪刀差。' },
+    '换手率': { t: '换手率（当日筹码流转比例）', d: '当日成交股数占流通总股本的百分比。<3% 偏冷清或主力锁仓；5%~10% 交投活跃；>6% 为实战启动严选线；>15% 代表多空筹码剧烈换手分歧。' },
+    '换手率区间（%）': { t: '换手率筛选区间', d: '限定当日成交股数占流通盘比例。实战常用：>5% 启动、>6% 严选、5%~10% 行情加速、>10% 巨量异动。' },
+    '量比': { t: '量比（相对近5日放量速度）', d: '当前成交速度对比过去 5 个交易日平均成交速度的倍数。2~3 为温和启动信号，2.8~3.8 为严选黄金启动带，3~5 为行情加速，<1 为缩量。' },
+    '量比区间（倍）': { t: '量比筛选区间', d: '衡量当日放量速度。2.8~3.8 既有增量资金点火又未过度透支；若换手>5%但量比<2 需防对倒虚涨诱多。' },
+    '5日均量线': { t: '5 日均量线（MAVOL5）', d: '最近 5 个交易日平均成交量连成的均线。当日成交量柱站上 5 日均量线，代表资金活跃度突破近期均值、脱离缩量休眠。' },
+    '信号回溯': { t: '信号回溯窗口（近N根K线内触发）', d: '填 1 代表“只抓最新一根 K 线（今日）刚刚触发”的标的；填 3~5 代表最近 3~5 个交易日内出过信号都纳入结果，避免漏掉刚启动回踩的股票。' },
+    '信号回溯（根K线）': { t: '信号回溯窗口（近N根K线内触发）', d: '填 1 代表“只抓最新一根 K 线（今日）刚刚触发”的标的；填 3~5 代表最近 3~5 个交易日内出过信号都纳入结果。' },
+    '最低成交额（万元）': { t: '最低日成交额流动性门槛', d: '10000 万元 = 1 亿元。设置成交额底线可一键剔除全天仅几百万成交、买卖冲击成本极高的冷门“僵尸股”。' },
+    '流通市值（亿元）': { t: 'A股可流通市值规模', d: '在二级市场可自由买卖的股票总市值。30~300 亿兼具弹性与承接力；微盘次新股天然换手虚高，千亿大盘股换手 >3% 即算显著放量。' }
   };
 
   function matchPrismGlossary(rawText) {
@@ -1007,6 +1016,10 @@
       var el = nodes[i];
       if (!el || el.children.length > 0 || _SKIP_TAGS[el.tagName]) continue;
       if (el.id === 'prismTipPop') continue;
+      if (el.hasAttribute && el.hasAttribute('data-prism-tip-static')) {
+        if (!el.classList.contains('prism-tip-host')) el.classList.add('prism-tip-host');
+        continue;
+      }
       if (el.closest && el.closest('.msg-body,.reports-lib-md,#prismTipPop')) continue;
       var hit = matchPrismGlossary(el.textContent);
       if (hit) {
@@ -1032,6 +1045,18 @@
       var t = ev.target && ev.target.closest ? ev.target.closest('.prism-tip-host') : null;
       if (t) { if (t !== _gAnchor) showPrismTip(t); }
       else if (_gAnchor) hidePrismTip();
+    });
+    document.addEventListener('click', function (ev) {
+      var q = ev.target && ev.target.closest ? ev.target.closest('.scan-tip-q') : null;
+      if (q) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showPrismTip(q);
+        return;
+      }
+      if (_gAnchor && (!ev.target || !ev.target.closest || !ev.target.closest('.prism-tip-host'))) {
+        hidePrismTip();
+      }
     });
     document.addEventListener('mouseout', function (ev) {
       if (!_gAnchor) return;

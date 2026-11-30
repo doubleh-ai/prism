@@ -36,6 +36,39 @@ def required_fundamentals(node):
     return set()
 
 
+def uses_turnover_rate(node) -> bool:
+    if isinstance(node, dict):
+        if "turnover_rate" in node:
+            return True
+        return any(uses_turnover_rate(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_turnover_rate(value) for value in node)
+    return False
+
+
+def uses_vol_ratio(node) -> bool:
+    if isinstance(node, dict):
+        if "vol_ratio" in node:
+            return True
+        return any(uses_vol_ratio(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_vol_ratio(value) for value in node)
+    return False
+
+
+_QUANT_PRO_OPS = frozenset({"turnover_rate", "vol_ratio", "price_pos"})
+
+
+def uses_quant_pro_dsl(node) -> bool:
+    if isinstance(node, dict):
+        if _QUANT_PRO_OPS & set(node.keys()):
+            return True
+        return any(uses_quant_pro_dsl(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_quant_pro_dsl(value) for value in node)
+    return False
+
+
 def _align(df, x):
     """Return x as a Series aligned to df.index (scalars broadcast)."""
     if isinstance(x, pd.Series):
@@ -72,6 +105,59 @@ def _b_amount(df, fund, _):
 
 def _b_mavol(df, fund, n):
     return df["volume"].rolling(int(n)).mean()
+
+
+def _b_vol_ratio(df, fund, n):
+    win = max(1, int(n) if n not in (None, "", 0) else 5)
+    vol = df["volume"].astype(float)
+    prior_ma = vol.rolling(win).mean().shift(1)
+    series = (vol / prior_ma.replace(0, pd.NA)).astype(float)
+    live_vr = (fund or {}).get("live_volume_ratio")
+    if (fund or {}).get("apply_live_last_bar") and live_vr is not None and len(series):
+        try:
+            vrf = float(live_vr)
+            if math.isfinite(vrf) and vrf >= 0:
+                series = series.copy()
+                series.iloc[-1] = vrf
+        except (TypeError, ValueError):
+            pass
+    return series
+
+
+def _b_turnover_rate(df, fund, _):
+    if "turnover_rate" in df.columns and df["turnover_rate"].notna().any():
+        series = df["turnover_rate"].astype(float).copy()
+    else:
+        fs_raw = (fund or {}).get("float_shares")
+        float_shares = None
+        try:
+            if fs_raw is not None and math.isfinite(float(fs_raw)) and float(fs_raw) > 0:
+                float_shares = float(fs_raw)
+        except (TypeError, ValueError):
+            float_shares = None
+        if not float_shares:
+            raise MissingData("缺少流通股本/换手率数据，无法计算换手率指标")
+        series = (df["volume"].astype(float) / float_shares * 100.0).astype(float)
+    live_tr = (fund or {}).get("live_turnover_rate")
+    if (fund or {}).get("apply_live_last_bar") and live_tr is not None and len(series):
+        try:
+            trf = float(live_tr)
+            if math.isfinite(trf) and trf >= 0:
+                series = series.copy()
+                series.iloc[-1] = trf
+        except (TypeError, ValueError):
+            pass
+    return series
+
+
+def _b_price_pos(df, fund, n):
+    win = max(2, int(n) if n not in (None, "", 0) else 60)
+    min_p = min(win, 10)
+    lo = df["low"].astype(float).rolling(win, min_periods=min_p).min()
+    hi = df["high"].astype(float).rolling(win, min_periods=min_p).max()
+    span = (hi - lo).replace(0, pd.NA)
+    pos = ((df["close"].astype(float) - lo) / span * 100.0).astype(float)
+    return pos.mask(lo.notna() & hi.notna() & hi.eq(lo), 50.0)
 
 
 def _b_rsi(df, fund, n):
@@ -136,6 +222,9 @@ _BASE = {
     "vol": _b_vol,
     "amount": _b_amount,
     "ma_vol": _b_mavol,
+    "vol_ratio": _b_vol_ratio,
+    "turnover_rate": _b_turnover_rate,
+    "price_pos": _b_price_pos,
     "rsi": _b_rsi,
     "kdj_k": _b_kdj_k,
     "boll_mid": _boll(0),
@@ -343,6 +432,7 @@ def validate(dsl, params=None):
         }
     )
     fund = {k: 10.0 for k in _FUNDS}
+    fund["float_shares"] = 1e8
     try:
         r = evaluate(dsl, df, fund, params or {})
         return isinstance(r, pd.Series)

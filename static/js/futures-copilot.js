@@ -1124,6 +1124,13 @@
 
     api('/api/me').then(function (r) { return r.ok ? r.json() : null; }).then(function (me) {
       if (me && me.user) state.account = me.user;
+      var feats = (me && me.features && typeof me.features === 'object') ? me.features : {};
+      var gated = document.querySelectorAll('[data-feature-gate]');
+      for (var gi = 0; gi < gated.length; gi++) {
+        var gk = String(gated[gi].getAttribute('data-feature-gate') || '');
+        var anyOn = gk.split(',').some(function (k) { return !!feats[k.trim()]; });
+        gated[gi].hidden = !anyOn;
+      }
       loadPersona();
       loadModels();
       try {

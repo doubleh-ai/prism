@@ -30,7 +30,8 @@ Object.assign(App, {
   _tickerNames: {},   // ticker → name cache, populated from search results
 
   switchMode: function(mode) {
-    if (mode !== 'reports' && mode !== 'radar' && mode !== 'intel') mode = 'market';
+    if (mode === 'trade' && this.hasFeature && !this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) mode = 'market';
+    if (mode !== 'reports' && mode !== 'radar' && mode !== 'intel' && mode !== 'trade') mode = 'market';
     if (mode === this._mode) return;
     this._mode = mode;
     try { if (this.user) localStorage.setItem('prism-last-pillar:' + this.user, mode); } catch(e) {}
@@ -47,6 +48,7 @@ Object.assign(App, {
     var panelReports = document.getElementById('reportsPanel');
     var panelRadar = document.getElementById('radarPanel');
     var panelIntel = document.getElementById('intelPanel');
+    var panelTrade = document.getElementById('tradePanel');
     if (sideMarket) sideMarket.style.display = mode === 'market' ? '' : 'none';
     if (sideReports) sideReports.style.display = mode === 'reports' ? '' : 'none';
     if (sideRadar) sideRadar.style.display = mode === 'radar' ? '' : 'none';
@@ -54,6 +56,7 @@ Object.assign(App, {
     if (panelReports) panelReports.style.display = mode === 'reports' ? 'flex' : 'none';
     if (panelRadar) panelRadar.style.display = mode === 'radar' ? 'flex' : 'none';
     if (panelIntel) panelIntel.style.display = mode === 'intel' ? 'flex' : 'none';
+    if (panelTrade) panelTrade.style.display = mode === 'trade' ? 'flex' : 'none';
     try {
       if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location && window.location.pathname === '/prism') {
         var u = new URL(window.location.href);
@@ -92,6 +95,11 @@ Object.assign(App, {
       this._stopWatchlistRefresh();
       if (window.PrismIntel && typeof window.PrismIntel.renderWorkspace === 'function') {
         window.PrismIntel.renderWorkspace();
+      }
+    } else if (mode === 'trade') {
+      this._stopWatchlistRefresh();
+      if (window.PrismTrade && typeof window.PrismTrade.renderWorkspace === 'function') {
+        window.PrismTrade.renderWorkspace();
       }
     } else if (mode === 'reports') {
       this._stopWatchlistRefresh();
@@ -424,6 +432,7 @@ Object.assign(App, {
     this._currentTicker = ticker;
     this._currentName = name || '';
     this._currentLatestPrice = null;
+    this._currentQuote = null;
     this._privateStockAnnotations = null;
     this._activeDockBacktest = null;
     if (this._klineCompare && this._klineCompare.kind === 'stock' && this._normalizeTicker(this._klineCompare.code) === this._normalizeTicker(ticker)) {
@@ -506,7 +515,10 @@ Object.assign(App, {
         this._renderWatchlist();
       }
     }
+    this._currentQuote = q;
     this._currentLatestPrice = q.price != null ? Number(q.price) : null;
+    if (this._renderQuantCheckupDom) this._renderQuantCheckupDom();
+    if (this._refreshKlineHudLatest) this._refreshKlineHudLatest();
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     var big = (q.price != null && Number(q.price) >= 100);
     var price = (q.price == null) ? '—' : Number(q.price).toFixed(big ? 2 : 3);
@@ -521,12 +533,23 @@ Object.assign(App, {
       return '<div class="market-qc-cell"><span class="market-qc-cell__label">' + label + '</span><span class="market-qc-cell__val">' + v + '</span></div>';
     }
     var f2 = function(v) { return (v == null) ? null : Number(v).toFixed(2); };
+    var tktArg = JSON.stringify(ticker).replace(/"/g, '&quot;');
+    var nmArg = JSON.stringify(officialName || name || '').replace(/"/g, '&quot;');
+    var pxArg = q.price != null ? Number(q.price) : 'null';
+    var execBtn = (!this.hasFeature || this.hasFeature('exec_ticket'))
+      ? '<button type="button" class="market-qc-btn-secondary" onclick="window.PrismTrade && window.PrismTrade.openTicketFor(' + tktArg + ',' + nmArg + ',' + pxArg + ')">算仓条件单</button>'
+      : '';
+    var shdBtn = (!this.hasFeature || this.hasFeature('shadow_paper'))
+      ? '<button type="button" class="market-qc-btn-secondary" onclick="window.PrismTrade && window.PrismTrade.openShadowBuyFor(' + tktArg + ',' + nmArg + ',' + pxArg + ',\'个股看盘\')">T+1模拟买</button>'
+      : '';
     card.innerHTML =
       '<div class="market-qc-head">' +
         '<button type="button" class="market-qc-btn-secondary" onclick="App._backToMarketCockpit()" title="返回市场全景驾驶舱">← 全景</button>' +
         '<span class="market-qc-code">' + esc(ticker) + '</span>' +
         '<span class="market-qc-name">' + esc(officialName || name || '') + '</span>' +
         '<div class="market-qc-actions">' +
+          execBtn +
+          shdBtn +
           '<button type="button" class="market-qc-btn-secondary" onclick="App.openEquityJudgmentModal()">＋ 记多空判断</button>' +
           '<button type="button" class="market-qc-ask" onclick="App._askAboutStock()">Agent 诊股</button>' +
         '</div>' +
@@ -540,6 +563,8 @@ Object.assign(App, {
         cell('今开', f2(q.open)) + cell('最高', f2(q.high)) + cell('最低', f2(q.low)) +
         cell('昨收', f2(q.prev_close)) + cell('成交量', q.volume != null ? self._fmtVolume(q.volume) : null) +
         cell('成交额', q.turnover != null ? self._fmtVolume(q.turnover) : null) +
+        cell('换手率', q.turnover_rate != null ? (Number(q.turnover_rate).toFixed(2) + '%') : null) +
+        cell('量比', q.volume_ratio != null ? Number(q.volume_ratio).toFixed(2) : null) +
       '</div>' +
       '<div class="market-qc-src">数据来源: ' + esc(q.source || '—') + ' · ' +
         esc(this._quoteTimeLabel(q)) + '</div>';

@@ -146,6 +146,19 @@ class BaostockProvider:
         change = (close - preclose) if preclose is not None else 0.0
         change_pct = pct if pct is not None else 0.0
         ts = self._date_to_ts(r.get("date"))
+        vol_val = _f(r.get("volume"), 0.0) or 0.0
+        turn_raw = _f(r.get("turn"))
+        turnover_rate = turn_raw if (turn_raw is not None and turn_raw >= 0) else None
+        prior_vols = [pv for pv in (_f(pr.get("volume")) for pr in rows[-6:-1]) if pv is not None and pv > 0]
+        vol_ratio = (
+            round(vol_val / (sum(prior_vols) / len(prior_vols)), 2) if prior_vols and vol_val >= 0 else None
+        )
+        float_shares = (
+            round(vol_val / (turnover_rate / 100.0), 2)
+            if turnover_rate and turnover_rate > 0 and vol_val > 0
+            else None
+        )
+        float_mcap = round(float_shares * close / 1e8, 2) if (float_shares and close > 0) else None
 
         return Quote(
             ticker=ticker,
@@ -153,8 +166,12 @@ class BaostockProvider:
             price=close,
             change=change,
             change_pct=change_pct,
-            volume=_f(r.get("volume"), 0.0) or 0.0,
-            turnover=_f(r.get("amount")),
+            volume=vol_val,
+            turnover=_f(r.get("amount"), 0.0) or 0.0,
+            turnover_rate=turnover_rate,
+            volume_ratio=vol_ratio,
+            float_shares=float_shares,
+            float_market_cap=float_mcap,
             high=_f(r.get("high")),
             low=_f(r.get("low")),
             open=_f(r.get("open")),
