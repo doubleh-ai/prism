@@ -71,6 +71,7 @@ def temp_data_dir(monkeypatch):
 def test_user():
     """Create a test user and return credentials."""
     from server.auth import hash_password
+    from server.billing_ops import set_user_feature_flags
     from server.database import get_db
 
     username = "testuser"
@@ -78,6 +79,7 @@ def test_user():
     pw_hash = hash_password(password)
     with get_db() as db:
         db.execute("INSERT OR REPLACE INTO users (username, password_hash) VALUES (?,?)", [username, pw_hash])
+    set_user_feature_flags(username, {"quant_screener": True, "indicator_lab": True})
     return {"username": username, "password": password}
 
 

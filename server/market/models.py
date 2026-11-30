@@ -22,6 +22,10 @@ class Quote(BaseModel):
     change_pct: float = 0.0  # percentage change
     volume: float = Field(default=0.0, ge=0)  # shares
     turnover: float = Field(default=0.0, ge=0)  # traded amount in CNY
+    turnover_rate: float | None = Field(default=None, ge=0)  # turnover rate in %
+    volume_ratio: float | None = Field(default=None, ge=0)  # volume ratio (量比)
+    float_shares: float | None = Field(default=None, ge=0)  # circulating shares
+    float_market_cap: float | None = Field(default=None, ge=0)  # circulating mcap in 1e8 CNY (亿元)
     high: float | None = Field(default=None, ge=0)
     low: float | None = Field(default=None, ge=0)
     open: float | None = Field(default=None, ge=0)

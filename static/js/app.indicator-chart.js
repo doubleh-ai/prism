@@ -149,7 +149,7 @@
     };
   }
 
-  function _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, macdObj, rsi14Arr, chip) {
+  function _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, vma5, vma10, macdObj, rsi14Arr, chip) {
     var n = closes.length;
     if (!n) return null;
     var last = n - 1, c = closes[last];
@@ -204,23 +204,32 @@
     for (var vi = Math.max(0, last - 5); vi < last; vi++) { v5 += vols[vi]; vCnt++; }
     var avgV5 = vCnt ? (v5 / vCnt) : vols[last];
     var vRatio = avgV5 > 0 ? (vols[last] / avgV5) : 1;
-    var volLbl = '量比 ' + vRatio.toFixed(2) + 'x', volTone = 'neutral', volSub = '贴近5均量温和换手';
-    if (vRatio >= 1.8) {
-      var bullBar = c >= (last > 0 ? closes[last - 1] : +kline[last].open);
-      volLbl = (bullBar ? '放量上攻 ' : '放量分歧 ') + vRatio.toFixed(2) + 'x';
-      volTone = bullBar ? 'bull' : 'bear';
-      volSub = '达5均量1.8倍以上异动';
-    } else if (vRatio <= 0.68) {
-      volLbl = '缩量沉淀 ' + vRatio.toFixed(2) + 'x';
-      volTone = 'neutral';
-      volSub = '交投收敛等待方向选择';
-    }
+    var vm5Last = vma5 && vma5[last] != null ? vma5[last] : avgV5;
+    var vm10Last = vma10 && vma10[last] != null ? vma10[last] : null;
+    var volAboveMa5 = vm5Last > 0 ? (vols[last] > vm5Last) : false;
+    var volGapMa5Pct = vm5Last > 0 ? ((vols[last] - vm5Last) / vm5Last * 100) : 0;
+    var bullBar = c >= (last > 0 ? closes[last - 1] : +kline[last].open);
+    var volLbl = (volAboveMa5 ? '站上5日均量 ' : '低于5日均量 ') + (volGapMa5Pct >= 0 ? '+' : '') + volGapMa5Pct.toFixed(0) + '%';
+    var volTone = volAboveMa5 ? (bullBar ? 'bull' : 'warn') : 'neutral';
+    var volSub = 'K线量比 ' + vRatio.toFixed(2) + 'x' + (vRatio >= 1.8 ? ' · 显著放量' : (vRatio <= 0.68 ? ' · 缩量沉淀' : ' · 温和交投'));
 
     return {
       trend: {title: '趋势结构', label: trendLbl, sub: trendSub, tone: trendTone},
       momentum: {title: '动量信号', label: momLbl, sub: momSub, tone: momTone},
       chip: {title: '筹码与分位', label: chipLbl, sub: chipSub, tone: chipTone},
-      volume: {title: '量能特征', label: volLbl, sub: volSub, tone: volTone}
+      volume: {title: '均量特征', label: volLbl, sub: volSub, tone: volTone},
+      raw: {
+        pct60: pct60,
+        look60: look60,
+        lastVol: vols[last],
+        vma5: vm5Last,
+        vma10: vm10Last,
+        volAboveMa5: volAboveMa5,
+        volGapMa5Pct: volGapMa5Pct,
+        calcVolRatio: vRatio,
+        bullBar: bullBar,
+        closeAboveMa5: m5 != null ? (c >= m5) : false
+      }
     };
   }
 
@@ -248,14 +257,14 @@
     }
 
     var ma5 = _ma(closes, 5), ma10 = _ma(closes, 10), ma20 = _ma(closes, 20), ma60 = _ma(closes, 60);
-    var vma5 = _ma(vols, 5);
+    var vma5 = _ma(vols, 5), vma10 = _ma(vols, 10);
     var bollObj = _boll(closes, 20, 2);
     var macdObj = _macd(closes);
     var kdjObj = _kdj(kline);
     var rsi6 = _rsi(closes, 6), rsi12 = _rsi(closes, 12), rsi14 = _rsi(closes, 14), rsi24 = _rsi(closes, 24);
     var chip = _chipProfile(kline);
 
-    this._lastQuantCheckup = _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, macdObj, rsi14, chip);
+    this._lastQuantCheckup = _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, vma5, vma10, macdObj, rsi14, chip);
     if (this._renderQuantCheckupDom) this._renderQuantCheckupDom();
 
     var P = this._chartPalette();
@@ -411,8 +420,22 @@
       container.classList.toggle('has-sub-oscillator', hasOscPane);
     }
 
-    var vma10 = _ma(vols, 10);
     var selfApp = this;
+    function barVolStats(idx) {
+      var liveQ = selfApp._currentQuote || null;
+      var isLastDaily = (idx === kline.length - 1 && selfApp._currentPeriod === '1d');
+      var priorSum = 0, priorCnt = 0;
+      for (var pv = Math.max(0, idx - 5); pv < idx; pv++) { priorSum += vols[pv]; priorCnt++; }
+      var calcVr = (priorCnt > 0 && priorSum > 0) ? (vols[idx] / (priorSum / priorCnt)) : null;
+      var vr = (isLastDaily && liveQ && liveQ.volume_ratio != null) ? Number(liveQ.volume_ratio) : calcVr;
+      var fs = (liveQ && liveQ.float_shares > 0) ? Number(liveQ.float_shares) : null;
+      var tr = (isLastDaily && liveQ && liveQ.turnover_rate != null)
+        ? Number(liveQ.turnover_rate)
+        : (fs && selfApp._currentPeriod === '1d' ? (vols[idx] / fs * 100) : null);
+      var above5 = vma5[idx] != null && vols[idx] > vma5[idx];
+      return {vr: vr, tr: tr, above5: above5};
+    }
+
     function updateKlineHud(idx) {
       var hud = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketKlineHud') : null;
       if (!hud || !kline.length) return;
@@ -428,6 +451,7 @@
       var volStr = selfApp._fmtVolume ? selfApp._fmtVolume(row.volume) : _num(row.volume, 0);
       var amtRaw = row.turnover || row.amount;
       var amtStr = amtRaw ? (selfApp._fmtVolume ? selfApp._fmtVolume(amtRaw) : _num(amtRaw, 0)) : '';
+      var vst = barVolStats(idx);
 
       var row1 =
         '<span class="khud-date">' + esc(dates[idx] || '') + '</span>' +
@@ -438,13 +462,21 @@
         '<span style="color:' + dirCol + ';font-weight:600">' + sign + _num(chgVal) + ' (' + sign + _num(chgPct) + '%)</span>' +
         '<span><i>振</i><b>' + _num(ampPct) + '%</b></span>' +
         '<span><i>量</i><b>' + esc(volStr) + '</b></span>' +
-        (amtStr ? ('<span><i>额</i><b>' + esc(amtStr) + '</b></span>') : '');
+        (amtStr ? ('<span><i>额</i><b>' + esc(amtStr) + '</b></span>') : '') +
+        (vst.tr != null ? ('<span><i>换</i><b>' + _num(vst.tr) + '%</b></span>') : '') +
+        (vst.vr != null ? ('<span><i>量比</i><b style="color:' + (vst.vr >= 2 ? P.rise : 'inherit') + '">' + _num(vst.vr) + '</b></span>') : '');
 
       var maBits = [];
       if (selfApp._klineMaVisible && selfApp._klineMaVisible.MA5 !== false) maBits.push('<span style="color:' + P.ma1 + '">MA5 ' + _num(ma5[idx]) + '</span>');
       if (!selfApp._klineMaVisible || selfApp._klineMaVisible.MA10 !== false) maBits.push('<span style="color:#60a5fa">MA10 ' + _num(ma10[idx]) + '</span>');
       if (!selfApp._klineMaVisible || selfApp._klineMaVisible.MA20 !== false) maBits.push('<span style="color:' + P.ma2 + '">MA20 ' + _num(ma20[idx]) + '</span>');
       if (!selfApp._klineMaVisible || selfApp._klineMaVisible.MA60 !== false) maBits.push('<span style="color:#94a3b8">MA60 ' + _num(ma60[idx]) + '</span>');
+      if (vma5[idx] != null) {
+        maBits.push('<span class="khud-sep">|</span><span style="color:#f59e0b">均量5 ' + esc(selfApp._fmtVolume ? selfApp._fmtVolume(vma5[idx]) : _num(vma5[idx], 0)) + (vst.above5 ? ' ↑量上' : ' ↓量下') + '</span>');
+      }
+      if (vma10[idx] != null) {
+        maBits.push('<span style="color:#a78bfa">均量10 ' + esc(selfApp._fmtVolume ? selfApp._fmtVolume(vma10[idx]) : _num(vma10[idx], 0)) + '</span>');
+      }
       if (selfApp._klineBollVisible && bollObj.upper[idx] != null) {
         maBits.push('<span style="color:#f59e0b">BOLL ' + _num(bollObj.lower[idx]) + '~' + _num(bollObj.upper[idx]) + '</span>');
       }
@@ -625,19 +657,20 @@
       {name: '成交量', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, barWidth: '66%', barMinWidth: 2, barMaxWidth: 13,
         data: vols.map(function(v, i) {
           var isUp = closes[i] >= +kline[i].open;
+          var above5 = vma5[i] > 0 && v > vma5[i];
           var surge = vma5[i] > 0 && v >= 1.8 * vma5[i];
           return {
             value: v,
             itemStyle: {
-              color: isUp ? 'rgba(239,83,80,0.28)' : P.fall,
-              opacity: isUp ? 1 : (surge ? 0.95 : 0.76),
+              color: isUp ? (above5 ? 'rgba(239,83,80,0.42)' : 'rgba(239,83,80,0.22)') : P.fall,
+              opacity: isUp ? 1 : (above5 ? 0.92 : 0.72),
               borderColor: surge ? '#fbbf24' : (isUp ? P.rise : 'transparent'),
               borderWidth: isUp || surge ? 1 : 0
             }
           };
         })},
-      {name: 'VMA5', type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: vma5, smooth: false, showSymbol: false, lineStyle: {width: 1, color: P.ma1, opacity: 0.8}},
-      {name: 'VMA10', type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: vma10, smooth: false, showSymbol: false, lineStyle: {width: 1, color: '#60a5fa', opacity: 0.7}}
+      {name: 'VMA5', type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: vma5, smooth: false, showSymbol: false, lineStyle: {width: 1.45, color: '#f59e0b', opacity: 0.96}, z: 6},
+      {name: 'VMA10', type: 'line', xAxisIndex: 1, yAxisIndex: 1, data: vma10, smooth: false, showSymbol: false, lineStyle: {width: 1.25, color: '#a78bfa', opacity: 0.85}, z: 6}
     ].concat(overlaySeries);
 
     if (hasOscPane) {
@@ -719,6 +752,7 @@
     });
 
     updateKlineHud(dates.length - 1);
+    this._refreshKlineHudLatest = function() { updateKlineHud(dates.length - 1); };
     if (typeof chart.on === 'function') {
       chart.on('updateAxisPointer', function(ev) {
         var ai = ev && ev.axesInfo && ev.axesInfo[0];

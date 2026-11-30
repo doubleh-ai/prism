@@ -61,6 +61,7 @@ Object.assign(App, {
       el.innerHTML = '<div class="ind-empty">尚无指标，用上方输入框翻译一个</div>';
       return;
     }
+    var allowPro = !this.hasFeature || this.hasFeature("quant_screener");
     var h = "";
     for (var i = 0; i < this._indicators.length; i++) {
       var it = this._indicators[i];
@@ -72,13 +73,14 @@ Object.assign(App, {
       for (var p = 0; p < Math.min(params.length, 4); p++) {
         paramChips += '<span>' + esc(params[p].label || params[p].key) + " " + esc(String(params[p].value)) + esc(params[p].unit || "") + "</span>";
       }
+      var scanBtnHtml = allowPro ? ('<button type="button" data-mi-act="scan" data-id="' + escAttr(it.id) + '">全市场选股</button>') : "";
       h += '<article class="indicator-card">' +
         '<div class="indicator-card-head"><div><span class="mi-tag ' + (isSig ? "sig" : "plot") + '">' + (isSig ? "信号" : "数值") + '</span><b>' + esc(it.name) + '</b></div><span class="mi-source">' + esc(it.source || "custom") + "</span></div>" +
         '<div class="indicator-card-family">' + esc(ui.family_label || "自定义逻辑") + "</div>" +
         '<p>' + esc(it.description || "暂无说明") + "</p>" +
         '<div class="indicator-card-params">' + (paramChips || '<span>无可调参数</span>') + "</div>" +
         '<div class="indicator-card-plan"><span>' + esc((plan.period || "1d").toUpperCase()) + '</span><span>回看 ' + esc(String(plan.lookback || 120)) + '</span><span>' + (plan.universe === "market" ? "全市场" : "支持全市场") + "</span></div>" +
-        '<div class="indicator-card-actions"><button type="button" data-mi-act="apply" data-id="' + escAttr(it.id) + '">当前股试算</button><button type="button" data-mi-act="scan" data-id="' + escAttr(it.id) + '">全市场选股</button><button type="button" data-mi-act="edit" data-id="' + escAttr(it.id) + '">配置</button><button type="button" class="danger" data-mi-act="delete" data-id="' + escAttr(it.id) + '" title="删除指标">×</button></div>' +
+        '<div class="indicator-card-actions"><button type="button" data-mi-act="apply" data-id="' + escAttr(it.id) + '">当前股试算</button>' + scanBtnHtml + '<button type="button" data-mi-act="edit" data-id="' + escAttr(it.id) + '">配置</button><button type="button" class="danger" data-mi-act="delete" data-id="' + escAttr(it.id) + '" title="删除指标">×</button></div>' +
       "</article>";
     }
     el.innerHTML = h;
@@ -512,6 +514,12 @@ Object.assign(App, {
       var sequence = this._indicatorEvalSeq = (this._indicatorEvalSeq || 0) + 1;
       var period = this._currentPeriod || "1d";
       var payload = {ticker: ticker, period: period, params: params || {}};
+      var q = (ticker === this._currentTicker && this._currentQuote) ? this._currentQuote : null;
+      if (q) {
+        if (q.float_shares > 0) payload.float_shares = Number(q.float_shares);
+        if (q.turnover_rate != null) payload.turnover_rate = Number(q.turnover_rate);
+        if (q.volume_ratio != null) payload.volume_ratio = Number(q.volume_ratio);
+      }
       var identity = this._klineIdentity;
       if (ticker === this._currentTicker && identity && identity.ticker === ticker && identity.period === period && Array.isArray(this._lastKline) && this._lastKline.length) {
         payload.kline = this._lastKline.slice(-200).map(function(k) {

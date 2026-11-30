@@ -82,6 +82,67 @@ _PARAM_SPECS: dict[str, dict[str, Any]] = {
         "help": "当前成交量相对均量的倍数；越高代表放量要求越严格。",
         "quick_values": [1.2, 1.5, 2, 2.5, 3],
     },
+    "mavol_window": {
+        "control": "period",
+        "group": "均量基准",
+        "tone": "volume",
+        "help": "K线副图均量线周期（如 5 日均量线 MAVOL5、10 日均量线 MAVOL10）。",
+        "quick_values": [3, 5, 10, 20, 60],
+    },
+    "vol_mult": {
+        "control": "ratio",
+        "group": "均量门槛",
+        "tone": "volume",
+        "help": "1.0 表示当日成交量在均量线之上；大于 1 表示要求明显放量越过均量线。",
+        "quick_values": [1, 1.2, 1.5, 2, 3],
+    },
+    "turnover_min": {
+        "control": "ratio",
+        "group": "换手率条件",
+        "tone": "volume",
+        "help": "当日换手率下限（%）；>5% 为启动活跃区，>6% 为实战严选活跃门槛。",
+        "quick_values": [3, 5, 6, 8, 10],
+    },
+    "turnover_max": {
+        "control": "ratio",
+        "group": "换手率条件",
+        "tone": "volume",
+        "help": "当日换手率上限（%）；避免高位天量过度换手分歧。",
+        "quick_values": [5, 8, 10, 15, 25],
+    },
+    "vol_ratio_min": {
+        "control": "ratio",
+        "group": "量比条件",
+        "tone": "volume",
+        "help": "当日量比下限；2~3 启动信号，2.8~3.8 严选启动，3~5 行情加速。",
+        "quick_values": [1.5, 2, 2.5, 2.8, 3, 5],
+    },
+    "vol_ratio_max": {
+        "control": "ratio",
+        "group": "量比条件",
+        "tone": "volume",
+        "help": "当日量比上限；过滤极端脉冲天量或限定诱多区间。",
+        "quick_values": [2, 3, 3.5, 3.8, 5, 8],
+    },
+    "pos_window": {
+        "control": "period",
+        "group": "位置分位",
+        "tone": "trend",
+        "help": "衡量当前股价处于阶段低位或高位的回看窗口。",
+        "quick_values": [20, 40, 60, 120],
+    },
+    "pos_max": {
+        "control": "threshold",
+        "group": "位置分位",
+        "tone": "trend",
+        "help": "阶段低位分位上限（%）；数值越低代表越贴近区间底部。",
+    },
+    "pos_min": {
+        "control": "threshold",
+        "group": "位置分位",
+        "tone": "trend",
+        "help": "阶段高位分位下限（%）；数值越高代表越贴近区间顶部。",
+    },
     "std": {
         "control": "ratio",
         "group": "波动带宽",
@@ -113,6 +174,18 @@ def _family(name: str, dsl: Any, keys: set[str]) -> str:
         return "ma_stack"
     if {"fast", "slow", "vol_window", "multiplier"}.issubset(keys):
         return "ma_volume_cross"
+    if {"mavol_window", "turnover_min", "vol_ratio_min", "vol_ratio_max"}.issubset(
+        keys
+    ) and "turnover_max" not in keys:
+        return "turnover_vol_mavol"
+    if {"turnover_min", "turnover_max", "vol_ratio_min", "vol_ratio_max"}.issubset(keys):
+        return "turnover_vol_accel"
+    if "turnover_min" in keys and "vol_ratio_max" in keys and "vol_ratio_min" not in keys:
+        return "turnover_trap"
+    if "turnover_rate" in text or "vol_ratio" in text:
+        return "turnover_vol_combo"
+    if "mavol_window" in keys:
+        return "volume_above_ma"
     if "macd" in text:
         return "macd"
     if {"fast", "slow"}.issubset(keys):
@@ -134,6 +207,11 @@ _FAMILY_LABELS = {
     "ma_stack_volume": "多级均线 + 前序量能",
     "ma_stack": "多级均线共振",
     "ma_volume_cross": "趋势 + 量能",
+    "turnover_vol_mavol": "均量 + 换手 + 量比",
+    "turnover_vol_accel": "换手 + 量比加速",
+    "turnover_trap": "换手量比背离预警",
+    "turnover_vol_combo": "换手率 × 量比",
+    "volume_above_ma": "均量线站稳",
     "ma_cross": "双均线趋势",
     "macd": "MACD 动量",
     "rsi": "RSI 超买超卖",
@@ -155,6 +233,14 @@ def _logic_template(family: str, root: str, kind: str, description: str) -> str:
         return (
             f"MA{{fast}} {direction} MA{{slow}}，且成交量超过 {{vol_window}} 日均量的 {{multiplier}} 倍时触发"
         )
+    if family == "turnover_vol_mavol":
+        return "当日成交量在 {mavol_window} 日均量线之上，且换手率 > {turnover_min}%、量比介于 {vol_ratio_min}~{vol_ratio_max} 时触发"
+    if family == "turnover_vol_accel":
+        return "当日换手率介于 {turnover_min}%~{turnover_max}%，且量比介于 {vol_ratio_min}~{vol_ratio_max} 时触发"
+    if family == "turnover_trap":
+        return "当日换手率 > {turnover_min}% 但量比 < {vol_ratio_max}，高换手缺乏量比支撑（警惕虚涨诱多）"
+    if family == "volume_above_ma":
+        return "当日成交量在 {mavol_window} 日均量线 × {vol_mult} 之上时触发"
     if family == "ma_cross":
         direction = "下穿" if root == "cross_down" else "上穿"
         return f"MA{{fast}} {direction} MA{{slow}} 时触发"
@@ -238,6 +324,63 @@ def _presets(family: str, keys: set[str]) -> list[dict[str, Any]]:
             _preset("温和", "捕捉初步量能变化", vol_window=5, multiplier=1.5),
             _preset("标准", "常用放量确认", vol_window=5, multiplier=2),
             _preset("异常", "只保留显著放量", vol_window=20, multiplier=3),
+        ],
+        "volume_above_ma": [
+            _preset("站上5日均量", "成交量在 5 日均量线之上", mavol_window=5, vol_mult=1),
+            _preset("温和放量1.5倍", "成交量超过 5 日均量 1.5 倍", mavol_window=5, vol_mult=1.5),
+            _preset("站上10日均量", "成交量在 10 日均量线之上", mavol_window=10, vol_mult=1),
+        ],
+        "turnover_vol_mavol": [
+            _preset(
+                "严选启动",
+                "换手>6% + 量比2.8~3.8 + 成交量在5日线之上",
+                mavol_window=5,
+                turnover_min=6,
+                vol_ratio_min=2.8,
+                vol_ratio_max=3.8,
+            ),
+            _preset(
+                "口诀启动",
+                "换手>5% + 量比2~3（择机入场）",
+                mavol_window=5,
+                turnover_min=5,
+                vol_ratio_min=2,
+                vol_ratio_max=3,
+            ),
+            _preset(
+                "强势加速",
+                "换手>6% + 量比3~5（主升加速）",
+                mavol_window=5,
+                turnover_min=6,
+                vol_ratio_min=3,
+                vol_ratio_max=5,
+            ),
+        ],
+        "turnover_vol_accel": [
+            _preset(
+                "行情加速",
+                "口诀：换手5%~10% + 量比3~5（持仓）",
+                turnover_min=5,
+                turnover_max=10,
+                vol_ratio_min=3,
+                vol_ratio_max=5,
+                vol_window=5,
+            ),
+            _preset(
+                "严选加速",
+                "换手6%~12% + 量比2.8~4.5",
+                turnover_min=6,
+                turnover_max=12,
+                vol_ratio_min=2.8,
+                vol_ratio_max=4.5,
+                vol_window=5,
+            ),
+        ],
+        "turnover_trap": [
+            _preset(
+                "诱多排查", "口诀：换手>5% + 量比<2（撤退）", turnover_min=5, vol_ratio_max=2, vol_window=5
+            ),
+            _preset("高换手滞涨", "换手>8% + 量比<1.8", turnover_min=8, vol_ratio_max=1.8, vol_window=5),
         ],
         "macd": [
             _preset("快速", "缩短周期提高灵敏度", fast=6, slow=13, signal=5),
@@ -330,6 +473,17 @@ def enrich_params(
         ui["conditions"] = [
             "MA{fast} 上穿 MA{mid}（最近 {sync_window} 日内）",
             "MA{mid} 上穿 MA{slow}（最近 {sync_window} 日内）",
+        ]
+    if family == "turnover_vol_mavol" and not isinstance(ui.get("conditions"), list):
+        ui["conditions"] = [
+            "当日成交量 > {mavol_window} 日均量线 (MAVOL{mavol_window})",
+            "当日换手率 > {turnover_min}%",
+            "当日量比介于 {vol_ratio_min} ~ {vol_ratio_max}",
+        ]
+    if family == "turnover_vol_accel" and not isinstance(ui.get("conditions"), list):
+        ui["conditions"] = [
+            "当日换手率介于 {turnover_min}% ~ {turnover_max}%",
+            "当日量比介于 {vol_ratio_min} ~ {vol_ratio_max}",
         ]
     if not isinstance(ui.get("presets"), list):
         ui["presets"] = _presets(family, keys)

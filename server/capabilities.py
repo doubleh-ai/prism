@@ -1242,10 +1242,14 @@ async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dic
     }:
         import pandas as pd
 
+        from .billing_ops import has_user_feature, require_user_feature
         from .indicators import router as indicators
         from .indicators import scanner
-        from .indicators.dsl import MissingData, evaluate, is_signal, validate
+        from .indicators.dsl import MissingData, evaluate, is_signal, uses_quant_pro_dsl, validate
         from .indicators.models import ScanRequest
+
+        if name in {"scan_start", "scan_list", "scan_status", "scan_cancel"}:
+            require_user_feature(user, "quant_screener")
 
         if name == "indicator_translate":
             from .indicators.translator import translate
@@ -1253,11 +1257,20 @@ async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dic
             result = await get_manager().run_blocking("capability", translate, data["input"])
             if not result:
                 raise ValueError("indicator translation unavailable")
+            if uses_quant_pro_dsl(result.get("dsl")) and not (
+                has_user_feature(user, "quant_screener") or has_user_feature(user, "indicator_lab")
+            ):
+                require_user_feature(user, "indicator_lab")
             return {"draft": indicators.enrich_indicator(result)}, target, "已生成指标草案，尚未保存或扫描"
         if name == "indicator_create":
             from .indicators.models import IndicatorCreate
 
-            result = indicators.create_owned_indicator(user, IndicatorCreate(**data, source="agent"))
+            create_req = IndicatorCreate(**data, source="agent")
+            if uses_quant_pro_dsl(create_req.dsl) and not (
+                has_user_feature(user, "quant_screener") or has_user_feature(user, "indicator_lab")
+            ):
+                require_user_feature(user, "indicator_lab")
+            result = indicators.create_owned_indicator(user, create_req)
             target["id"] = result["id"]
             return result, target, "指标已保存到当前账号"
         if name == "scan_list":
@@ -1270,11 +1283,18 @@ async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dic
             return {"job": scanner.get_job(data["id"], user)}, target, "已请求停止扫描，请核对任务状态"
 
         if name == "indicator_list":
+            allow_pro = has_user_feature(user, "quant_screener") or has_user_feature(user, "indicator_lab")
             with get_db() as db:
                 indicators._ensure_builtin_library(db, user)
                 rows = db.execute(
                     "SELECT * FROM indicators WHERE username=? ORDER BY updated_at DESC LIMIT 100", [user]
                 ).fetchall()
+            if not allow_pro:
+                rows = [
+                    r
+                    for r in rows
+                    if not (r["source"] == "builtin" and r["name"] in indicators._QUANT_PRO_BUILTIN_NAMES)
+                ]
             return (
                 {"indicators": [indicators._row_to_dict(r) for r in rows]},
                 target,

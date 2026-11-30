@@ -10,11 +10,12 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ..auth import require_auth
+from ..billing_ops import has_user_feature, require_user_feature
 from ..config import RATE_EXPLAIN_PER_MIN
 from ..database import check_rate_limit, get_db
 from ..work_lifecycle import get_manager
 from . import scanner
-from .dsl import DSLError, MissingData, evaluate, is_signal, validate
+from .dsl import DSLError, MissingData, evaluate, is_signal, uses_quant_pro_dsl, uses_turnover_rate, validate
 from .metadata import enrich_indicator
 from .models import EvalRequest, IndicatorCreate, IndicatorUpdate, ScanRequest, TranslateRequest
 from .translator import translate
@@ -64,10 +65,176 @@ def _default_visual(kind="signal", color=None):
     }
 
 
-INDICATOR_SEED_VERSION = 1
+INDICATOR_SEED_VERSION = 2
 
 
 BUILTIN = [
+    {
+        "name": "量价换手自由筛选(配合左侧均量/换手/量比面板)",
+        "kind": "signal",
+        "description": "不预设均线交叉门槛，直接按选股面板勾选的「成交量在5日线之上 / 换手率区间 / 量比区间 / 高低位」筛选全市场",
+        "dsl": {"gt": [{"vol": 0}, {"const": 0}]},
+        "params": {"items": []},
+        "plan": dict(
+            _default_plan("signal"),
+            universe="market",
+            lookback=120,
+            trigger_window=1,
+        ),
+        "visual": _default_visual("signal", "#d6332f"),
+        "seed_version": 2,
+    },
+    {
+        "name": "量价启动严选(换手>6%·量比2.8-3.8·量上5日线)",
+        "kind": "signal",
+        "description": "成交量在 5 日均量线之上，且换手率 > 6%、量比介于 2.8~3.8（启动共振择机信号）",
+        "dsl": {
+            "and": [
+                {
+                    "and": [
+                        {"gt": [{"vol": 0}, {"ma_vol": {"param": ["mavol_window", 5]}}]},
+                        {"gt": [{"turnover_rate": 0}, {"param": ["turnover_min", 6]}]},
+                    ]
+                },
+                {
+                    "and": [
+                        {
+                            "ge": [
+                                {"vol_ratio": {"param": ["mavol_window", 5]}},
+                                {"param": ["vol_ratio_min", 2.8]},
+                            ]
+                        },
+                        {
+                            "le": [
+                                {"vol_ratio": {"param": ["mavol_window", 5]}},
+                                {"param": ["vol_ratio_max", 3.8]},
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+        "params": {
+            "items": [
+                _param("mavol_window", "均量周期", 5, 2, 60, 1, "日"),
+                _param("turnover_min", "换手率下限", 6, 0.5, 50, 0.5, "%"),
+                _param("vol_ratio_min", "量比下限", 2.8, 0.5, 15, 0.1, "x"),
+                _param("vol_ratio_max", "量比上限", 3.8, 0.8, 25, 0.1, "x"),
+            ]
+        },
+        "plan": dict(
+            _default_plan("signal"),
+            universe="market",
+            lookback=120,
+            trigger_window=1,
+            steps=[
+                "检验当日成交量是否站上 5 日均量线 (VOL > MAVOL5)",
+                "筛选换手率大于 6% 的活跃筹码标的",
+                "限定量比在 2.8~3.8 温和启动黄金带，剔除过冷与脉冲天量",
+                "结合 60 日股价高低分位辨别低位吸筹或高位分歧",
+            ],
+            risk_controls=[
+                "高位巨量滞涨时需防范分歧出货，优先关注低中位首次放量启动标的",
+                "次新股筹码基数小、天然换手偏高，需结合流通市值复核",
+            ],
+        ),
+        "visual": _default_visual("signal", "#d6332f"),
+        "seed_version": 2,
+    },
+    {
+        "name": "成交量在5日均量之上",
+        "kind": "signal",
+        "description": "当日成交量站上 5 日均量线（VOL > MAVOL5），量能高于近 5 日平均水平",
+        "dsl": {
+            "gt": [
+                {"vol": 0},
+                {"mul": [{"param": ["vol_mult", 1]}, {"ma_vol": {"param": ["mavol_window", 5]}}]},
+            ]
+        },
+        "params": {
+            "items": [
+                _param("mavol_window", "均量周期", 5, 2, 120, 1, "日"),
+                _param("vol_mult", "均量倍数", 1, 0.5, 5, 0.1, "x"),
+            ]
+        },
+        "plan": dict(
+            _default_plan("signal"),
+            universe="market",
+            lookback=120,
+            trigger_window=1,
+        ),
+        "visual": _default_visual("signal", "#f59e0b"),
+        "seed_version": 2,
+    },
+    {
+        "name": "行情加速(换手5-10%·量比3-5)",
+        "kind": "signal",
+        "description": "实战口诀：换手率 5%~10% 且量比 3~5，主升段量价加速换挡信号",
+        "dsl": {
+            "and": [
+                {
+                    "and": [
+                        {"ge": [{"turnover_rate": 0}, {"param": ["turnover_min", 5]}]},
+                        {"le": [{"turnover_rate": 0}, {"param": ["turnover_max", 10]}]},
+                    ]
+                },
+                {
+                    "and": [
+                        {
+                            "ge": [
+                                {"vol_ratio": {"param": ["vol_window", 5]}},
+                                {"param": ["vol_ratio_min", 3]},
+                            ]
+                        },
+                        {
+                            "le": [
+                                {"vol_ratio": {"param": ["vol_window", 5]}},
+                                {"param": ["vol_ratio_max", 5]},
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+        "params": {
+            "items": [
+                _param("vol_window", "量比均量窗口", 5, 2, 30, 1, "日"),
+                _param("turnover_min", "换手率下限", 5, 0.5, 40, 0.5, "%"),
+                _param("turnover_max", "换手率上限", 10, 1, 60, 0.5, "%"),
+                _param("vol_ratio_min", "量比下限", 3, 0.5, 15, 0.1, "x"),
+                _param("vol_ratio_max", "量比上限", 5, 1, 25, 0.1, "x"),
+            ]
+        },
+        "plan": dict(
+            _default_plan("signal"),
+            universe="market",
+            lookback=120,
+            trigger_window=1,
+        ),
+        "visual": _default_visual("signal", "#22c55e"),
+        "seed_version": 2,
+    },
+    {
+        "name": "虚涨诱多预警(换手>5%·量比<2)",
+        "kind": "signal",
+        "description": "实战口诀：换手率 > 5% 但量比 < 2，高换手缺乏真实增量支撑，警惕对倒虚涨诱多",
+        "dsl": {
+            "and": [
+                {"gt": [{"turnover_rate": 0}, {"param": ["turnover_min", 5]}]},
+                {"lt": [{"vol_ratio": {"param": ["vol_window", 5]}}, {"param": ["vol_ratio_max", 2]}]},
+            ]
+        },
+        "params": {
+            "items": [
+                _param("vol_window", "量比均量窗口", 5, 2, 30, 1, "日"),
+                _param("turnover_min", "换手率下限", 5, 1, 40, 0.5, "%"),
+                _param("vol_ratio_max", "量比上限", 2, 0.3, 5, 0.1, "x"),
+            ]
+        },
+        "plan": dict(_default_plan("signal"), universe="watchlist", lookback=120, trigger_window=5),
+        "visual": dict(_default_visual("signal", "#26a69a"), marker="▼"),
+        "seed_version": 2,
+    },
     {
         "name": "多级均线放量共振(5/10/20)",
         "kind": "signal",
@@ -270,8 +437,24 @@ def _insert_builtin(db, username, definition, now):
     )
 
 
+_QUANT_PRO_BUILTIN_NAMES = frozenset(d["name"] for d in BUILTIN if int(d.get("seed_version") or 0) >= 2)
+
+
+def _has_quant_formula_access(username: str) -> bool:
+    return has_user_feature(username, "quant_screener") or has_user_feature(username, "indicator_lab")
+
+
+def _require_quant_formula_access(username: str) -> None:
+    if not _has_quant_formula_access(username):
+        require_user_feature(username, "indicator_lab")
+
+
 def _ensure_builtin_library(db, username):
-    """Seed new accounts and backfill newly released templates exactly once."""
+    """Seed new accounts and backfill newly released templates according to feature grants."""
+    allow_pro = _has_quant_formula_access(username)
+    max_ver = INDICATOR_SEED_VERSION if allow_pro else 1
+    eligible = [d for d in BUILTIN if int(d.get("seed_version") or 0) <= max_ver]
+
     count = db.execute("SELECT COUNT(*) FROM indicators WHERE username=?", [username]).fetchone()[0]
     seed_row = db.execute(
         "SELECT version FROM indicator_seed_versions WHERE username=?", [username]
@@ -279,9 +462,11 @@ def _ensure_builtin_library(db, username):
     current = int(seed_row["version"] or 0) if seed_row else 0
 
     if seed_row is None and count == 0:
-        pending = BUILTIN
+        pending = eligible
     else:
-        pending = [definition for definition in BUILTIN if int(definition.get("seed_version") or 0) > current]
+        pending = [
+            definition for definition in eligible if int(definition.get("seed_version") or 0) > current
+        ]
 
     now = int(time.time())
     for definition in pending:
@@ -292,13 +477,14 @@ def _ensure_builtin_library(db, username):
         if not exists:
             _insert_builtin(db, username, definition, now)
 
+    new_ver = max(current, max_ver)
     db.execute(
         """
         INSERT INTO indicator_seed_versions(username,version,updated_at)
         VALUES(?,?,?)
         ON CONFLICT(username) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at
         """,
-        [username, INDICATOR_SEED_VERSION, now],
+        [username, new_ver, now],
     )
 
 
@@ -427,7 +613,29 @@ async def _fund_for_ticker(chain, ticker):
         return {}
 
 
-async def _build_df(ticker, period="1d", limit=150, include_fundamentals=True, *, require_amount=False):
+async def _quote_meta_for_ticker(chain, ticker):
+    try:
+        q, _ = await chain.get_quote(ticker)
+        qd = q.model_dump()
+        return {
+            "float_shares": qd.get("float_shares"),
+            "float_market_cap": qd.get("float_market_cap"),
+            "live_turnover_rate": qd.get("turnover_rate"),
+            "live_volume_ratio": qd.get("volume_ratio"),
+        }
+    except Exception:
+        return {}
+
+
+async def _build_df(
+    ticker,
+    period="1d",
+    limit=150,
+    include_fundamentals=True,
+    *,
+    require_amount=False,
+    include_quote_meta=False,
+):
     """Fetch OHLCV + fundamentals for a ticker -> (df, fund_dict)."""
     from ..market.router import get_chain
 
@@ -476,6 +684,15 @@ async def _build_df(ticker, period="1d", limit=150, include_fundamentals=True, *
         return None, {}
 
     fund = await _fund_for_ticker(chain, ticker) if include_fundamentals else {}
+    if include_quote_meta:
+        qmeta = await _quote_meta_for_ticker(chain, ticker)
+        for k, v in qmeta.items():
+            if v is not None:
+                fund[k] = v
+        if period == "1d" and (
+            qmeta.get("live_turnover_rate") is not None or qmeta.get("live_volume_ratio") is not None
+        ):
+            fund["apply_live_last_bar"] = True
     return df, fund
 
 
@@ -548,23 +765,31 @@ async def translate_endpoint(req: TranslateRequest, request: Request):
     out = await get_manager().run_blocking("auxiliary", translate, req.input)
     if not out:
         return JSONResponse({"error": "翻译失败，请换种说法或在 DSL 里手动编辑"}, status_code=422)
+    if uses_quant_pro_dsl(out.get("dsl")):
+        _require_quant_formula_access(u)
     return enrich_indicator(out)
 
 
 @router.get("")
 async def list_indicators(request: Request):
     u = require_auth(request)
+    allow_pro = _has_quant_formula_access(u)
     with get_db() as db:
         _ensure_builtin_library(db, u)
         rows = db.execute(
             "SELECT * FROM indicators WHERE username=? ORDER BY updated_at DESC", [u]
         ).fetchall()
+    if not allow_pro:
+        rows = [r for r in rows if not (r["source"] == "builtin" and r["name"] in _QUANT_PRO_BUILTIN_NAMES)]
     return {"indicators": [_row_to_dict(r) for r in rows]}
 
 
 @router.post("")
 async def create_indicator(req: IndicatorCreate, request: Request):
-    return create_owned_indicator(require_auth(request), req)
+    u = require_auth(request)
+    if uses_quant_pro_dsl(req.dsl):
+        _require_quant_formula_access(u)
+    return create_owned_indicator(u, req)
 
 
 def create_owned_indicator(u: str, req: IndicatorCreate) -> dict:
@@ -609,6 +834,8 @@ async def update_indicator(ind_id: str, req: IndicatorUpdate, request: Request):
             sets.append(f"{fld}=?")
             params.append(v)
     new_dsl = req.dsl if req.dsl is not None else current["dsl"]
+    if uses_quant_pro_dsl(new_dsl):
+        _require_quant_formula_access(u)
     new_params = req.params if req.params is not None else current.get("params", {})
     if (req.dsl is not None or req.params is not None) and not validate(new_dsl, _param_values(new_params)):
         raise HTTPException(400, "DSL 无效")
@@ -643,7 +870,8 @@ async def indicator_universe_summary(
     exclude_st: bool = True,
     max_universe: int = 0,
 ):
-    require_auth(request)
+    u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     config = {
         "markets": [x.strip().upper() for x in markets.split(",") if x.strip()],
         "boards": [x.strip().lower() for x in boards.split(",") if x.strip()],
@@ -656,12 +884,14 @@ async def indicator_universe_summary(
 @router.get("/scan-jobs")
 async def indicator_scan_jobs(request: Request, limit: int = 10):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     return {"jobs": scanner.list_jobs(u, limit)}
 
 
 @router.get("/scan-jobs/{job_id}")
 async def indicator_scan_job(job_id: str, request: Request):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     scanner.reconcile_jobs(u)
     job = scanner.get_job(job_id, u)
     if not job:
@@ -672,6 +902,7 @@ async def indicator_scan_job(job_id: str, request: Request):
 @router.delete("/scan-jobs/{job_id}")
 async def delete_indicator_scan_job(job_id: str, request: Request):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     if not scanner.delete_job(job_id, u):
         raise HTTPException(404, "扫描任务不存在")
     return {"ok": True}
@@ -680,6 +911,7 @@ async def delete_indicator_scan_job(job_id: str, request: Request):
 @router.post("/{ind_id}/scan-jobs")
 async def start_indicator_scan_job(ind_id: str, req: ScanRequest, request: Request):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     ind = _load_owned(ind_id, u)
     if req.scope == "watchlist" and not req.tickers:
         raise HTTPException(400, "自选股票池为空")
@@ -707,6 +939,7 @@ async def start_indicator_scan_job(ind_id: str, req: ScanRequest, request: Reque
 @router.post("/scan-jobs/{job_id}/cancel")
 async def cancel_indicator_scan_job(job_id: str, request: Request):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     if not scanner.cancel_job(job_id, u):
         raise HTTPException(404, "扫描任务不存在")
     return {"ok": True}
@@ -725,18 +958,45 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
     u = require_auth(request)
     ind = _load_owned(ind_id, u)
     df = _df_from_kline_rows(req.kline or [], limit=500)
+    needs_tr = uses_turnover_rate(ind["dsl"])
     fund = {}
+    if req.float_shares is not None and req.float_shares > 0:
+        fund["float_shares"] = req.float_shares
+    if req.turnover_rate is not None:
+        fund["live_turnover_rate"] = req.turnover_rate
+    if req.volume_ratio is not None:
+        fund["live_volume_ratio"] = req.volume_ratio
+    if _PERIOD_MAP.get(req.period, "1d") == "1d" and (
+        req.turnover_rate is not None or req.volume_ratio is not None
+    ):
+        fund["apply_live_last_bar"] = True
+
     if df is None:
-        df, fund = await _build_df(
+        df, fetched_fund = await _build_df(
             req.ticker,
             req.period,
             include_fundamentals=scanner.uses_fundamentals(ind["dsl"]),
+            include_quote_meta=needs_tr and not fund.get("float_shares"),
             **({"require_amount": "all"} if scanner.uses_amount(ind["dsl"]) else {}),
         )
-    elif scanner.uses_fundamentals(ind["dsl"]):
-        from ..market.router import get_chain
+        fetched_fund.update(fund)
+        fund = fetched_fund
+    else:
+        if scanner.uses_fundamentals(ind["dsl"]):
+            from ..market.router import get_chain
 
-        fund = await _fund_for_ticker(get_chain(), req.ticker)
+            fund.update(await _fund_for_ticker(get_chain(), req.ticker))
+        if needs_tr and not fund.get("float_shares"):
+            from ..market.router import get_chain
+
+            qmeta = await _quote_meta_for_ticker(get_chain(), req.ticker)
+            for k, v in qmeta.items():
+                if v is not None and k not in fund:
+                    fund[k] = v
+            if _PERIOD_MAP.get(req.period, "1d") == "1d" and (
+                fund.get("live_turnover_rate") is not None or fund.get("live_volume_ratio") is not None
+            ):
+                fund["apply_live_last_bar"] = True
     if df is None or len(df) == 0:
         log.warning("eval %s kline: empty/failed (ticker=%r, period=%s)", ind_id, req.ticker, req.period)
         return JSONResponse({"error": "无法获取K线数据（行情源不可达或代码无效）"}, status_code=404)
@@ -789,6 +1049,7 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
 @router.post("/{ind_id}/scan")
 async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
     u = require_auth(request)
+    require_user_feature(u, "quant_screener")
     ind = _load_owned(ind_id, u)
     if req.scope == "market":
         return JSONResponse(
@@ -799,14 +1060,17 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
         return JSONResponse({"error": "只能扫描 signal 类指标"}, status_code=400)
     tickers = [t for t in req.tickers if t][:100]
     pvals = _param_values(ind.get("params"), req.params)
+    extra_dsl = scanner._build_extra_filter_dsl(req.model_dump())
+    eff_dsl = {"and": [ind["dsl"], extra_dsl]} if extra_dsl is not None else ind["dsl"]
     matches = []
-    amount_requirement = "all" if scanner.uses_amount(ind["dsl"]) else bool(req.min_turnover)
+    amount_requirement = "all" if scanner.uses_amount(eff_dsl) else bool(req.min_turnover)
     for tk in tickers:
         df, fund = await _build_df(
             tk,
             req.period,
             req.lookback,
-            include_fundamentals=scanner.uses_fundamentals(ind["dsl"]),
+            include_fundamentals=scanner.uses_fundamentals(eff_dsl),
+            include_quote_meta=uses_turnover_rate(eff_dsl),
             **({"require_amount": amount_requirement} if amount_requirement else {}),
         )
         if df is None or len(df) == 0:
@@ -815,7 +1079,7 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
         if req.min_turnover and (not math.isfinite(turnover) or turnover < req.min_turnover):
             continue
         try:
-            res = evaluate(ind["dsl"], df, fund, pvals)
+            res = evaluate(eff_dsl, df, fund, pvals)
         except DSLError:
             continue
         window = res.iloc[-req.trigger_window :] if len(res) >= req.trigger_window else res

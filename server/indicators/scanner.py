@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -15,7 +16,7 @@ from typing import Any
 
 from ..database import get_db
 from ..work_lifecycle import WorkHandle, get_manager
-from .dsl import DSLError, MissingData, evaluate, is_signal
+from .dsl import DSLError, MissingData, evaluate, is_signal, uses_turnover_rate, uses_vol_ratio
 
 log = logging.getLogger("prism.indicator-scanner")
 
@@ -323,6 +324,192 @@ def uses_fundamentals(node: Any) -> bool:
     return False
 
 
+def _scalar_value(node: Any, params: dict[str, Any]) -> float | None:
+    if isinstance(node, (int, float)) and not isinstance(node, bool):
+        return float(node)
+    if isinstance(node, dict) and len(node) == 1:
+        op, arg = next(iter(node.items()))
+        if op == "const" and isinstance(arg, (int, float)):
+            return float(arg)
+        if op == "param":
+            key = arg[0] if isinstance(arg, (list, tuple)) and arg else arg
+            default = arg[1] if isinstance(arg, (list, tuple)) and len(arg) > 1 else None
+            val = params.get(str(key), default)
+            try:
+                return float(val) if val is not None else None
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _extract_turnover_prefilter(node: Any, params: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Extract top-level conjunction bounds on turnover_rate for trigger_window=1 fast pre-screening."""
+    if not isinstance(node, dict) or len(node) != 1:
+        return None, None
+    op, arg = next(iter(node.items()))
+    if op == "and" and isinstance(arg, list) and len(arg) == 2:
+        lo1, hi1 = _extract_turnover_prefilter(arg[0], params)
+        lo2, hi2 = _extract_turnover_prefilter(arg[1], params)
+        lo = max(x for x in (lo1, lo2) if x is not None) if (lo1 is not None or lo2 is not None) else None
+        hi = min(x for x in (hi1, hi2) if x is not None) if (hi1 is not None or hi2 is not None) else None
+        return lo, hi
+    if op in {"gt", "ge", "lt", "le"} and isinstance(arg, list) and len(arg) == 2:
+        left, right = arg
+        if isinstance(left, dict) and "turnover_rate" in left:
+            val = _scalar_value(right, params)
+            if val is not None:
+                return (val, None) if op in {"gt", "ge"} else (None, val)
+    return None, None
+
+
+def _extract_vol_ratio_prefilter(node: Any, params: dict[str, Any]) -> tuple[float | None, float | None]:
+    """Extract top-level conjunction bounds on vol_ratio for trigger_window=1 fast pre-screening."""
+    if not isinstance(node, dict) or len(node) != 1:
+        return None, None
+    op, arg = next(iter(node.items()))
+    if op == "and" and isinstance(arg, list) and len(arg) == 2:
+        lo1, hi1 = _extract_vol_ratio_prefilter(arg[0], params)
+        lo2, hi2 = _extract_vol_ratio_prefilter(arg[1], params)
+        lo = max(x for x in (lo1, lo2) if x is not None) if (lo1 is not None or lo2 is not None) else None
+        hi = min(x for x in (hi1, hi2) if x is not None) if (hi1 is not None or hi2 is not None) else None
+        return lo, hi
+    if op in {"gt", "ge", "lt", "le"} and isinstance(arg, list) and len(arg) == 2:
+        left, right = arg
+        if isinstance(left, dict) and "vol_ratio" in left:
+            val = _scalar_value(right, params)
+            if val is not None:
+                return (val, None) if op in {"gt", "ge"} else (None, val)
+    return None, None
+
+
+def _build_extra_filter_dsl(config: dict[str, Any]) -> dict[str, Any] | None:
+    """Compile optional screener panel filters into whitelisted DSL."""
+    conds: list[dict[str, Any]] = []
+    mavol_win = max(2, min(120, int(config.get("mavol_window") or 5)))
+    if config.get("require_vol_above_mavol"):
+        conds.append({"gt": [{"vol": 0}, {"ma_vol": mavol_win}]})
+    if config.get("require_above_ma20"):
+        conds.append({"gt": [{"price": "close"}, {"ma": 20}]})
+    if config.get("require_yang_candle"):
+        # True bullish bar closing in the upper half of its daily range (filters out shooting-star / gravestone traps)
+        conds.append({"gt": [{"price": "close"}, {"price": "open"}]})
+        conds.append(
+            {
+                "ge": [
+                    {"price": "close"},
+                    {"mul": [0.5, {"add": [{"price": "high"}, {"price": "low"}]}]},
+                ]
+            }
+        )
+    min_tr = config.get("min_turnover_rate")
+    max_tr = config.get("max_turnover_rate")
+    if min_tr is not None and float(min_tr) > 0:
+        conds.append({"ge": [{"turnover_rate": 0}, float(min_tr)]})
+    if max_tr is not None and float(max_tr) > 0:
+        conds.append({"le": [{"turnover_rate": 0}, float(max_tr)]})
+    min_vr = config.get("min_vol_ratio")
+    max_vr = config.get("max_vol_ratio")
+    if min_vr is not None and float(min_vr) > 0:
+        conds.append({"ge": [{"vol_ratio": 5}, float(min_vr)]})
+    if max_vr is not None and float(max_vr) > 0:
+        conds.append({"le": [{"vol_ratio": 5}, float(max_vr)]})
+    min_chg = config.get("min_change_pct")
+    max_chg = config.get("max_change_pct")
+    if min_chg is not None and str(min_chg) != "":
+        conds.append({"ge": [{"pct_change": [{"price": "close"}, 1]}, float(min_chg)]})
+    if max_chg is not None and str(max_chg) != "":
+        conds.append({"le": [{"pct_change": [{"price": "close"}, 1]}, float(max_chg)]})
+    pzone = str(config.get("position_zone") or "any")
+    if pzone == "low":
+        conds.append({"le": [{"price_pos": 60}, 38]})
+    elif pzone == "high":
+        conds.append({"ge": [{"price_pos": 60}, 68]})
+    elif pzone == "mid":
+        conds.append({"and": [{"gt": [{"price_pos": 60}, 38]}, {"lt": [{"price_pos": 60}, 68]}]})
+    if not conds:
+        return None
+    acc = conds[0]
+    for nxt in conds[1:]:
+        acc = {"and": [acc, nxt]}
+    return acc
+
+
+async def _prefetch_quote_meta_batch(tickers: list[str]) -> dict[str, dict[str, Any]]:
+    """Batch-fetch Tencent quote metrics (75 tickers/request) for fast turnover/vol_ratio evaluation."""
+    if not tickers:
+        return {}
+    try:
+        from ..market.tencent_provider import _fetch_tencent_quotes, parse_tencent_quote_metrics
+    except Exception:
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    chunks = [tickers[i : i + 75] for i in range(0, len(tickers), 75)]
+    sem = asyncio.Semaphore(4)
+
+    async def fetch_chunk(chunk: list[str]) -> None:
+        async with sem:
+            try:
+                raw = await get_manager().run_blocking("market", _fetch_tencent_quotes, chunk, 6)
+            except Exception:
+                return
+            for tk, fields in (raw or {}).items():
+                try:
+                    out[tk] = parse_tencent_quote_metrics(fields)
+                except Exception:
+                    continue
+
+    await asyncio.gather(*(fetch_chunk(c) for c in chunks), return_exceptions=True)
+    return out
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == name for p in sig.parameters.values())
+
+
+def _quadrant_and_formula_tags(
+    tr: float | None,
+    vr: float | None,
+    pos_pct60: float | None,
+    vol_above_ma5: bool,
+) -> tuple[str, str]:
+    """Classify (turnover_rate, volume_ratio, 60d_percentile) into 4-quadrant &口诀 labels."""
+    pct = 50.0 if pos_pct60 is None else float(pos_pct60)
+    zone = "low" if pct <= 38 else ("high" if pct >= 68 else "mid")
+    zone_cn = "低位" if zone == "low" else ("高位" if zone == "high" else "中位")
+    if tr is None or vr is None:
+        return f"{zone_cn}{pct:.0f}%分位", ""
+
+    hi_tr = tr >= 5.0
+    hi_vr = vr >= 2.0
+    if hi_tr and hi_vr:
+        act = "主力吸筹" if zone == "low" else ("分歧出货" if zone == "high" else "放量换挡")
+    elif hi_tr and not hi_vr:
+        act = "低调洗盘" if zone == "low" else ("对倒诱多" if zone == "high" else "量比滞后")
+    elif not hi_tr and hi_vr:
+        act = "资金试盘" if zone == "low" else ("承接不足" if zone == "high" else "脉冲试盘")
+    else:
+        act = "缩量筑底" if zone == "low" else ("主力控盘" if zone == "high" else "缩量休整")
+    quad_tag = f"{zone_cn}·{act}"
+
+    fml_tag = ""
+    if vol_above_ma5 and tr > 6.0 and 2.8 <= vr <= 3.8:
+        fml_tag = "严选启动"
+    elif tr > 10.0 and vr > 5.0:
+        fml_tag = "高位离场预警" if zone == "high" else "巨量吸筹"
+    elif 5.0 <= tr <= 10.0 and 3.0 <= vr <= 5.0:
+        fml_tag = "行情加速"
+    elif tr > 5.0 and 2.0 <= vr <= 3.0:
+        fml_tag = "启动信号"
+    elif tr > 5.0 and vr < 2.0:
+        fml_tag = "虚涨诱多"
+    return quad_tag, fml_tag
+
+
 def _coerce_param_values(indicator: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     values: dict[str, Any] = {}
     params = indicator.get("params") or {}
@@ -392,12 +579,60 @@ async def _run_job(
                 queue.put_nowait(row)
             signal_kind = indicator.get("kind") == "signal"
             params = _coerce_param_values(indicator, config.get("params") or {})
-            needs_fund = uses_fundamentals(indicator.get("dsl"))
+            extra_dsl = _build_extra_filter_dsl(config)
+            effective_dsl = (
+                {"and": [indicator.get("dsl"), extra_dsl]}
+                if (signal_kind and extra_dsl is not None)
+                else indicator.get("dsl")
+            )
+            needs_fund = uses_fundamentals(effective_dsl)
+            min_fcap = config.get("min_float_mcap")
+            max_fcap = config.get("max_float_mcap")
+            needs_fcap = (min_fcap is not None and float(min_fcap) > 0) or (
+                max_fcap is not None and float(max_fcap) > 0
+            )
+            min_chg_cfg = config.get("min_change_pct")
+            max_chg_cfg = config.get("max_change_pct")
+            needs_tr = uses_turnover_rate(effective_dsl) or (
+                extra_dsl is not None and uses_turnover_rate(extra_dsl)
+            )
+            needs_vr = uses_vol_ratio(effective_dsl) or (extra_dsl is not None and uses_vol_ratio(extra_dsl))
             trigger_window = int(config.get("trigger_window") or 5)
+            period_cfg = config.get("period", "1d")
             min_turnover = float(config.get("min_turnover") or 0)
-            amount_requirement = "all" if uses_amount(indicator.get("dsl")) else bool(min_turnover)
+            amount_requirement = "all" if uses_amount(effective_dsl) else bool(min_turnover)
             max_keep = max(int(config.get("max_results") or 100) * 4, 400)
             progress_lock = asyncio.Lock()
+            supports_quote_kwarg = _accepts_kwarg(build_df, "include_quote_meta")
+
+            prefetched_quotes: dict[str, dict[str, Any]] = {}
+            if (
+                needs_tr or needs_vr or needs_fcap or min_chg_cfg is not None or max_chg_cfg is not None
+            ) and supports_quote_kwarg:
+                prefetched_quotes = await _prefetch_quote_meta_batch([r["ticker"] for r in rows])
+
+            tr_lo_bound, tr_hi_bound = (None, None)
+            vr_lo_bound, vr_hi_bound = (None, None)
+            if trigger_window == 1 and period_cfg == "1d" and prefetched_quotes:
+                src_for_bounds = effective_dsl if signal_kind else extra_dsl
+                if src_for_bounds is not None:
+                    tr_lo_bound, tr_hi_bound = _extract_turnover_prefilter(src_for_bounds, params)
+                    vr_lo_bound, vr_hi_bound = _extract_vol_ratio_prefilter(src_for_bounds, params)
+
+            has_fast_bounds = any(
+                b is not None
+                for b in (
+                    tr_lo_bound,
+                    tr_hi_bound,
+                    vr_lo_bound,
+                    vr_hi_bound,
+                    min_fcap,
+                    max_fcap,
+                    min_chg_cfg,
+                    max_chg_cfg,
+                )
+            )
+            worker_count = 8 if has_fast_bounds else _MAX_SCAN_WORKERS
 
             async def worker() -> None:
                 while True:
@@ -408,26 +643,155 @@ async def _run_job(
                     except asyncio.QueueEmpty:
                         return
                     try:
+                        q_snap = prefetched_quotes.get(row["ticker"])
+                        if q_snap is not None:
+                            live_fcap = q_snap.get("float_market_cap")
+                            if (
+                                min_fcap is not None
+                                and float(min_fcap) > 0
+                                and live_fcap is not None
+                                and float(live_fcap) < float(min_fcap)
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                max_fcap is not None
+                                and float(max_fcap) > 0
+                                and live_fcap is not None
+                                and float(live_fcap) > float(max_fcap)
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                        if q_snap is not None and trigger_window == 1 and period_cfg == "1d":
+                            live_tr = q_snap.get("turnover_rate")
+                            live_vr = q_snap.get("volume_ratio")
+                            live_amt = q_snap.get("turnover")
+                            live_chg = q_snap.get("change_pct")
+                            if (
+                                min_turnover
+                                and live_amt is not None
+                                and float(live_amt) > 0
+                                and float(live_amt) < min_turnover * 0.85
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                tr_lo_bound is not None
+                                and live_tr is not None
+                                and float(live_tr) < tr_lo_bound * 0.88
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                tr_hi_bound is not None
+                                and live_tr is not None
+                                and float(live_tr) > tr_hi_bound * 1.12
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                vr_lo_bound is not None
+                                and live_vr is not None
+                                and float(live_vr) < vr_lo_bound * 0.78
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                vr_hi_bound is not None
+                                and live_vr is not None
+                                and float(live_vr) > vr_hi_bound * 1.25
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                min_chg_cfg is not None
+                                and live_chg is not None
+                                and float(live_chg) < float(min_chg_cfg) - 1.2
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                max_chg_cfg is not None
+                                and live_chg is not None
+                                and float(live_chg) > float(max_chg_cfg) + 1.2
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+
+                        extra_kwargs: dict[str, Any] = {}
+                        if amount_requirement:
+                            extra_kwargs["require_amount"] = amount_requirement
+                        if (
+                            (needs_tr or needs_fcap)
+                            and supports_quote_kwarg
+                            and not (q_snap and q_snap.get("float_shares"))
+                        ):
+                            extra_kwargs["include_quote_meta"] = True
+
                         # Charts and scans share adjustment, cache and failover contracts.
                         df, fund = await asyncio.wait_for(
                             build_df(
                                 row["ticker"],
-                                config.get("period", "1d"),
+                                period_cfg,
                                 int(config.get("lookback") or 120),
                                 include_fundamentals=needs_fund,
-                                **({"require_amount": amount_requirement} if amount_requirement else {}),
+                                **extra_kwargs,
                             ),
                             timeout=24,
                         )
                         if df is None or len(df) == 0:
                             raise RuntimeError("no kline")
+                        fund = dict(fund or {})
+                        if q_snap:
+                            if q_snap.get("float_shares") and not fund.get("float_shares"):
+                                fund["float_shares"] = q_snap["float_shares"]
+                            if q_snap.get("float_market_cap") and not fund.get("float_market_cap"):
+                                fund["float_market_cap"] = q_snap["float_market_cap"]
+                            if q_snap.get("turnover_rate") is not None and "live_turnover_rate" not in fund:
+                                fund["live_turnover_rate"] = q_snap["turnover_rate"]
+                            if q_snap.get("volume_ratio") is not None and "live_volume_ratio" not in fund:
+                                fund["live_volume_ratio"] = q_snap["volume_ratio"]
+                            if period_cfg == "1d" and (
+                                fund.get("live_turnover_rate") is not None
+                                or fund.get("live_volume_ratio") is not None
+                            ):
+                                fund["apply_live_last_bar"] = True
+
+                        if needs_fcap:
+                            fcap_val = fund.get("float_market_cap")
+                            if fcap_val is None and fund.get("float_shares") and len(df):
+                                fcap_val = float(fund["float_shares"]) * float(df["close"].iloc[-1]) / 1e8
+                            if fcap_val is None or not math.isfinite(float(fcap_val)):
+                                raise MissingData("缺少流通市值数据")
+                            if (
+                                min_fcap is not None
+                                and float(min_fcap) > 0
+                                and float(fcap_val) < float(min_fcap)
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+                            if (
+                                max_fcap is not None
+                                and float(max_fcap) > 0
+                                and float(fcap_val) > float(max_fcap)
+                            ):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
+
                         turnover = float(df["amount"].iloc[-1]) if "amount" in df.columns else float("nan")
+                        if not math.isfinite(turnover) and q_snap and q_snap.get("turnover"):
+                            turnover = float(q_snap["turnover"])
                         if min_turnover and not math.isfinite(turnover):
                             raise MissingData("缺少成交额，无法执行成交额门槛")
                         if min_turnover and turnover < min_turnover:
                             job["excluded"] = job.get("excluded", 0) + 1
                             continue
-                        result = evaluate(indicator["dsl"], df, fund, params)
+                        result = evaluate(effective_dsl, df, fund, params)
+                        if not signal_kind and extra_dsl is not None:
+                            extra_res = evaluate(extra_dsl, df, fund, params)
+                            if extra_res.empty or not bool(extra_res.fillna(False).iloc[-1]):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
                         if result.empty or result.iloc[-1:].isna().any():
                             raise MissingData("指标预热或输入资料不足")
                         job["evaluated"] = job.get("evaluated", 0) + 1
@@ -442,13 +806,76 @@ async def _run_job(
                                 ]
                                 idx = indexes[-1]
                                 days_ago = max(0, len(df) - 1 - idx)
+                                bar_vol = float(df["volume"].iloc[idx])
+                                mav5_slice = df["volume"].iloc[max(0, idx - 4) : idx + 1].astype(float)
+                                mav5_at = float(mav5_slice.mean()) if len(mav5_slice) else 0.0
+                                vol_above_ma5 = mav5_at > 0 and bar_vol > mav5_at
+                                look60_lo = float(
+                                    df["low"].iloc[max(0, idx - 59) : idx + 1].astype(float).min()
+                                )
+                                look60_hi = float(
+                                    df["high"].iloc[max(0, idx - 59) : idx + 1].astype(float).max()
+                                )
+                                bar_close = float(df["close"].iloc[idx])
+                                pos_pct60 = (
+                                    round((bar_close - look60_lo) / (look60_hi - look60_lo) * 100.0, 1)
+                                    if look60_hi > look60_lo
+                                    else 50.0
+                                )
+                                fs_val = fund.get("float_shares")
+                                tr_at = None
+                                if days_ago == 0 and fund.get("live_turnover_rate") is not None:
+                                    tr_at = round(float(fund["live_turnover_rate"]), 2)
+                                elif fs_val and float(fs_val) > 0:
+                                    tr_at = round(bar_vol / float(fs_val) * 100.0, 2)
+                                vr_at = None
+                                if days_ago == 0 and fund.get("live_volume_ratio") is not None:
+                                    vr_at = round(float(fund["live_volume_ratio"]), 2)
+                                elif idx >= 1:
+                                    prior_slice = df["volume"].iloc[max(0, idx - 5) : idx].astype(float)
+                                    p_mean = float(prior_slice.mean()) if len(prior_slice) else 0.0
+                                    if p_mean > 0:
+                                        vr_at = round(bar_vol / p_mean, 2)
+                                quad_tag, fml_tag = _quadrant_and_formula_tags(
+                                    tr_at, vr_at, pos_pct60, vol_above_ma5
+                                )
+                                metric_bits = []
+                                if tr_at is not None:
+                                    metric_bits.append(f"换手 {tr_at:.2f}%")
+                                if vr_at is not None:
+                                    metric_bits.append(f"量比 {vr_at:.2f}")
+                                if vol_above_ma5:
+                                    metric_bits.append("量上5日线")
+                                if quad_tag:
+                                    metric_bits.append(quad_tag)
+                                if fml_tag:
+                                    metric_bits.append(fml_tag)
+                                trig_txt = "最新触发" if days_ago == 0 else f"{days_ago} 根 K 线前触发"
+                                base_label = indicator.get("name", "指标")
+                                if base_label.startswith("量价换手自由筛选"):
+                                    base_label = fml_tag or "量价换手命中"
+                                reason_txt = f"{base_label}：{trig_txt}" + (
+                                    f" · {' · '.join(metric_bits)}" if metric_bits else ""
+                                )
+                                fcap_at = fund.get("float_market_cap")
+                                if fcap_at is None and fs_val and float(fs_val) > 0:
+                                    fcap_at = round(float(fs_val) * float(df["close"].iloc[-1]) / 1e8, 1)
+                                elif fcap_at is not None:
+                                    fcap_at = round(float(fcap_at), 1)
                                 match = {
                                     **row,
                                     "triggered_at": int(df["t"].iloc[idx]),
                                     "price": float(df["close"].iloc[-1]),
                                     "turnover": turnover if math.isfinite(turnover) else None,
+                                    "turnover_rate": tr_at,
+                                    "volume_ratio": vr_at,
+                                    "float_market_cap": fcap_at,
+                                    "vol_above_ma5": vol_above_ma5,
+                                    "pos_pct60": pos_pct60,
+                                    "quadrant_tag": quad_tag,
+                                    "formula_tag": fml_tag,
                                     "days_ago": days_ago,
-                                    "reason": f"{indicator.get('name', '指标')}：{days_ago} 根 K 线内触发",
+                                    "reason": reason_txt,
                                 }
                         else:
                             clean = result.dropna()
@@ -486,7 +913,7 @@ async def _run_job(
 
             async def run_workers(_lease):
                 # Keep all workers owned by the scanner through completion/cancel.
-                workers = [asyncio.create_task(worker()) for _ in range(min(_MAX_SCAN_WORKERS, len(rows)))]
+                workers = [asyncio.create_task(worker()) for _ in range(min(worker_count, len(rows)))]
                 return await asyncio.gather(*workers, return_exceptions=True)
 
             batch = get_manager().start("request", run_workers)

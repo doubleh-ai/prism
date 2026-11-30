@@ -257,7 +257,7 @@ def test_top_level_shell_chrome_and_option_c_brand_contract():
 
     assert 'class="sidebar-foot"' not in app_html
     for html in (app_html, futures_html):
-        assert "favicon.svg?v=185" in html
+        assert "favicon.svg?v=193" in html
         assert "radarTopbarPill" in html
         assert "topbar-account-btn" in html
         assert 'id="versionTag"' in html
