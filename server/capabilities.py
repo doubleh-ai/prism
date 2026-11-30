@@ -1295,10 +1295,33 @@ async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dic
                     for r in rows
                     if not (r["source"] == "builtin" and r["name"] in indicators._QUANT_PRO_BUILTIN_NAMES)
                 ]
+            compact_items = []
+            for r in rows:
+                d = indicators._row_to_dict(r)
+                plan = d.get("plan") if isinstance(d.get("plan"), dict) else {}
+                compact_items.append(
+                    {
+                        "id": d["id"],
+                        "username": d["username"],
+                        "name": d["name"],
+                        "description": d["description"],
+                        "source": d["source"],
+                        "kind": d["kind"],
+                        "dsl": d["dsl"],
+                        "params": indicators._param_values(d.get("params")),
+                        "plan": {
+                            k: plan[k]
+                            for k in ("universe", "period", "lookback", "trigger_window")
+                            if k in plan
+                        },
+                        "created_at": d["created_at"],
+                        "updated_at": d["updated_at"],
+                    }
+                )
             return (
-                {"indicators": [indicators._row_to_dict(r) for r in rows]},
+                {"indicators": compact_items},
                 target,
-                f"取得 {len(rows)} 个指标",
+                f"取得 {len(compact_items)} 个指标",
             )
         if name == "scan_status":
             scanner.reconcile_jobs(user)

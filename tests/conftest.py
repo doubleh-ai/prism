@@ -29,6 +29,18 @@ def temp_data_dir(monkeypatch):
                 for key, value in server.config.MODELS.items()
             },
         )
+        monkeypatch.setattr(server.config, "DEFAULT_MODEL", "minimax-m3")
+        for key_attr in (
+            "DEEPSEEK_API_KEY",
+            "MINIMAX_API_KEY",
+            "MINIMAX_CN_API_KEY",
+            "KIMI_API_KEY",
+            "GLM_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+        ):
+            monkeypatch.setattr(server.config, key_attr, "")
         server.config.DATA_DIR = Path(td)
         server.config.DATA_DIR.mkdir(parents=True, exist_ok=True)
         # Reset DB_PATH

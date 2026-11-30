@@ -336,6 +336,9 @@ def _env_key_for_slot(slot_meta: dict[str, Any]) -> str:
 
 
 _DYNAMIC_GEMINI_MODEL_IDS: set[str] = set()
+_STATIC_GEMINI_MODEL_IDS: frozenset[str] = frozenset(
+    next((m["models"] for m in PROVIDER_SLOTS_META if m["slot"] == "gemini"), ())
+)
 
 
 def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
@@ -351,11 +354,7 @@ def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
                 if row["api_key"]:
                     radar_key = str(row["api_key"]).strip()
                 sel_m = str(row["model"] or "").strip()
-                if (
-                    sel_m
-                    and sel_m.startswith("gemini-")
-                    and (sel_m not in config.MODELS or sel_m in _DYNAMIC_GEMINI_MODEL_IDS)
-                ):
+                if sel_m and sel_m.startswith("gemini-") and sel_m not in _STATIC_GEMINI_MODEL_IDS:
                     discovered[sel_m] = {
                         "id": sel_m,
                         "display_name": sel_m,
@@ -858,7 +857,9 @@ def compute_prism_spend_summary() -> dict[str, Any]:
     month_stats["cost_cny"] = round(month_stats["cost_usd"] * USD_TO_CNY, 4)
 
     slot_by_model: dict[str, dict[str, Any]] = {}
+    slot_by_id: dict[str, dict[str, Any]] = {}
     for ps in provider_slots:
+        slot_by_id[str(ps.get("slot") or "")] = ps
         for pm in ps.get("models") or []:
             slot_by_model[str(pm)] = ps
 
@@ -871,7 +872,11 @@ def compute_prism_spend_summary() -> dict[str, Any]:
         st = configuration_status(mcfg)
         rc = MODEL_RATE_CARD.get(mid, {})
         m_use = by_model_month.get(mid, {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0})
-        ps = slot_by_model.get(mid, {})
+        ps = slot_by_model.get(mid) or (
+            slot_by_id.get("gemini", {})
+            if mid.startswith("gemini-") or mcfg.get("protocol") == "gemini_generate_content"
+            else {}
+        )
         slot_id = str(ps.get("slot") or "")
         probe_slot_key = "minimax_global" if slot_id == "minimax" else slot_id
         p_info = probes_map.get(probe_slot_key) or {}
