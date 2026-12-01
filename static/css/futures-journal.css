@@ -6,10 +6,11 @@
 .journal-custom-lookup summary { color:var(--muted); font-size:.8125rem; cursor:pointer; }
 .journal-study label, .journal-study-meta { color:var(--muted); font-size:.875rem; }
 .journal-study form { margin-top:12px; }
-.journal-study input, .journal-study select, .journal-study button { font:inherit; color:var(--text); }
-.journal-study input, .journal-study select { padding:7px 10px; border:1px solid var(--line); border-radius:6px; background:var(--surface); min-width:0; max-width:100%; }
+.journal-study input, .journal-study select, .journal-study button { font:inherit; color:var(--text); box-sizing:border-box; }
+.journal-study input, .journal-study select { height:32px; padding:0 10px; border:1px solid var(--line); border-radius:6px; background-color:var(--surface); min-width:0; max-width:100%; }
+.journal-study select { padding-right:28px; line-height:30px; }
 .journal-study input { flex:1 1 190px; }
-.journal-study button { background:var(--soft); border:1px solid var(--line); padding:7px 12px; border-radius:6px; cursor:pointer; }
+.journal-study button { height:32px; display:inline-flex; align-items:center; justify-content:center; background:var(--soft); border:1px solid var(--line); padding:0 12px; border-radius:6px; cursor:pointer; }
 .journal-study button:disabled { cursor:default; opacity:.6; }
 .journal-study #journal-submit, .journal-study .journal-study-primary { background:var(--accent); color:var(--on-accent); border-color:var(--accent); }
 .journal-study-presets { margin-top:6px; }

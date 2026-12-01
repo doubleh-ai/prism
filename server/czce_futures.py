@@ -8,6 +8,7 @@ reports. Member positions are not read by this adapter.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from datetime import date
 
@@ -26,11 +27,15 @@ BASE = "https://www.czce.com.cn"
 PRODUCTS = {
     "MA": "甲醇",
     "CF": "棉花",
+    "CY": "棉纱",
     "SR": "白糖",
     "FG": "玻璃",
     "TA": "精对苯二甲酸",
+    "PX": "对二甲苯",
+    "PR": "瓶片",
     "RM": "菜籽粕",
     "OI": "菜籽油",
+    "RS": "油菜籽",
     "PF": "涤纶短纤",
     "AP": "苹果",
     "CJ": "红枣",
@@ -38,15 +43,21 @@ PRODUCTS = {
     "SA": "纯碱",
     "SH": "烧碱",
     "UR": "尿素",
+    "SF": "硅铁",
+    "SM": "锰硅",
 }
 PRICE_UNITS = {
     "MA": "元/吨",
     "CF": "元/吨",
+    "CY": "元/吨",
     "SR": "元/吨",
     "FG": "元/吨",
     "TA": "元/吨",
+    "PX": "元/吨",
+    "PR": "元/吨",
     "RM": "元/吨",
     "OI": "元/吨",
+    "RS": "元/吨",
     "PF": "元/吨",
     "AP": "元/吨",
     "CJ": "元/吨",
@@ -54,6 +65,8 @@ PRICE_UNITS = {
     "SA": "元/吨",
     "SH": "元/吨（折百）",
     "UR": "元/吨",
+    "SF": "元/吨",
+    "SM": "元/吨",
 }
 TITLE = "郑州商品交易所期货每日行情表"
 HEADER = [
@@ -174,3 +187,137 @@ async def read_daily(client, symbol, day, deadline):
         return parse_daily(raw, symbol, day)
     except errors as error:
         return _unavailable_daily(day, url, source_failure(error))
+
+
+_HOLDING_CACHE: dict[str, tuple[float, bytes]] = {}
+
+
+def holding_url(day: date) -> str:
+    return f"{BASE}/cn/DFSStaticFiles/Future/{day:%Y}/{day:%Y%m%d}/FutureDataHolding.txt"
+
+
+def parse_holdings(raw: bytes, symbol: str, day: date) -> dict:
+    """Parse CZCE official FutureDataHolding.txt for one variety's member rankings."""
+    import hashlib
+
+    text = _decode(raw)
+    lines = text.splitlines()
+    if not lines or f"{day:%Y-%m-%d}" not in lines[0]:
+        raise ValueError("CZCE holding report date")
+
+    blocks: list[tuple[str, int, list[list[str]]]] = []
+    i = 0
+    sym_upper = symbol.strip().upper()
+    prod_header_re = re.compile(rf"^品种：.*?(?<![A-Z]){re.escape(sym_upper)}\s+日期：{day:%Y-%m-%d}")
+    contract_header_re = re.compile(rf"^合约：({re.escape(sym_upper)}\d{{3,4}})\s+日期：{day:%Y-%m-%d}")
+
+    while i < len(lines):
+        sline = lines[i].strip()
+        m_con = contract_header_re.match(sline)
+        m_prd = prod_header_re.match(sline) if m_con is None else None
+        if m_con or m_prd:
+            label = m_con.group(1).lower() if m_con else f"{sym_upper}全合约"
+            is_contract = 1 if m_con else 0
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("名次"):
+                i += 1
+            i += 1  # skip header line
+            rows: list[list[str]] = []
+            while i < len(lines):
+                rline = lines[i].strip()
+                if not rline or rline.startswith(("合计", "品种：", "合约：")):
+                    break
+                cells = [c.strip() for c in lines[i].split("|")]
+                if len(cells) >= 10 and cells[0].isdigit():
+                    rows.append(cells[:10])
+                i += 1
+            if rows:
+                blocks.append((label, is_contract, rows))
+            continue
+        i += 1
+
+    if not blocks:
+        return {
+            "status": "not_reported",
+            "data_as_of": day.isoformat(),
+            "source_url": holding_url(day),
+            "contract": sym_upper.lower(),
+        }
+
+    def _block_score(b: tuple[str, int, list[list[str]]]) -> tuple[int, int]:
+        _, is_con, brows = b
+        total_oi = 0
+        for cells in brows:
+            for idx in (5, 8):
+                if cells[idx] and cells[idx] != "-":
+                    with contextlib.suppress(ValueError):
+                        total_oi += _grouped_number(cells[idx], integer=True)
+        return (is_con, total_oi)
+
+    chosen_label, _, chosen_rows = max(blocks, key=_block_score)
+    sides = {}
+    for col_start, side_key in ((1, "volume"), (4, "long"), (7, "short")):
+        members = []
+        for cells in chosen_rows:
+            rank = int(cells[0])
+            m_name = cells[col_start]
+            q_str = cells[col_start + 1]
+            c_str = cells[col_start + 2]
+            if not m_name or m_name == "-" or not q_str or q_str == "-":
+                continue
+            qty = _grouped_number(q_str, integer=True)
+            chg = _grouped_number(c_str, signed=True, integer=True) if c_str and c_str != "-" else 0
+            members.append({"rank": rank, "member": m_name, "quantity": qty, "change": chg})
+        sides[side_key] = {
+            "status": "collected" if members else "not_reported",
+            "ranked_members": len(members),
+            "quantity_sum": sum(m["quantity"] for m in members) if members else None,
+            "change_sum": sum(m["change"] for m in members) if members else None,
+            "members": members,
+        }
+
+    return {
+        "status": "collected" if any(s["ranked_members"] for s in sides.values()) else "not_reported",
+        "data_as_of": day.isoformat(),
+        "source_url": holding_url(day),
+        "contract": chosen_label,
+        "body_sha256": hashlib.sha256(raw).hexdigest(),
+        "sides": sides,
+        "notice": "郑州商品交易所公开期货持仓排名表快照；三列分别统计当日成交、持买、持卖前20名会员手数及增减，三列会员集合不同，不代表单一投资者净资金方向。",
+    }
+
+
+async def read_holdings(symbol: str, today: date) -> dict:
+    """Fetch and cache the newest CZCE FutureDataHolding.txt within a 7-day lookback."""
+    import asyncio
+    import time
+    from datetime import timedelta
+
+    from . import public_network
+
+    errors = (httpx.HTTPError, ValueError, TypeError, KeyError, OverflowError, TimeoutError, RecursionError)
+    now_mono = time.monotonic()
+    loop = asyncio.get_running_loop()
+
+    async with public_network.async_client(timeout=8) as client:
+        for delta in range(8):
+            day = today - timedelta(days=delta)
+            if day.weekday() >= 5:
+                continue
+            key = day.isoformat()
+            cached = _HOLDING_CACHE.get(key)
+            raw = cached[1] if cached and (now_mono - cached[0]) < 600 else None
+            if raw is None:
+                url = holding_url(day)
+                try:
+                    raw = await _fetch(client, url, loop.time() + 6.0)
+                    _HOLDING_CACHE[key] = (now_mono, raw)
+                except errors:
+                    continue
+            try:
+                parsed = parse_holdings(raw, symbol, day)
+                if parsed.get("status") == "collected":
+                    return parsed
+            except errors:
+                continue
+    return {"status": "unavailable", "error_code": "rankings_unavailable"}

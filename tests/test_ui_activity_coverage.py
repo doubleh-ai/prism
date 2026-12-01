@@ -5,7 +5,7 @@ import json
 import pytest
 
 
-@pytest.mark.parametrize("feature", ["futures", "preferences"])
+@pytest.mark.parametrize("feature", ["futures", "lhb", "preferences"])
 async def test_page_open_is_recorded_and_visible_in_admin_overview(
     client, auth_cookies, ops_headers, monkeypatch, feature
 ):
@@ -43,7 +43,7 @@ async def test_page_open_is_recorded_and_visible_in_admin_overview(
     assert any(item["feature"] == feature and item["events"] >= 1 for item in overview.json()["features"])
 
 
-@pytest.mark.parametrize("feature", ["futures", "preferences"])
+@pytest.mark.parametrize("feature", ["futures", "lhb", "preferences"])
 @pytest.mark.parametrize("action", ["risk_passed", "research_complete"])
 async def test_page_tracking_does_not_accept_fabricated_business_success(
     client, auth_cookies, feature, action
@@ -59,19 +59,29 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
 
     from server.activity import classify_activity
 
-    def _req(method: str, path: str, query: str = "") -> Request:
+    def _req(
+        method: str, path: str, query: str = "", headers: list[tuple[bytes, bytes]] | None = None
+    ) -> Request:
         return Request(
             {
                 "type": "http",
                 "method": method,
                 "path": path,
                 "query_string": query.encode("utf-8"),
-                "headers": [],
+                "headers": headers or [],
             }
         )
 
     assert classify_activity(_req("POST", "/api/agent/chat/stream")).feature == "copilot"
     assert classify_activity(_req("GET", "/api/radar/feed")).feature == "radar"
+    # Background timer / boot polls (GET/HEAD with bg=1 or X-Prism-Background: 1) are suppressed,
+    # whereas explicit user opens and all state-mutating methods remain audited.
+    assert classify_activity(_req("GET", "/api/radar/feed", "limit=50&tier=all&bg=1")) is None
+    assert classify_activity(_req("GET", "/api/quotes", "tickers=600519&bg=1")) is None
+    assert classify_activity(_req("GET", "/api/indicators/scan-jobs/j1", "bg=1")) is None
+    assert classify_activity(_req("GET", "/api/radar/feed", "", [(b"x-prism-background", b"1")])) is None
+    assert classify_activity(_req("POST", "/api/radar/refresh", "bg=1")).action == "refresh"
+    assert classify_activity(_req("PUT", "/api/private-agent/state", "bg=1")).feature == "private_agent"
     assert classify_activity(_req("POST", "/api/intel")).feature == "intel"
     assert classify_activity(_req("GET", "/api/intel/wechat-config")).action == "open_wechat_config"
     assert classify_activity(_req("POST", "/api/intel/ingest/wecom")).action == "ingest_wecom"
@@ -85,6 +95,8 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     assert classify_activity(_req("GET", "/api/admin/users")) is None
     assert classify_activity(_req("PUT", "/api/private-agent/state")).feature == "private_agent"
     assert classify_activity(_req("GET", "/api/futures/overview", "symbol=RB")).feature == "futures"
+    assert classify_activity(_req("GET", "/api/lhb/ashare")).feature == "lhb"
+    assert classify_activity(_req("GET", "/api/lhb/futures")).feature == "lhb"
     assert classify_activity(_req("PUT", "/api/user/model-preference")).feature == "model"
     deep_act = classify_activity(_req("POST", "/api/industry/stock-radar/000977/deep-mine"))
     assert deep_act is not None and deep_act.feature == "industry" and deep_act.action == "deep_mine"
@@ -172,7 +184,7 @@ async def test_admin_futures_ops_reads_real_series_and_sqlite_tables(client, ops
     resp = await client.get("/api/admin/futures-ops", headers=ops_headers)
     assert resp.status_code == 200
     fo = resp.json()
-    assert fo["universe_size"] == 46
+    assert fo["universe_size"] == 80
     assert fo["bars_symbols"] == 2
     assert fo["latest_bar_date"] == "2026-11-27"
     assert fo["spot_symbols"] == 2
@@ -183,3 +195,27 @@ async def test_admin_futures_ops_reads_real_series_and_sqlite_tables(client, ops
     assert isinstance(fo["auto_interpretations"]["latest_updated_at"], int)
     assert fo["journal_tracking"]["total"] >= 1
     assert fo["journal_tracking"]["pending"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_background_poll_does_not_spam_activity_log_or_dau(client, auth_cookies):
+    from server.database import get_db
+
+    with get_db() as db:
+        before = db.execute("SELECT COUNT(*) AS c FROM activity_events WHERE feature='radar'").fetchone()["c"]
+
+    r_bg = await client.get("/api/radar/feed?limit=50&tier=all&bg=1", cookies=auth_cookies)
+    assert r_bg.status_code == 200
+    with get_db() as db:
+        after_bg = db.execute("SELECT COUNT(*) AS c FROM activity_events WHERE feature='radar'").fetchone()[
+            "c"
+        ]
+    assert after_bg == before
+
+    r_fg = await client.get("/api/radar/feed?limit=50&tier=all", cookies=auth_cookies)
+    assert r_fg.status_code == 200
+    with get_db() as db:
+        after_fg = db.execute("SELECT COUNT(*) AS c FROM activity_events WHERE feature='radar'").fetchone()[
+            "c"
+        ]
+    assert after_fg == before + 1

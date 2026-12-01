@@ -42,6 +42,79 @@
     el._t = setTimeout(function () { el.classList.remove('show'); }, 3400);
   }
 
+  /* ── Live new-event alerts: fade toast (T0/T1) + opt-in browser notification (T0) ── */
+  var NOTIFY_KEY = 'prism-radar-notify';
+
+  function notifyEnabled() {
+    try {
+      return typeof Notification !== 'undefined' && Notification.permission === 'granted' &&
+        localStorage.getItem(NOTIFY_KEY) === '1';
+    } catch (e) { return false; }
+  }
+
+  function showLiveToast(ev) {
+    if (typeof document === 'undefined' || !document.body) return;
+    var wrap = document.getElementById('radarLiveToasts');
+    if (!wrap) {
+      wrap = document.createElement('div');
+      wrap.id = 'radarLiveToasts';
+      wrap.className = 'radar-live-toasts';
+      wrap.setAttribute('aria-live', 'polite');
+      document.body.appendChild(wrap);
+    }
+    while (wrap.children.length >= 3) wrap.removeChild(wrap.firstChild);
+    var card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'radar-live-toast tier-' + String(ev.tier || 'T2').toLowerCase();
+    card.innerHTML = '<span class="radar-live-toast__tier">' + esc(ev.tier === 'T0' ? 'T0 突发' : '新风向') + '</span>' +
+      '<span class="radar-live-toast__title">' + esc(ev.title || '') + '</span>' +
+      '<span class="radar-live-toast__meta">' + esc((ev.source || '') + (ev.theme ? ' · ' + ev.theme : '')) + '</span>';
+    card.addEventListener('click', function () {
+      state.selectedId = ev.id || '';
+      card.remove();
+      window.PrismRadar.openWorkspace();
+    });
+    wrap.appendChild(card);
+    requestAnimationFrame(function () { card.classList.add('show'); });
+    setTimeout(function () {
+      card.classList.remove('show');
+      setTimeout(function () { if (card.parentNode) card.remove(); }, 400);
+    }, ev.tier === 'T0' ? 9000 : 6000);
+  }
+
+  function showBrowserNotification(ev) {
+    if (!notifyEnabled()) return;
+    try {
+      var n = new Notification('Prism 风向 · T0 突发', {
+        body: String(ev.title || '').slice(0, 120),
+        tag: 'prism-radar-' + (ev.id || ''),
+        icon: '/static/favicon.svg',
+      });
+      n.onclick = function () {
+        try { window.focus(); } catch (e) {}
+        state.selectedId = ev.id || '';
+        window.PrismRadar.openWorkspace();
+        n.close();
+      };
+    } catch (e) {}
+  }
+
+  function announceNewEvents(feed) {
+    var events = (feed && Array.isArray(feed.events)) ? feed.events : [];
+    var ids = {};
+    events.forEach(function (ev) { if (ev && ev.id) ids[ev.id] = true; });
+    if (!state.seenIds) { state.seenIds = ids; return; }
+    var fresh = events.filter(function (ev) {
+      return ev && ev.id && !state.seenIds[ev.id] && (ev.tier === 'T0' || ev.tier === 'T1');
+    });
+    state.seenIds = ids;
+    fresh.slice(0, 3).reverse().forEach(function (ev) {
+      var backgrounded = document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus());
+      if (!document.hidden) showLiveToast(ev);
+      if (ev.tier === 'T0' && backgrounded) showBrowserNotification(ev);
+    });
+  }
+
   function api(url, opts) {
     opts = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, opts || {});
     var headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, opts.headers || {});
@@ -337,6 +410,9 @@
           '<div class="radar-side-card__meta">6 路中英一手源并行 · ' + esc(cadence) + 's 轮询</div>' +
           '<div class="radar-side-card__actions">' +
             '<button type="button" class="market-secondary-btn" id="radarSideRefreshBtn" onclick="window.PrismRadar.refreshNow()">↻ 立即巡检</button>' +
+            '<button type="button" class="market-secondary-btn radar-notify-btn' + (notifyEnabled() ? ' is-on' : '') + '" id="radarNotifyBtn" ' +
+              'title="开启后：页面在后台或最小化时，T0 突发也会弹出系统浏览器通知（后台每 60 秒检查一次）" ' +
+              'onclick="window.PrismRadar.toggleBrowserNotify()">' + (notifyEnabled() ? 'T0 提醒已开启' : '开启 T0 浏览器提醒') + '</button>' +
           '</div>' +
         '</div>' +
         '<div class="radar-side-section-lbl">级别与地域筛选</div>' +
@@ -492,15 +568,51 @@
       var params = new URLSearchParams(window.location.search);
       var linkedRadar = params.get('radar');
       if (linkedRadar) state.selectedId = linkedRadar;
-      this.fetchFeed();
-      state.pollTimer = setInterval(function () { window.PrismRadar.fetchFeed(); }, 30000);
+      if (!document.hidden) {
+        this.fetchFeed({ bg: true });
+      }
+      state.pollTimer = setInterval(function () {
+        // Hidden tabs pause entirely unless the user opted into T0 browser notifications (then 60s cadence).
+        if (document.hidden) {
+          if (!notifyEnabled() || Date.now() - (state.lastFetchAt || 0) < 58000) return;
+        }
+        window.PrismRadar.fetchFeed({ bg: true });
+      }, 30000);
+      if (!state.visibilityBound && typeof document.addEventListener === 'function') {
+        state.visibilityBound = true;
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden && Date.now() - (state.lastFetchAt || 0) >= 3000) {
+            window.PrismRadar.fetchFeed({ bg: true });
+          }
+        });
+      }
     },
 
     renderWorkspace: async function () {
       renderWorkspaceView();
-      if (!state.feed) {
-        await this.fetchFeed();
+      await this.fetchFeed({ bg: false });
+      renderWorkspaceView();
+    },
+
+    toggleBrowserNotify: async function () {
+      if (typeof Notification === 'undefined') {
+        toast('当前浏览器不支持系统通知');
+        return;
       }
+      try {
+        if (notifyEnabled()) {
+          localStorage.setItem(NOTIFY_KEY, '0');
+          toast('已关闭 T0 浏览器提醒');
+        } else {
+          var perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+          if (perm !== 'granted') {
+            toast('浏览器未授予通知权限，可在地址栏左侧站点设置中开启');
+            return;
+          }
+          localStorage.setItem(NOTIFY_KEY, '1');
+          toast('已开启：T0 突发将在后台弹出系统通知');
+        }
+      } catch (e) {}
       renderWorkspaceView();
     },
 
@@ -521,6 +633,10 @@
     openTapeTarget: function (kind, code) {
       if (!code) return;
       this.closeDrawer();
+      if (kind === 'global_futures') {
+        window.location.href = '/futures?global=' + encodeURIComponent(code);
+        return;
+      }
       if (kind === 'futures') {
         window.location.href = '/futures?symbol=' + encodeURIComponent(code);
         return;
@@ -541,11 +657,14 @@
       renderWorkspaceView();
     },
 
-    fetchFeed: async function () {
+    fetchFeed: async function (opts) {
+      var isBg = !!(opts && opts.bg);
       try {
-        var r = await api('/api/radar/feed?limit=50&tier=all');
+        var r = await api('/api/radar/feed?limit=50&tier=all' + (isBg ? '&bg=1' : ''));
         if (!r.ok) return;
+        state.lastFetchAt = Date.now();
         state.feed = await r.json();
+        announceNewEvents(state.feed);
         updateTopbarPill(state.feed);
         var dlg = document.getElementById('radarDrawerDialog');
         if (dlg && dlg.open) renderFeedList();
@@ -607,7 +726,7 @@
           toast(data.detail || '全球溯源暂不可用');
           return;
         }
-        await this.fetchFeed();
+        await this.fetchFeed({ bg: true });
         toast('已完成全球检索求证与剧本更新');
       } catch (e) {
         toast('全球溯源请求异常');
@@ -621,7 +740,7 @@
       var dlg = document.getElementById('radarDrawerDialog');
       if (dlg && !dlg.open) dlg.showModal();
       renderFeedList();
-      await this.fetchFeed();
+      await this.fetchFeed({ bg: false });
       renderFeedList();
     },
 
@@ -912,7 +1031,43 @@
     '信号回溯': { t: '信号回溯窗口（近N根K线内触发）', d: '填 1 代表“只抓最新一根 K 线（今日）刚刚触发”的标的；填 3~5 代表最近 3~5 个交易日内出过信号都纳入结果，避免漏掉刚启动回踩的股票。' },
     '信号回溯（根K线）': { t: '信号回溯窗口（近N根K线内触发）', d: '填 1 代表“只抓最新一根 K 线（今日）刚刚触发”的标的；填 3~5 代表最近 3~5 个交易日内出过信号都纳入结果。' },
     '最低成交额（万元）': { t: '最低日成交额流动性门槛', d: '10000 万元 = 1 亿元。设置成交额底线可一键剔除全天仅几百万成交、买卖冲击成本极高的冷门“僵尸股”。' },
-    '流通市值（亿元）': { t: 'A股可流通市值规模', d: '在二级市场可自由买卖的股票总市值。30~300 亿兼具弹性与承接力；微盘次新股天然换手虚高，千亿大盘股换手 >3% 即算显著放量。' }
+    '流通市值（亿元）': { t: 'A股可流通市值规模', d: '在二级市场可自由买卖的股票总市值。30~300 亿兼具弹性与承接力；微盘次新股天然换手虚高，千亿大盘股换手 >3% 即算显著放量。' },
+    '换手': { t: '换手率（当日筹码流转比例）', d: '当日成交股数占流通总股本的百分比。5%~15% 代表资金活跃承接良好；若高位换手 >30% 需防多空剧烈分歧派发。' },
+    '龙虎榜净额': { t: '龙虎榜前五席位净额（买五 − 卖五）', d: '交易所公开披露的买方前五席位合计买入额减去卖方前五席位合计卖出额（注意仅统计前五头部席位，不等于全市场所有散户净额）。' },
+    '全榜资金净额': { t: '全市场当日龙虎榜合计净额', d: '汇总当日沪深京所有上榜股票的前五席位净买卖差额：正值越大说明主力席位做多意愿越强，负值说明头部席位整体兑现净卖出。' },
+    '上榜异动家数': { t: '交易所法定异动披露家数', d: '当日因涨跌幅偏离值≥7%（双创≥15%/20%）、换手率≥20% 或振幅异常达到沪深北交易所法定标准的公开披露股票总数。' },
+    '机构抢筹榜首': { t: '机构专用席位净买入第一名', d: '当日全市场获得『机构专用』席位合计净买入金额最大的标的，往往反映公募/险资/专户的集中配置关注。' },
+    '机构动向': { t: '机构专用席位净买卖动向', d: '统计该股买五与卖五中『机构专用』交易单元的合计净额：红标代表机构净买入抢筹，绿标代表机构逢高净卖出兑现。' },
+    '机构专用': { t: '机构专用交易单元', d: '公募基金、保险资管、社保、券商资管及专户使用的专用席位。多家机构同台净买入通常代表基本面或中期逻辑获得机构认可。' },
+    '北向资金': { t: '沪股通 / 深股通专用席位', d: '借道香港联交所买卖 A 股的海外机构与量化资金席位。北向席位常同时现身买榜与卖榜做日内价差，重点看右侧净买卖差额。' },
+    '深股通专用': { t: '深股通北向资金席位', d: '通过港交所买卖深市主板与创业板股票的境外机构及量化交易汇总席位，需结合买入与卖出双向金额看净流向。' },
+    '沪股通专用': { t: '沪股通北向资金席位', d: '通过港交所买卖沪市主板与科创板股票的境外机构及量化交易汇总席位，需结合买入与卖出双向金额看净流向。' },
+    '知名游资': { t: '市场活跃一线游资营业部', d: '市场上资金体量大、经常主导连板龙头与题材点火的知名券商营业部席位，爆发力强但次日冲高兑现也快。' },
+    '散户/T0集中营': { t: '拉萨散户与量化做 T 集中席位', d: '如东方财富拉萨团结路/东环路等互联网券商全国散户集中托管席位。若买榜前五扎堆出现 3 家以上且无机构加持，常提示筹码趋于分散。' },
+    '双创弹性': { t: '创业板(300) + 科创板(688) 20cm 标的', d: '一键筛选日涨跌幅限制为 ±20% 的创业板与科创板上榜股票，资金博弈弹性大，买点需配合 ±2% 价格笼子风控。' },
+    '多空持仓比（前20）': { t: '期货前 20 会员多空总持仓比', d: '交易所盘后公布的前 20 名期货公司会员多单总手数 ÷ 空单总手数。>1 代表头部席位多单总量占优，<1 代表空单（常含产业套保空单）体量更大。' },
+    '前20多头合计': { t: '前 20 大会员多单持仓总手数', d: '该主力合约持有多单最多的前 20 家期货公司席位合计手数及较上一交易日增减变化。' },
+    '前20空头合计': { t: '前 20 大会员空单持仓总手数', d: '该主力合约持有空单最多的前 20 家期货公司席位合计手数（国内商品空头常包含矿山/钢厂/贸易商实物套期保值头寸）。' },
+    '多空净持仓差': { t: '前 20 会员净持仓（多单 − 空单）', d: '前 20 名多头总持仓减去空头总持仓的净手数，重点观察其日环比是“净多增加”还是“净空加深”。' },
+    '产业链利润/比价极值': { t: '跨品种盘面加工利润与比价极值', d: '用上下游关联期货收盘价按工业单耗公式实时复算的盘面毛利（如螺矿煤差、PTA加工费、MTO利润）。触及近 5 年极端分位时往往引发工厂减产或复产拐点。' },
+    '连续序列换月跳空提醒': { t: '主力合约换月价差跳空提示', d: '当主力资金从旧交割月移仓到新交割月时，因远近月合约本身存在升贴水价差而产生的K线跳空，并非当日基本面暴涨暴跌，看均线时需注意甄别。' },
+    '卖方主流共识': { t: '卖方研究所主流基本面共识', d: '提炼期货公司与券商大宗研究所近 30 日研报中的供需平衡表、港口/社会库存、开工率及边际成本支撑逻辑。' },
+    '买方预期差与抢跑体检': { t: '买方交易台预期差与拥挤度体检', d: '站在一线私募/自营买方视角追问：当前基本面利好或利空是否已被高/低历史分位提前计价（抢跑）？是否存在高贴水安全垫或拥挤踩踏风险？' },
+    '进口平价': { t: '外盘折算人民币进口理论成本', d: '按实时离岸汇率（USD/CNH）、重量单位换算与税费口径将海外期货美元价折算为国内人民币口径：内盘高于平价代表进口窗口打开，低于平价代表进口倒挂。' },
+    '沪伦比值': { t: '沪伦比值（上期所人民币价 ÷ LME美元价）', d: '有色金属内外盘强弱核心标尺：比值走高代表“内强外弱”（利好进口盈利），比值走低代表“外强内弱”（出口窗口或内外反套占优）。' },
+    '现货深度升水': { t: '现货深度升水（期货大幅贴水）', d: '现货价格显著高于期货主力价格（基差 > 0 且幅度较深），通常说明当下现货偏紧或市场对远期悲观；临近交割期货向下空间受现货支撑较强。' },
+    '现货升水': { t: '现货升水（期货贴水）', d: '现货价格高于期货价格（基差 > 0），买期货相当于打折买远期现货，多头具备一定贴水修复安全垫。' },
+    '期现平水': { t: '期现平水（基差接近 0）', d: '现货价格与期货主力合约价格基本持平，盘面既无明显升水透支也无明显贴水保护，后续主要由供需边际驱动。' },
+    '期货深度升水': { t: '期货深度升水（现货大幅贴水）', d: '期货价格显著高于现货价格（基差明显为负），反映盘面高度乐观计价或高持仓成本，无套保盘常逢高锁定卖出交割利润。' },
+    '折合实物量': { t: '注册仓单折算实物吨位', d: '郑商所等品种官方按“张”披露仓单（如棉花 1 张≈42吨、PTA 1 张=5吨、白糖 1 张=10吨），系统自动乘以交割单位换算为直观的实物吨数。' },
+    '均线系统 (MA5/10/20/60)': { t: '短中长期均线排列诊断', d: 'MA5/10 反映短线成本，MA20 为月度生命线，MA60 为季度牛熊分水岭：短上长下且向上发散为多头排列，反之为空头压制。' },
+    'MACD 趋势动能 (12,26,9)': { t: 'MACD 趋势与红绿柱动量', d: 'DIF 上穿 DEA 为金叉（红柱代表多头推升动能），下穿为死叉（绿柱代表空头宣泄）；零轴上方金叉属于顺势主升信号。' },
+    'KDJ 随机摆动 (9,3,3)': { t: 'KDJ 短线超买超卖灵敏度', d: 'K/D > 80（或 J > 100）进入短线超买过热区，K/D < 20（或 J < 0）进入超卖区；单边强趋势中会出现钝化，最适合震荡市抓拐点。' },
+    'BOLL 布林通道 (20,2)': { t: 'BOLL 波动率通道与带宽收口', d: '上轨为短线压力、下轨为支撑、中轨为 20 日均线。当带宽（Bandwidth）极度收窄时代表多空蓄势收敛，往往预示即将选择方向大变盘。' },
+    'RSI 强弱 & ATR 波幅风控': { t: 'RSI14 强弱 × ATR14 波幅 × ADX 趋势度', d: 'RSI14 衡量多空力道（>50偏强）；ATR14（14日平均真实波幅）直接给出每日正常波动点数，实盘常以 1.5~2 倍 ATR 设止损避免被正常洗盘扫出；ADX≥25 代表单边趋势确立。' },
+    '交易所会员排名': { t: '交易所盘后前 20 主力席位龙虎榜', d: '上期所、上期能源、大商所、郑商所等每日收盘后公布的成交量与多空持仓前 20 名期货公司席位，用于透视机构与产业主力增减仓方向。' },
+    '平仓胜率': { t: '已平仓交易历史胜率', d: '模拟盘中已完成卖出平仓且扣除印花税、佣金后实现正收益的笔数占比。' },
+    '以损定量算仓': { t: '机构风控核心：按最大可承受亏损反推买多少股', d: '先定“这笔看错最多亏总资金的 1.5%”，再除以（买入价 − 止损价）算出安全股数——止损越宽买得越少，从根源杜绝单票重仓大亏。' }
   };
 
   function matchPrismGlossary(rawText) {
@@ -959,6 +1114,18 @@
     }
     if (/^r=-?\d+\.\d+$/.test(clean)) {
       return { t: '近 60 日收益率相关系数 (r)', d: '衡量两只股票近 60 个交易日涨跌同步程度（-1 到 +1）：r ≥ 0.5 代表强同向共振，r 越接近 0 代表仅表面概念同框而缺乏真实资金联动。' };
+    }
+    if (/疑似换月/.test(clean)) {
+      return { t: '连续合约换月跳空提醒', d: '该品种连续序列近期因主力月份切换产生了跨月价差跳空，查看涨跌幅、均线与分位时请注意剔除换月跳空干扰。' };
+    }
+    if (/^机构净买/.test(clean)) {
+      return { t: '机构专用席位净买入', d: '当日龙虎榜前五席位中，公募/险资/专户等『机构专用』席位买入总额大于卖出总额的净流入规模。' };
+    }
+    if (/^机构净卖/.test(clean)) {
+      return { t: '机构专用席位净卖出', d: '当日龙虎榜前五席位中，『机构专用』席位卖出总额大于买入总额，提示机构资金逢高兑现减仓。' };
+    }
+    if (/多源共振/.test(clean)) {
+      return { t: '多信源交叉印证去重', d: '同一突发事件被财联社、新浪、东方财富等多个独立信源同步快讯报道，系统已自动合并去重并标注共振次数。' };
     }
     return null;
   }
@@ -1084,13 +1251,381 @@
 
   window.PrismGlossary = { scan: annotatePrismGlossary, hide: hidePrismTip };
 
+  /* ── Shared Client Image Compressor & Dedicated Zero-Pollution Bug/Suggestion Channel ── */
+  function fileToCompressedDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var rd = new FileReader();
+      rd.onerror = reject;
+      rd.onload = function () {
+        var rawUrl = String(rd.result || '');
+        if (typeof Image === 'undefined' || typeof document === 'undefined' || rawUrl.length < 320000) {
+          resolve(rawUrl);
+          return;
+        }
+        var img = new Image();
+        img.onerror = function () { resolve(rawUrl); };
+        img.onload = function () {
+          try {
+            var maxDim = 1600;
+            var w = img.naturalWidth || img.width || 0;
+            var h = img.naturalHeight || img.height || 0;
+            if (!w || !h || (w <= maxDim && h <= maxDim && rawUrl.length < 1800000)) {
+              resolve(rawUrl);
+              return;
+            }
+            var scale = Math.min(1, maxDim / Math.max(w, h));
+            var cw = Math.max(1, Math.round(w * scale));
+            var ch = Math.max(1, Math.round(h * scale));
+            var cv = document.createElement('canvas');
+            cv.width = cw;
+            cv.height = ch;
+            var ctx = cv.getContext('2d');
+            if (!ctx) { resolve(rawUrl); return; }
+            ctx.drawImage(img, 0, 0, cw, ch);
+            var out = cv.toDataURL('image/jpeg', 0.86);
+            resolve(out && out.indexOf('data:image/') === 0 ? out : rawUrl);
+          } catch (e) {
+            resolve(rawUrl);
+          }
+        };
+        img.src = rawUrl;
+      };
+      rd.readAsDataURL(file);
+    });
+  }
+  window.PrismVisionUtil = { fileToCompressedDataUrl: fileToCompressedDataUrl };
+
+  var _fbState = {
+    tab: 'submit',
+    category: 'bug',
+    imageDataUrl: '',
+    submitting: false,
+    items: []
+  };
+
+  function _fbEsc(s) {
+    return String(s == null ? '' : s)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function _fbFetch(url, opts) {
+    if (window.App && typeof window.App.api === 'function') {
+      return window.App.api(url, opts);
+    }
+    opts = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, opts || {});
+    var method = (opts.method || 'GET').toUpperCase();
+    var headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, opts.headers || {});
+    var fc = document.getElementById('futures-content');
+    var acct = (fc && fc.getAttribute('data-account')) || '';
+    if (method !== 'GET' && method !== 'HEAD' && acct) headers['X-Prism-Account'] = acct;
+    opts.headers = headers;
+    return fetch(url, opts);
+  }
+
+  function _fbCurrentFeature() {
+    var p = (typeof location !== 'undefined' && location.pathname) || '/';
+    if (p.indexOf('/futures') === 0) return 'futures';
+    if (window.App) {
+      var m = window.App._workbenchView ? window.App._workbenchView() : window.App._mode;
+      if (['market', 'screener', 'indicators', 'reports', 'preferences', 'chat'].indexOf(m) >= 0) return m;
+    }
+    return 'unknown';
+  }
+
+  function _fbRecentDiagnosticsSummary() {
+    if (!window.App || !window.App._diagnosticRecent) return '';
+    var keys = Object.keys(window.App._diagnosticRecent || {});
+    if (!keys.length) return '';
+    return keys.slice(-5).map(function (k) { return k.slice(0, 140); }).join(' ; ');
+  }
+
+  function _ensureFeedbackDialog() {
+    var dlg = document.getElementById('feedbackReportDialog');
+    if (dlg) return dlg;
+    dlg = document.createElement('dialog');
+    dlg.id = 'feedbackReportDialog';
+    dlg.className = 'persona-dialog persona-dialog--compact fb-dialog';
+    dlg.setAttribute('aria-labelledby', 'fbDialogTitle');
+    dlg.innerHTML =
+      '<header class="persona-dialog__hd">' +
+        '<div class="persona-dialog__hd-copy">' +
+          '<span class="persona-dialog__kicker">DEDICATED ISSUE & SUGGESTION CHANNEL</span>' +
+          '<h2 id="fbDialogTitle">问题上报与产品建议</h2>' +
+          '<p>独立直达运维治理台 · 绝不占用或污染随行 Agent 投研对话上下文</p>' +
+        '</div>' +
+        '<button type="button" class="copilot-icon-btn" id="fbDialogCloseBtn" aria-label="关闭">✕</button>' +
+      '</header>' +
+      '<div class="persona-dialog__body" id="fbDialogBody"></div>';
+    document.body.appendChild(dlg);
+    dlg.addEventListener('click', function (ev) { if (ev.target === dlg && dlg.open) dlg.close(); });
+    var cls = dlg.querySelector('#fbDialogCloseBtn');
+    if (cls) cls.onclick = function () { dlg.close(); };
+    dlg.addEventListener('paste', function (ev) {
+      if (_fbState.tab !== 'submit') return;
+      var items = ev.clipboardData && ev.clipboardData.items;
+      if (!items) return;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].type && items[i].type.indexOf('image/') === 0) {
+          var f = items[i].getAsFile();
+          if (f) {
+            ev.preventDefault();
+            fileToCompressedDataUrl(f).then(function (u) {
+              _fbState.imageDataUrl = u;
+              _renderFeedbackBody();
+            }).catch(function () {});
+            return;
+          }
+        }
+      }
+    });
+    return dlg;
+  }
+
+  function _renderFeedbackBody() {
+    var body = document.getElementById('fbDialogBody');
+    if (!body) return;
+    var verEl = document.getElementById('versionTag');
+    var ver = (verEl && verEl.textContent) || '';
+    var vp = (typeof window !== 'undefined') ? (window.innerWidth + '×' + window.innerHeight) : '';
+    var pagePath = (typeof location !== 'undefined' && location.pathname) || '/';
+    var modeHint = (typeof location !== 'undefined' && location.search) ? location.search.slice(0, 48) : '';
+    var diagCount = (window.App && window.App._diagnosticRecent) ? Object.keys(window.App._diagnosticRecent).length : 0;
+
+    var tabsHtml =
+      '<div class="fb-top-tabs">' +
+        '<button type="button" class="' + (_fbState.tab === 'submit' ? 'active' : '') + '" data-fb-tab="submit">新建上报</button>' +
+        '<button type="button" class="' + (_fbState.tab === 'history' ? 'active' : '') + '" data-fb-tab="history">我的反馈记录</button>' +
+      '</div>';
+
+    if (_fbState.tab === 'history') {
+      var rowsHtml = _fbState.items.length
+        ? _fbState.items.map(function (it) {
+            var stMap = { triaging: '待排查', pending_review: '待评审', in_progress: '处理中', needs_info: '待补充', fixed: '已修复', accepted: '已采纳', deferred: '暂缓', declined: '已关闭' };
+            return '<div class="fb-hist-item">' +
+              '<div class="fb-hist-top">' +
+                '<span class="fb-badge ' + (it.category === 'bug' ? 'bug' : 'sug') + '">' + (it.category === 'bug' ? '异常' : '建议') + ' #' + _fbEsc(it.id) + '</span>' +
+                '<strong>' + _fbEsc(it.title) + '</strong>' +
+                '<span class="fb-status">' + _fbEsc(stMap[it.status] || it.status) + '</span>' +
+              '</div>' +
+              '<p>' + _fbEsc(it.description) + '</p>' +
+              (it.public_reply ? ('<div class="fb-reply">处理回复：' + _fbEsc(it.public_reply) + '</div>') : '') +
+            '</div>';
+          }).join('')
+        : '<div class="trade-empty-clean"><b>暂无历史反馈记录</b><span>你提交的界面异常或建议会在此展示处理状态。</span></div>';
+      body.innerHTML = tabsHtml + '<div class="fb-hist-list">' + rowsHtml + '</div>';
+    } else {
+      var prevTitle = (document.getElementById('fbTitleInp') && document.getElementById('fbTitleInp').value) || '';
+      var prevDesc = (document.getElementById('fbDescInp') && document.getElementById('fbDescInp').value) || '';
+      body.innerHTML =
+        tabsHtml +
+        '<form id="fbSubmitForm" class="fb-form">' +
+          '<div class="fb-cat-row">' +
+            '<button type="button" class="' + (_fbState.category === 'bug' ? 'active is-bug' : '') + '" data-fb-cat="bug">界面异常 / Bug</button>' +
+            '<button type="button" class="' + (_fbState.category === 'suggestion' ? 'active is-sug' : '') + '" data-fb-cat="suggestion">功能与体验建议</button>' +
+          '</div>' +
+          '<label class="persona-field"><span>问题简述</span><input id="fbTitleInp" maxlength="120" required value="' + _fbEsc(prevTitle) + '" placeholder="' + (_fbState.category === 'bug' ? '例如：移动端选股筛选栏按钮换行错位' : '例如：希望期货页支持按交易所筛选') + '"></label>' +
+          '<label class="persona-field"><span>详细说明 / 复现步骤</span><textarea id="fbDescInp" rows="3" maxlength="4000" required placeholder="请简述你看到的异常现象或期望改进方式…">' + _fbEsc(prevDesc) + '</textarea></label>' +
+          '<div class="fb-shot-box">' +
+            (_fbState.imageDataUrl
+              ? ('<div class="fb-shot-preview"><img src="' + _fbEsc(_fbState.imageDataUrl) + '" alt="问题截图"><div><strong>已附问题截图</strong><span>将随反馈加密直传运维台，不进入聊天记录</span></div><button type="button" class="trade-mini-btn danger" id="fbClearShotBtn">移除截图</button></div>')
+              : ('<label class="fb-dropzone"><input type="file" id="fbShotInp" accept="image/png,image/jpeg,image/webp" hidden><span>在此直接按 <b>Ctrl+V / ⌘V</b> 粘贴问题截图，或<u>点击选择图片</u>（选填）</span></label>')) +
+          '</div>' +
+          '<div class="fb-meta-bar">自动附带诊断上下文：<code>' + _fbEsc(pagePath + modeHint) + '</code> · 版本 <code>' + _fbEsc(ver || 'current') + '</code> · 视口 <code>' + _fbEsc(vp) + '</code>' + (diagCount ? (' · 近期前端诊断 ' + diagCount + ' 条') : '') + '</div>' +
+          '<div class="persona-form-footer" style="margin-top:6px;">' +
+            '<span class="persona-save-hint" id="fbSubmitHint">提交后生成独立追踪单号</span>' +
+            '<button type="submit" class="market-primary-btn" id="fbSubmitBtn"' + (_fbState.submitting ? ' disabled' : '') + '>' + (_fbState.submitting ? '正在提交…' : '提交至治理台') + '</button>' +
+          '</div>' +
+        '</form>';
+    }
+
+    body.querySelectorAll('[data-fb-tab]').forEach(function (b) {
+      b.onclick = function () {
+        _fbState.tab = b.getAttribute('data-fb-tab');
+        if (_fbState.tab === 'history') _loadMyFeedback();
+        else _renderFeedbackBody();
+      };
+    });
+    body.querySelectorAll('[data-fb-cat]').forEach(function (b) {
+      b.onclick = function () {
+        _fbState.category = b.getAttribute('data-fb-cat');
+        _renderFeedbackBody();
+      };
+    });
+    var shotInp = document.getElementById('fbShotInp');
+    if (shotInp) {
+      shotInp.onchange = function () {
+        if (shotInp.files && shotInp.files[0]) {
+          fileToCompressedDataUrl(shotInp.files[0]).then(function (u) {
+            _fbState.imageDataUrl = u;
+            _renderFeedbackBody();
+          }).catch(function () {});
+        }
+      };
+    }
+    var clrBtn = document.getElementById('fbClearShotBtn');
+    if (clrBtn) {
+      clrBtn.onclick = function () {
+        _fbState.imageDataUrl = '';
+        _renderFeedbackBody();
+      };
+    }
+    var form = document.getElementById('fbSubmitForm');
+    if (form) {
+      form.onsubmit = async function (ev) {
+        ev.preventDefault();
+        if (_fbState.submitting) return;
+        var titleVal = (document.getElementById('fbTitleInp').value || '').trim();
+        var descVal = (document.getElementById('fbDescInp').value || '').trim();
+        var hint = document.getElementById('fbSubmitHint');
+        if (!titleVal || !descVal) return;
+        var modeSuffix = (typeof location !== 'undefined' && location.search) ? ('\n[视口环境: ' + vp + ' · ' + location.pathname + location.search.slice(0, 60) + ']') : ('\n[视口环境: ' + vp + ']');
+        _fbState.submitting = true;
+        var btn = document.getElementById('fbSubmitBtn');
+        if (btn) btn.disabled = true;
+        try {
+          var reqUuid = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : undefined;
+          var payload = {
+            category: _fbState.category,
+            title: titleVal.slice(0, 120),
+            description: (descVal.slice(0, 5600) + modeSuffix),
+            page: (typeof location !== 'undefined' && location.pathname) || '/',
+            feature: _fbCurrentFeature()
+          };
+          if (reqUuid) payload.request_id = reqUuid;
+          var res = await _fbFetch('/api/feedback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+          });
+          var data = await res.json().catch(function () { return {}; });
+          if (!res.ok || !data.feedback) {
+            if (hint) hint.textContent = data.detail || data.error || '提交未成功，请检查内容后重试';
+            return;
+          }
+          var fid = data.feedback.id;
+          if (_fbState.imageDataUrl && fid) {
+            await _fbFetch('/api/feedback/' + encodeURIComponent(fid) + '/attachment', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                image_data_url: _fbState.imageDataUrl,
+                viewport: vp,
+                diagnostics_summary: _fbRecentDiagnosticsSummary()
+              })
+            }).catch(function () {});
+          }
+          _fbState.imageDataUrl = '';
+          if (window.App && App._toast) App._toast('✓ 已提交反馈 #' + fid + '（未占用对话上下文）');
+          _fbState.tab = 'history';
+          await _loadMyFeedback();
+        } catch (err) {
+          if (hint) hint.textContent = '网络请求异常，请稍后重试';
+        } finally {
+          _fbState.submitting = false;
+          if (btn) btn.disabled = false;
+        }
+      };
+    }
+  }
+
+  async function _loadMyFeedback() {
+    try {
+      var r = await _fbFetch('/api/feedback?limit=20');
+      if (r.ok) {
+        var d = await r.json();
+        _fbState.items = Array.isArray(d.items) ? d.items : [];
+      }
+    } catch (e) {}
+    _renderFeedbackBody();
+  }
+
+  window.PrismFeedback = {
+    open: function (opts) {
+      opts = opts || {};
+      _fbState.tab = opts.tab || 'submit';
+      if (opts.category) _fbState.category = opts.category;
+      if (opts.imageDataUrl) _fbState.imageDataUrl = opts.imageDataUrl;
+      var dlg = _ensureFeedbackDialog();
+      if (_fbState.tab === 'history') _loadMyFeedback();
+      else _renderFeedbackBody();
+      if (!dlg.open) dlg.showModal();
+    }
+  };
+
+  var PRISM_SHEEN_SELECTOR = [
+    '.futures-tile',
+    '.futures-global-tile',
+    '.futures-card',
+    '.futures-fund-col',
+    '.futures-insight-box',
+    '.market-watch-card',
+    '.market-quote-card',
+    '.chain-node-card',
+    '.chain-comm-card',
+    '.market-scan-config',
+    '.market-scan-progress',
+    '.market-scan-row',
+    '.market-bt-card',
+    '.market-tvd-card',
+    '.market-scan-history-item',
+    '.indicator-card',
+    '.indicator-editor',
+    '.mi-scan-item',
+    '.radar-briefing-bar',
+    '.radar-card',
+    '.radar-side-card',
+    '.intel-composer-card',
+    '.intel-card',
+    '.lhb-hero',
+    '.lhb-kpi',
+    '.lhb-seat-box',
+    '.journal-kpi-card',
+    '.journal-card',
+    '.reports-lib-hero',
+    '.reports-lib-card',
+    '.platform-call-card',
+    '.trade-metric-cell',
+    '.trade-card',
+    '.trade-ticket-hero',
+    '.cp-starter-card',
+    '.persona-arch-card',
+    '.persona-tpl-card',
+    '.um-kpi-card',
+    '.um-model-card',
+    '.pa-watch-item'
+  ].join(', ');
+
+  function initPrismCardSheen() {
+    if (window.__prismSheenBound || typeof window.matchMedia !== 'function') return;
+    if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
+    if (!document || typeof document.addEventListener !== 'function') return;
+    window.__prismSheenBound = true;
+    var rafId = 0, lastEv = null;
+    document.addEventListener('pointermove', function (ev) {
+      lastEv = ev;
+      if (rafId) return;
+      rafId = window.requestAnimationFrame(function () {
+        rafId = 0;
+        var e = lastEv;
+        if (!e || !e.target || typeof e.target.closest !== 'function') return;
+        var card = e.target.closest(PRISM_SHEEN_SELECTOR);
+        if (!card || typeof card.getBoundingClientRect !== 'function') return;
+        var rect = card.getBoundingClientRect();
+        card.style.setProperty('--prism-mx', Math.round(e.clientX - rect.left) + 'px');
+        card.style.setProperty('--prism-my', Math.round(e.clientY - rect.top) + 'px');
+      });
+    }, { passive: true });
+  }
+
   if (document.readyState === 'complete' || document.readyState === 'interactive') {
     window.PrismRadar.init();
     initPrismGlossary();
+    initPrismCardSheen();
   } else {
     document.addEventListener('DOMContentLoaded', function () {
       window.PrismRadar.init();
       initPrismGlossary();
+      initPrismCardSheen();
     });
   }
 })();

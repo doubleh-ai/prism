@@ -77,6 +77,8 @@
     abortCtrl: null,
     lastHtml: '',
     lastQuestion: '',
+    pendingImageDataUrl: '',
+    pendingImageMeta: '',
     pageContext: { surface: 'futures_radar', summary: '期货极值与对账雷达' }
   };
 
@@ -96,7 +98,19 @@
   }
 
   function renderSimpleMarkdown(raw) {
-    var src = String(raw || '').replace(/\r\n/g, '\n');
+    var src = String(raw || '').replace(/\r\n/g, '\n').replace(/\$([^$\n]{1,64})\$/g, function (m, inner) {
+      var c = inner
+        .replace(/\\(?:ge|geq)\b\s*/g, '≥ ')
+        .replace(/\\(?:le|leq)\b\s*/g, '≤ ')
+        .replace(/\\(?:rightarrow|to)\b\s*/g, '→ ')
+        .replace(/\\(?:approx)\b\s*/g, '≈ ')
+        .replace(/\\(?:pm)\b\s*/g, '±')
+        .replace(/\\(?:times)\b\s*/g, '× ')
+        .replace(/\\%/g, '%')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      return /\\[a-zA-Z]+/.test(c) ? m : c;
+    });
     if (!src.trim()) return '';
     var lines = src.split('\n');
     var out = [];
@@ -718,10 +732,73 @@
     return state.convId;
   }
 
+  function renderFcpImageStrip() {
+    var strip = document.getElementById('fcpImageStrip');
+    if (!strip) return;
+    if (!state.pendingImageDataUrl) {
+      strip.hidden = true;
+      strip.innerHTML = '';
+      return;
+    }
+    strip.hidden = false;
+    strip.innerHTML =
+      '<div class="cis-left">' +
+        '<img src="' + esc(state.pendingImageDataUrl) + '" alt="附图预览" class="cis-thumb">' +
+        '<div class="cis-copy">' +
+          '<strong>' + esc(state.pendingImageMeta || '已附图片') + ' · 瞬时摘要</strong>' +
+          '<span>仅本轮提取要点，原图阅后即焚不入库</span>' +
+        '</div>' +
+      '</div>' +
+      '<div class="cis-acts">' +
+        '<button type="button" class="cis-bug-link" id="fcpToBugBtn">上报异常 →</button>' +
+        '<button type="button" class="cis-del-btn" id="fcpDelImgBtn" aria-label="移除附图">✕</button>' +
+      '</div>';
+    var bugB = document.getElementById('fcpToBugBtn');
+    if (bugB) {
+      bugB.onclick = function () {
+        var img = state.pendingImageDataUrl;
+        state.pendingImageDataUrl = '';
+        state.pendingImageMeta = '';
+        renderFcpImageStrip();
+        if (window.PrismFeedback && window.PrismFeedback.open) {
+          window.PrismFeedback.open({ imageDataUrl: img, category: 'bug' });
+        }
+      };
+    }
+    var delB = document.getElementById('fcpDelImgBtn');
+    if (delB) {
+      delB.onclick = function () {
+        state.pendingImageDataUrl = '';
+        state.pendingImageMeta = '';
+        renderFcpImageStrip();
+      };
+    }
+  }
+
+  async function attachFcpImageFile(file) {
+    if (!file || !/^image\/(png|jpeg|jpg|webp)$/i.test(file.type || '')) return;
+    try {
+      var dataUrl = window.PrismVisionUtil
+        ? await window.PrismVisionUtil.fileToCompressedDataUrl(file)
+        : await new Promise(function (resolve, reject) {
+            var rd = new FileReader();
+            rd.onload = function () { resolve(String(rd.result || '')); };
+            rd.onerror = reject;
+            rd.readAsDataURL(file);
+          });
+      if (!dataUrl || dataUrl.length > 5800000) return;
+      state.pendingImageDataUrl = dataUrl;
+      state.pendingImageMeta = (file.name && file.name !== 'image.png') ? file.name : '剪贴板截图';
+      renderFcpImageStrip();
+    } catch (e) {}
+  }
+
   async function sendPrompt(overrideText) {
     if (state.streaming) return;
     var input = document.getElementById('futuresCopilotInput');
+    var attachedImg = overrideText == null ? (state.pendingImageDataUrl || '') : '';
     var question = (overrideText != null ? overrideText : (input ? input.value : '')).trim();
+    if (!question && attachedImg) question = '请识别并分析这张期货图表或数据的核心要点';
     if (!question) return;
     if (!state.model) await loadModels();
     if (!state.model) {
@@ -733,8 +810,13 @@
       input.value = '';
       input.style.height = '';
     }
+    if (attachedImg) {
+      state.pendingImageDataUrl = '';
+      state.pendingImageMeta = '';
+      renderFcpImageStrip();
+    }
     state.lastQuestion = question;
-    appendUserBubble(question);
+    appendUserBubble(attachedImg ? ('[附图 · 阅后即焚瞬时识别]\n' + question) : question);
     var cardRow = appendAssistantCard(question);
     var toolsSlot = cardRow.querySelector('.fcp-tools-slot');
     var proseSlot = cardRow.querySelector('.fcp-prose-slot');
@@ -749,19 +831,21 @@
       var cid = await ensureConv();
       state.abortCtrl = new AbortController();
       var reqId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ('fcp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10));
+      var fcpReqBody = {
+        conv_id: cid,
+        request_id: reqId,
+        question: question,
+        model: state.model,
+        skill: 'futures-research',
+        workflow: 'futures',
+        page_context: state.pageContext
+      };
+      if (attachedImg) fcpReqBody.image_data_url = attachedImg;
       var res = await api('/api/agent/chat/stream', {
         method: 'POST',
         signal: state.abortCtrl.signal,
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          conv_id: cid,
-          request_id: reqId,
-          question: question,
-          model: state.model,
-          skill: 'futures-research',
-          workflow: 'futures',
-          page_context: state.pageContext
-        })
+        body: JSON.stringify(fcpReqBody)
       });
       if (!res.ok || !res.body) {
         var errBody = await res.json().catch(function () { return {}; });
@@ -888,7 +972,15 @@
     }
 
     if (themeBtn) {
+      var xfadeTimer = null;
       themeBtn.onclick = function () {
+        if (document.body && document.body.setAttribute) {
+          document.body.setAttribute('data-theme-xfade', '1');
+          clearTimeout(xfadeTimer);
+          xfadeTimer = setTimeout(function () {
+            if (document.body && document.body.removeAttribute) document.body.removeAttribute('data-theme-xfade');
+          }, 300);
+        }
         var isDark = document.documentElement.classList.contains('dark') || document.documentElement.getAttribute('data-theme') === 'dark';
         var next = isDark ? 'light' : 'dark';
         document.documentElement.className = next;
@@ -1006,7 +1098,9 @@
       '<div class="input-zone">' +
         '<div id="futuresModelNotice" class="research-status-notice cp-model-notice" role="status" hidden></div>' +
         '<div class="composer">' +
-          '<textarea id="futuresCopilotInput" rows="2" placeholder="输入当前品种问题，如：目前基差结构适合正套还是单边？"></textarea>' +
+          '<div id="fcpImageStrip" class="composer-img-strip" hidden></div>' +
+          '<input type="file" id="fcpImageInput" accept="image/png,image/jpeg,image/webp" hidden>' +
+          '<textarea id="futuresCopilotInput" rows="2" placeholder="输入当前品种问题或 Ctrl+V 粘贴图表截图…"></textarea>' +
           '<div class="composer-bar">' +
             '<div class="composer-bar__left">' +
               '<div class="copilot-speed-toggle" id="futuresSpeedToggle" role="group" aria-label="响应速度模式">' +
@@ -1014,8 +1108,16 @@
                 '<button type="button" class="speed-opt" data-fcp-speed="deep" title="深度研报：全链条数据核验推演">深度</button>' +
               '</div>' +
               '<select id="futuresCopilotModel" hidden></select>' +
+              '<button type="button" class="cmp-tool-btn" id="fcpImgBtn" title="粘贴或选择图片（当轮瞬时识别，原图阅后即焚不入库）">' +
+                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><circle cx="5.5" cy="6.2" r="1.1" fill="currentColor"/><path d="M2.5 11.8l3.2-3 2.4 2.1 2.5-2.6 2.9 3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+                '<span>附图</span>' +
+              '</button>' +
             '</div>' +
             '<div class="composer-bar__right">' +
+              '<button type="button" class="cmp-tool-btn" id="fcpFeedbackBtn" title="上报界面异常或产品建议（独立通道，不占对话上下文）">' +
+                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2l6 10.6H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.4v3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.2" r="0.7" fill="currentColor"/></svg>' +
+                '<span>反馈</span>' +
+              '</button>' +
               '<button type="button" id="futuresCopilotSend" class="cmp-send" title="发送 (Enter)">' +
                 '<span>发送</span>' +
                 '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
@@ -1114,6 +1216,30 @@
         sendPrompt();
       }
     });
+    inp.addEventListener('paste', function (ev) {
+      var items = ev.clipboardData && ev.clipboardData.items;
+      if (!items) return;
+      for (var i = 0; i < items.length; i++) {
+        if (items[i].type && items[i].type.indexOf('image/') === 0) {
+          var f = items[i].getAsFile();
+          if (f) {
+            ev.preventDefault();
+            attachFcpImageFile(f);
+            return;
+          }
+        }
+      }
+    });
+    var fcpImgBtn = document.getElementById('fcpImgBtn');
+    var fcpImgInp = document.getElementById('fcpImageInput');
+    if (fcpImgBtn && fcpImgInp) {
+      fcpImgBtn.onclick = function () { fcpImgInp.value = ''; fcpImgInp.click(); };
+      fcpImgInp.onchange = function () { if (fcpImgInp.files && fcpImgInp.files[0]) attachFcpImageFile(fcpImgInp.files[0]); };
+    }
+    var fcpFbBtn = document.getElementById('fcpFeedbackBtn');
+    if (fcpFbBtn) {
+      fcpFbBtn.onclick = function () { if (window.PrismFeedback && window.PrismFeedback.open) window.PrismFeedback.open(); };
+    }
     document.addEventListener('keydown', function (ev) {
       if ((ev.metaKey || ev.ctrlKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();

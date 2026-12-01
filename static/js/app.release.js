@@ -13,11 +13,12 @@ Object.assign(App, {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); App.openReleaseNotes(); }
       };
     }
-    this._loadReleaseNotes();
+    this._loadReleaseNotes({ bg: true });
   },
 
-  _loadReleaseNotes: async function() {
-    var r = await this.api('/api/releases');
+  _loadReleaseNotes: async function(opts) {
+    var isBg = !!(opts && opts.bg);
+    var r = await this.api('/api/releases', isBg ? { headers: { 'X-Prism-Background': '1' } } : undefined);
     if (!r.ok) return null;
     var data = await r.json();
     this._releaseData = data;
@@ -65,7 +66,7 @@ Object.assign(App, {
 
 
   openReleaseNotes: async function() {
-    var data = this._releaseData || await this._loadReleaseNotes();
+    var data = (await this._loadReleaseNotes({ bg: false })) || this._releaseData;
     var modal = document.getElementById('releaseModal');
     var body = document.getElementById('releaseList');
     if (!modal || !body) return;

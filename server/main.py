@@ -90,6 +90,7 @@ from .database import (
     user_exists,
 )
 from .diagnostics import router as diagnostics_router
+from .dragon_tiger import router as dragon_tiger_router
 from .event_radar import init_event_radar_db, run_radar_collector_loop
 from .event_radar_router import admin_router as event_radar_admin_router
 from .event_radar_router import router as event_radar_router
@@ -451,6 +452,7 @@ async def futures_page(request: Request):
     symbol = futures_symbol(raw_symbol)
     journal = ""
     bootstrap = ""
+    raw_global = (request.query_params.get("global") or "").strip()
     if symbol:
         replay_option = ""
         if symbol in REPLAY_WINDOWS:
@@ -462,7 +464,7 @@ async def futures_page(request: Request):
             .replace("__JOURNAL_SYMBOL__", symbol)
             .replace("__JOURNAL_REPLAY_OPTION__", replay_option)
         )
-    elif not raw_symbol:
+    elif not raw_symbol and not raw_global:
         raw_json = (
             json.dumps(futures_universe(), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
             .replace("<", "\\u003c")
@@ -527,6 +529,7 @@ _UI_ACTIVITY_RULES = {
     "private_agent": {"open"},
     "industry": {"open"},
     "trade": {"open"},
+    "lhb": {"open"},
 }
 
 
@@ -984,6 +987,7 @@ async def api_chat_cancel(request: Request):
 
 app.include_router(market_router)
 app.include_router(ashare_trade_router)
+app.include_router(dragon_tiger_router)
 app.include_router(intel_router)
 app.include_router(private_router)
 app.include_router(private_admin_router)

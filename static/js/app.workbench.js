@@ -1,7 +1,7 @@
 /* Prism research workspace. Navigation never starts a second research job. */
 (function() {
   'use strict';
-  var viewLabels = {chat:'随行 Agent',market:'行情工作区',futures:'期货研究',radar:'风向雷达',intel:'圈内情报',trade:'实盘与模拟',preferences:'投研画像',reports:'研究与复盘',indicators:'指标实验室',screener:'全市场选股'};
+  var viewLabels = {chat:'随行 Agent',market:'行情工作区',futures:'期货研究',lhb:'盘后龙虎榜',radar:'风向雷达',intel:'圈内情报',trade:'实盘与模拟',preferences:'投研画像',reports:'研究与复盘',indicators:'指标实验室',screener:'全市场选股'};
   var capabilityViews = ['market','futures','reports','indicators','screener'];
   var originalSwitchMode = App.switchMode;
   var originalMarketWorkspace = App._showMarketWorkspace;
@@ -50,7 +50,7 @@
     _loadCapabilities: async function() {
       this._capabilityError = '';
       try {
-        var response = await this.api('/api/agent/tools');
+        var response = await this.api('/api/agent/tools?bg=1');
         if (!response.ok) throw new Error('capability unavailable');
         var data = await response.json();
         this._capabilities = Array.isArray(data.capabilities) ? data.capabilities : [];
@@ -60,8 +60,8 @@
       this._renderWorkbenchPanel();
     },
     _capabilityView: function(capability) {
-      if (capabilityViews.indexOf(capability.target_view) >= 0) return capability.target_view;
-      var views = {quote:'market',market_quote:'market',market_search:'market',market_kline:'market',indicator_list:'indicators',indicator_evaluate:'indicators',indicator_eval:'indicators',industry_search:'industry',industry_node:'industry',industry_chain:'industry',report_list:'reports',report_read:'reports',analysis_start:'analysis',analysis_status:'analysis',futures_snapshot:'futures',scan_start:'screener',scan_status:'screener'};
+      if (capabilityViews.indexOf(capability.target_view) >= 0 || capability.target_view === 'trade' || capability.target_view === 'lhb') return capability.target_view;
+      var views = {quote:'market',market_quote:'market',market_search:'market',market_kline:'market',indicator_list:'indicators',indicator_evaluate:'indicators',indicator_eval:'indicators',industry_search:'industry',industry_node:'industry',industry_chain:'industry',report_list:'reports',report_read:'reports',analysis_start:'analysis',analysis_status:'analysis',futures_snapshot:'futures',scan_start:'screener',scan_status:'screener',trade_sizing_ticket:'trade',shadow_portfolio_read:'trade',shadow_paper_order:'trade',dragon_tiger_summary:'lhb'};
       return views[capability.id] || '';
     },
     showWelcome: function() {
@@ -79,6 +79,9 @@
         var selfRef = this;
         setTimeout(function() { selfRef.loadPersona(); }, 400);
       }
+      if (call.capability_id === 'shadow_paper_order' && call.status === 'completed' && window.PrismTrade && window.PrismTrade.reloadShadow) {
+        setTimeout(function() { if (App._mode === 'trade') window.PrismTrade.reloadShadow(); }, 300);
+      }
       this._platformCalls[call.call_id] = call;
       var index = this._workbenchCalls.findIndex(function(item) { return item.call_id === call.call_id; });
       var view = this._workbenchView();
@@ -93,7 +96,8 @@
       var status = {running:'进行中',completed:'已完成',failed:'未完成',interrupted:'已中断'}[call.status] || '状态未知';
       var label = call.label || call.capability_id || '平台能力';
       var view = call.target && call.target.view;
-      return '<article class="platform-call-card" data-call-id="'+escAttr(call.call_id)+'"><header><span class="platform-call-status '+escAttr(['running','completed','failed','interrupted'].indexOf(call.status)>=0?call.status:'unknown')+'">'+status+'</span><strong>'+esc(label)+'</strong></header><p>'+esc(ChatRender.stringify(call.result_summary || call.input_summary || '等待能力返回结果'))+'</p><div class="platform-call-meta">'+esc(ChatRender.formatTime(call.created_at))+' · 平台调用记录，非原始核验证据</div><footer>'+ (capabilityViews.indexOf(view) >= 0 ? '<button data-platform-call="'+escAttr(call.call_id)+'">查看'+esc(viewLabels[view])+' ↗</button>' : '') + (call.conv_id ? '<button data-call-conversation="'+escAttr(call.conv_id)+'">返回原会话</button>' : '')+'</footer></article>';
+      var canOpenView = capabilityViews.indexOf(view) >= 0 || view === 'trade' || view === 'lhb';
+      return '<article class="platform-call-card" data-call-id="'+escAttr(call.call_id)+'"><header><span class="platform-call-status '+escAttr(['running','completed','failed','interrupted'].indexOf(call.status)>=0?call.status:'unknown')+'">'+status+'</span><strong>'+esc(label)+'</strong></header><p>'+esc(ChatRender.stringify(call.result_summary || call.input_summary || '等待能力返回结果'))+'</p><div class="platform-call-meta">'+esc(ChatRender.formatTime(call.created_at))+' · 平台调用记录，非原始核验证据</div><footer>'+ (canOpenView ? '<button data-platform-call="'+escAttr(call.call_id)+'">查看'+esc(viewLabels[view])+' ↗</button>' : '') + (call.conv_id ? '<button data-call-conversation="'+escAttr(call.conv_id)+'">返回原会话</button>' : '')+'</footer></article>';
     },
     _loadConversationCalls: function(id) { if (this.convId === id) this._loadWorkbenchHistory(); },
     _loadWorkbenchHistory: async function(force) {
@@ -210,10 +214,26 @@
       await this.openConv(id);
     },
     _navigateTarget: async function(target) {
-      if (!target || capabilityViews.indexOf(target.view) < 0) return;
+      if (!target || (capabilityViews.indexOf(target.view) < 0 && target.view !== 'trade' && target.view !== 'lhb')) return;
       this._closeWorkbenchPanel();
       var view = target.view;
       try {
+        if (view === 'lhb') {
+          this.switchMode('lhb');
+          if (target.tab && window.PrismLhb && window.PrismLhb.open) {
+            window.PrismLhb.open(target.tab);
+          }
+          this._closeMobileSidebar(); this._syncWorkbenchHeading();
+          return;
+        }
+        if (view === 'trade') {
+          this.switchMode('trade');
+          if (target.tab && window.PrismTrade && window.PrismTrade.setTab) {
+            window.PrismTrade.setTab(target.tab);
+          }
+          this._closeMobileSidebar(); this._syncWorkbenchHeading();
+          return;
+        }
         if (view === 'indicators' || view === 'screener') {
           this._showMarketWorkspace(view==='indicators'?'library':'screener');
           if (view==='screener' && target.id) await this._openScanJob(target.id);

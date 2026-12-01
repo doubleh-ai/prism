@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from . import futures_institutional_refresh
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
-WINDOW_DAYS = 7  # Publication recency on the card; a report's own horizon is separate.
+WINDOW_DAYS = 30  # Monthly publication recency window; a report's own horizon is separate.
 
 
 @dataclass(frozen=True)
@@ -195,6 +195,40 @@ COVERED_SYMBOLS = frozenset(
         "OI",
         "PK",
         "EC",
+        "J",
+        "WR",
+        "SF",
+        "SM",
+        "ZN",
+        "PB",
+        "AD",
+        "BC",
+        "PT",
+        "PD",
+        "LU",
+        "FU",
+        "BR",
+        "PX",
+        "PF",
+        "PR",
+        "L",
+        "EG",
+        "EB",
+        "BZ",
+        "LG",
+        "FB",
+        "BB",
+        "RR",
+        "CY",
+        "RS",
+        "IF",
+        "IH",
+        "IC",
+        "IM",
+        "TS",
+        "TF",
+        "T",
+        "TL",
     ]
 )
 
@@ -227,6 +261,7 @@ def views(symbol: str, as_of: datetime) -> dict:
     latest = visible[0][2]["published_on"] if visible else None
     items, unclassified = [], []
     seen = set()
+    active_urls = set()
     for _, _, item in visible:
         institution = item["institution"]
         if institution in seen:
@@ -236,8 +271,29 @@ def views(symbol: str, as_of: datetime) -> dict:
             continue
         if "stance" in item:
             items.append(item)
+            active_urls.add(urldefrag(item["url"]).url)
         else:
             unclassified.append(item)
+            active_urls.add(urldefrag(item["url"]).url)
+
+    history_items: list[dict] = []
+    if code in COVERED_SYMBOLS:
+        recent_rows = futures_institutional_refresh.recent_history(code, cutoff, limit=10)
+        seen_hist: set[tuple[str, str]] = {
+            (it["institution"], it["published_on"]) for it in (*items, *unclassified)
+        }
+        for _, _, h_item in recent_rows:
+            if (cutoff.date() - date.fromisoformat(h_item["published_on"])).days >= WINDOW_DAYS:
+                continue
+            base_u = urldefrag(h_item["url"]).url
+            key_ip = (h_item["institution"], h_item["published_on"])
+            if base_u in active_urls or key_ip in seen_hist or "stance" not in h_item:
+                continue
+            seen_hist.add(key_ip)
+            history_items.append(h_item)
+            if len(history_items) >= 6:
+                break
+
     present = {item["stance"] for item in items}
     return dict(
         status="available"
@@ -251,6 +307,7 @@ def views(symbol: str, as_of: datetime) -> dict:
         window_days=WINDOW_DAYS,
         latest_published_on=latest,
         items=items,
+        history_items=history_items,
         unclassified_items=unclassified,
         missing_sides=[side for side in ("bullish", "bearish") if side not in present],
     )

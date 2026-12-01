@@ -94,6 +94,18 @@ def _au_ag(p: dict[str, float]) -> float | None:
     return (p["AU"] * 1000.0) / p["AG"] if p["AG"] > 0 else None
 
 
+def _coke_margin(p: dict[str, float]) -> float:
+    return p["J"] - 1.33 * p["JM"]
+
+
+def _px_ta_margin(p: dict[str, float]) -> float:
+    return p["TA"] - 0.655 * p["PX"]
+
+
+def _tl_ts_spread(p: dict[str, float]) -> float:
+    return p["TL"] - p["TS"]
+
+
 SPECS: tuple[MarginSpec, ...] = (
     MarginSpec(
         id="rb_raw_margin",
@@ -138,6 +150,39 @@ SPECS: tuple[MarginSpec, ...] = (
         compute=_rb_jm,
         interpretation_low="煤强钢弱（焦煤供给弹性偏紧挤压下游）",
         interpretation_high="钢强煤弱（煤矿供给宽松让渡冶炼利润）",
+    ),
+    MarginSpec(
+        id="coke_margin",
+        name="焦化盘面毛利",
+        chain_id="ferrous",
+        unit="元/吨",
+        legs=("J", "JM"),
+        formula_label="J − 1.33×JM",
+        compute=_coke_margin,
+        interpretation_low="焦化盘面深度挤压（关注独立焦企闷炉限产挺价）",
+        interpretation_high="焦化盘面利润优渥（焦企提产积极，补库炼焦煤意愿增强）",
+    ),
+    MarginSpec(
+        id="px_ta_margin",
+        name="PTA盘面加工差",
+        chain_id="energy_chem",
+        unit="元/吨",
+        legs=("TA", "PX"),
+        formula_label="TA − 0.655×PX",
+        compute=_px_ta_margin,
+        interpretation_low="PTA盘面加工差极窄（关注大厂计划外联合检修支撑）",
+        interpretation_high="PTA加工差修复扩张（存量装置复产意愿回升）",
+    ),
+    MarginSpec(
+        id="tl_ts_spread",
+        name="30Y−2Y国债盘面价差",
+        chain_id="financial_macro",
+        unit="元",
+        legs=("TL", "TS"),
+        formula_label="TL − TS",
+        compute=_tl_ts_spread,
+        interpretation_low="超长端相对短端偏弱（曲线陡峭化或超长债供给/止盈压力上升）",
+        interpretation_high="超长端相对短端走强（久期追逐升温、收益率曲线牛平）",
     ),
     MarginSpec(
         id="soy_crush_margin",

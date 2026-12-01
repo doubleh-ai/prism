@@ -475,7 +475,7 @@ def test_public_catalog_registers_every_covered_product():
         "I": ("铁矿石", "DCE"),
         "P": ("棕榈油", "DCE"),
     }
-    assert len(futures.PRODUCTS) == 54
+    assert len(futures.PRODUCTS) == 80
     for symbol, (name, exchange) in new_products.items():
         assert futures.PRODUCTS[symbol][0] == name
         assert futures.PRODUCTS[symbol][1] == exchange

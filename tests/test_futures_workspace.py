@@ -35,11 +35,8 @@ async def test_authenticated_universe_is_exact_and_does_not_query_providers(
     assert response.status_code == 200
     body = response.json()
     products = body["products"]
-    expected = set(
-        "AU AG CU AL NI SN AO LC SI PS JM I RB HC SS C CS CF SR SP LH AP CJ JD SA FG SH "
-        "MA TA RU NR PP V UR SC PG BU A B M RM P Y OI PK EC".split()
-    )
-    assert body["count"] == len(products) == len(expected) == 46
+    expected = set(futures_workspace.UNIVERSE)
+    assert body["count"] == len(products) == len(expected) == 80
     assert {p["symbol"] for p in products} == expected
     assert all(p["exchange"] == futures.PRODUCTS[p["symbol"]][1] for p in products)
     for product in products:
@@ -49,7 +46,7 @@ async def test_authenticated_universe_is_exact_and_does_not_query_providers(
         assert dims["technicals"]["status"] == dims["positioning"]["status"] == "unknown"
         assert all(state["reason_code"] for state in dims.values())
 
-    for unsupported in ("IF", "CU2701"):
+    for unsupported in ("ZC", "CU2701"):
         response = await client.get(f"/api/futures/{unsupported}/card", cookies=auth_cookies)
         assert response.status_code == 404
 
@@ -282,7 +279,7 @@ async def test_journal_is_bound_to_the_authenticated_instrument(client, auth_coo
 
 
 async def test_journal_not_offered_on_overview_or_unimplemented_instruments(client, auth_cookies):
-    for symbol in ["", "unknown", "IF", "CU2701"]:
+    for symbol in ["", "unknown", "ZC", "CU2701"]:
         page = await client.get("/futures", params={"symbol": symbol}, cookies=auth_cookies)
         assert page.status_code == 200
         assert 'id="journal-study"' not in page.text and "/static/js/futures-journal.js" not in page.text
@@ -332,14 +329,14 @@ async def test_futures_overview_inlines_bootstrap_and_serves_warm_universe_in_mi
     warm = futures_workspace.universe()
     warm_ms = (time.perf_counter() - t1) * 1000.0
 
-    assert cold["count"] == warm["count"] == 46
-    assert warm["radar"]["observed_products"] == 46
+    assert cold["count"] == warm["count"] == 80
+    assert warm["radar"]["observed_products"] == 80
     sc_preview = next(p["quote_preview"] for p in warm["products"] if p["symbol"] == "SC")
     assert sc_preview["seasonal_pct"] is not None
     assert sc_preview["oi_pct"] is not None
     assert sc_preview["signal_tag"] in {"五年高位", "五年低位", "持仓拥挤", "缩量低仓", None}
     assert warm == cold
-    assert warm_ms < 50.0
+    assert warm_ms < 90.0
     assert warm_ms < cold_ms * 0.25
 
     overview_page = await client.get("/futures", cookies=auth_cookies)

@@ -49,7 +49,7 @@ async def test_ops_gateway_authenticates_loopback_with_private_token_and_rejects
     assert stats.status_code == 200 and "totals" in stats.json()
     fops = await client.get("/api/admin/futures-ops", headers=headers)
     assert fops.status_code == 200
-    assert fops.json()["universe_size"] == 46
+    assert fops.json()["universe_size"] == 80
     assert "auto_interpretations" in fops.json()
 
     # 4. Non-loopback client address is strictly rejected even with valid token

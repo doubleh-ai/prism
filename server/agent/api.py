@@ -34,6 +34,7 @@ class ChatRequest(BaseModel):
     extra_skills: list[str] | None = Field(default=None, max_length=16)
     request_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
     page_context: dict[str, str] | None = Field(default=None)
+    image_data_url: str | None = Field(default=None, max_length=6_000_000)
 
 
 class CancelRequest(BaseModel):
@@ -172,6 +173,40 @@ async def chat_stream(request: Request):
     except HTTPException as failure:
         return JSONResponse({"error": failure.detail}, status_code=failure.status_code)
     model_cfg["_purpose_route"] = route
+    effective_question = req.question.strip()
+    fp_override: str | None = None
+    if req.image_data_url and req.image_data_url.strip():
+        import hashlib as _hashlib
+
+        from .vision import extract_ephemeral_image_digest
+
+        raw_img = req.image_data_url.strip()
+        req.image_data_url = None
+        img_sha = _hashlib.sha256(raw_img.encode("utf-8")).hexdigest()
+        fp_override = _hashlib.sha256(
+            store._json([effective_question, img_sha, model_id, workflow]).encode("utf-8")
+        ).hexdigest()
+        try:
+            existing = await run_in_threadpool(
+                store.find_existing_run, user, req.conv_id, req.request_id, fp_override
+            )
+        except HTTPException as conflict_err:
+            del raw_img
+            return JSONResponse({"error": conflict_err.detail}, status_code=conflict_err.status_code)
+        if not existing:
+            try:
+                digest = await run_in_threadpool(extract_ephemeral_image_digest, raw_img, effective_question)
+            except HTTPException as vis_err:
+                return JSONResponse({"error": vis_err.detail}, status_code=vis_err.status_code)
+            finally:
+                del raw_img
+            effective_question = (
+                f"{effective_question[:17500]}\n\n"
+                f"【本轮附图瞬时识别摘要（原图已阅后即焚，不驻留历史会话）】\n{digest}"
+            )
+        else:
+            del raw_img
+
     manager = get_manager(getattr(request, "scope", None))
     try:
         request_lease = manager.admit("request", persist_required=False)
@@ -181,12 +216,13 @@ async def chat_stream(request: Request):
         run = store.create_run(
             user,
             req.conv_id,
-            req.question.strip(),
+            effective_question,
             model_id,
             workflow,
             request_id=req.request_id,
             exclusive_conversation=True,
             page_context=req.page_context,
+            fingerprint_override=fp_override,
         )
         try:
             ensure_dialogue(user, run)

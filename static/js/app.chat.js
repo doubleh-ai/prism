@@ -91,7 +91,7 @@ Object.assign(App, {
       var saved = ''; try { saved = localStorage.getItem('prism-model:'+this.user) || ''; } catch(error) {}
       var selected = available.find(function(m){return m.id === saved;}) || preferred;
       this.model = selected ? selected.id : '';
-      s.innerHTML = models.length ? models.map(function(m){return '<option value="'+escAttr(m.id)+'"'+(m.id===App.model?' selected':'')+(m.configured===true?'':' disabled')+'>'+esc(m.name || m.id)+(m.configured===true?'':' · 未配置')+'</option>';}).join('') : '<option value="">尚未配置模型</option>';
+      s.innerHTML = available.length ? available.map(function(m){return '<option value="'+escAttr(m.id)+'"'+(m.id===App.model?' selected':'')+'>'+esc(m.name || m.id)+'</option>';}).join('') : '<option value="">尚未配置模型</option>';
       s.value = this.model; s.disabled = !selected; s.hidden = !selected;
       s.title = selected ? '配置已提供；真实调用是否可用以执行结果为准' : '没有已配置的研究模型，请由管理员完成配置';
       if (sendBtn) sendBtn.classList.toggle('is-unconfigured', !selected);
@@ -1295,14 +1295,18 @@ Object.assign(App, {
     }
     if (this._modelsLoaded && !this.model) { this._toast('尚无可用模型配置，请刷新配置或联系管理员；不会创建空的研究任务'); return; }
     if (this.selectAC()) return;
-    var inp = document.getElementById('input'), q = inp.value.trim(); if (!q) return;
+    var attachedImg = this._pendingImageDataUrl || '';
+    var inp = document.getElementById('input'), q = inp.value.trim();
+    if (!q && attachedImg) q = '请识别并分析这张附图中的核心行情、图表或数据要点';
+    if (!q) return;
     var m = q.match(/^\/([a-zA-Z一-龥-]+)\s*(.*)/);
     if (m) {
       var cmd = m[1].toLowerCase();
       var found = this.skills.filter(function(s) { return s.shortcut === '/' + cmd || s.id === cmd || s.name === cmd; })[0];
       if (found) {
         this.setSkill(found.id); this.renderSkillsBar();
-        q = m[2] || ''; inp.value = q; if (!q.trim()) return;
+        q = m[2] || ''; inp.value = q; if (!q.trim() && !attachedImg) return;
+        if (!q.trim() && attachedImg) q = '请识别并分析这张附图中的核心行情、图表或数据要点';
       }
     }
     if (this._workflowsUnavailable) { this._toast('研究方式暂不可用，请刷新后重试'); return; }
@@ -1317,7 +1321,9 @@ Object.assign(App, {
       try { if (!(await this.newConv(true))) return; }
       finally { this._sendStarting = false; }
     }
-    this.msgs.push({role:'user',content:q}); this.msgs.push({role:'assistant',content:'',_chunks:[],_refs:[]});
+    if (attachedImg && this._clearComposerImage) this._clearComposerImage();
+    var displayUserText = attachedImg ? ('[附图 · 阅后即焚瞬时识别]\n' + q) : q;
+    this.msgs.push({role:'user',content:displayUserText}); this.msgs.push({role:'assistant',content:'',_chunks:[],_refs:[]});
     inp.value = ''; inp.style.height = 'auto'; this.renderAll();
     // Reset smart scroll for new message
     this._userScrolledUp = false;
@@ -1358,6 +1364,7 @@ Object.assign(App, {
       try {
       stream.transportController = new AbortController();
       var reqBody = {question: q, skill: skillForReq, conv_id: sid, model: requestModel, request_id: requestId};
+      if (attachedImg) reqBody.image_data_url = attachedImg;
       if (self._currentPageContext) {
         var pctx = self._currentPageContext();
         if (pctx) reqBody.page_context = pctx;

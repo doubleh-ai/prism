@@ -257,7 +257,7 @@ def test_top_level_shell_chrome_and_option_c_brand_contract():
 
     assert 'class="sidebar-foot"' not in app_html
     for html in (app_html, futures_html):
-        assert "favicon.svg?v=193" in html
+        assert "favicon.svg?v=213" in html
         assert "radarTopbarPill" in html
         assert "topbar-account-btn" in html
         assert 'id="versionTag"' in html
@@ -600,3 +600,14 @@ def test_contextual_tape_combines_macro_and_radar_hotspots(monkeypatch):
         x["symbol"] == "601138" and x["source_kind"] == "watch" and x["jump_kind"] == "stock" for x in hot
     )
     assert any(x["symbol"] == "CU0" and x["jump_kind"] == "futures" and x["jump_code"] == "CU" for x in hot)
+
+
+def test_near_duplicate_retitled_wires_merge_as_echo():
+    from server import event_radar
+
+    a = "华泰证券：港股短期修复有望延续"
+    b = "港股短期修复有望延续，科技主线迎双重催化"
+    c = "财联社11月30日电，美股新云服务商盘前走弱"
+    assert event_radar._near_duplicate(a, b)
+    assert not event_radar._near_duplicate(a, c)
+    assert not event_radar._near_duplicate("央行降准", "央行加息")

@@ -26,12 +26,24 @@ from .exchange_futures import (
 BASE = "http://www.cffex.com.cn"
 PRODUCTS = {
     "IF": "沪深300股指期货",
+    "IH": "上证50股指期货",
     "IC": "中证500股指期货",
+    "IM": "中证1000股指期货",
     "T": "10年期国债期货",
     "TF": "5年期国债期货",
     "TS": "2年期国债期货",
+    "TL": "30年期国债期货",
 }
-PRICE_UNITS = {"IF": "点", "IC": "点", "T": "元", "TF": "元", "TS": "元"}
+PRICE_UNITS = {
+    "IF": "点",
+    "IH": "点",
+    "IC": "点",
+    "IM": "点",
+    "T": "元",
+    "TF": "元",
+    "TS": "元",
+    "TL": "元",
+}
 MISSING_PAGE = "/error_page/error_404.html"
 HEADER = [
     "合约代码",

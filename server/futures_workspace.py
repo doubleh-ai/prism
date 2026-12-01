@@ -10,11 +10,14 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import (
+    czce_futures,
     futures,
     futures_auto_engine,
     futures_basis,
     futures_equity_bridge,
     futures_evidence,
+    futures_fundamental_research,
+    futures_global,
     futures_institutional_refresh,
     futures_interpretation,
     futures_inventory,
@@ -32,14 +35,14 @@ from . import (
 from .auth import require_account_context, require_auth, verify_csrf
 from .database import check_rate_limit
 
-# This workspace's universe is deliberately narrower than the legacy tools.
-# PG (liquefied petroleum gas) is listed on DCE.
+# Full active mainland China 6-exchange futures universe (80 varieties).
 EXCHANGES = {
-    "SHFE": "AU AG CU AL NI SN AO RB HC SS SP RU BU",
-    "INE": "SC NR EC",
-    "DCE": "JM I C CS LH JD PP V PG A B M P Y",
-    "CZCE": "CF SR SA FG SH MA TA UR AP CJ PK RM OI",
-    "GFEX": "LC SI PS",
+    "SHFE": "AU AG CU AL ZN PB NI SN AO AD RB HC WR SS FU BU RU BR SP",
+    "INE": "SC LU NR BC EC",
+    "DCE": "JM J I C CS A B M Y P LH JD RR L V PP EG EB BZ PG LG FB BB",
+    "CZCE": "CF CY SR TA PX PF PR MA FG SA SH UR SF SM AP CJ PK OI RM RS",
+    "GFEX": "SI LC PS PT PD",
+    "CFFEX": "IF IH IC IM TS TF T TL",
 }
 UNIVERSE = {symbol: exchange for exchange, codes in EXCHANGES.items() for symbol in codes.split()}
 DIMENSIONS = {
@@ -204,8 +207,14 @@ def _continuous_observation(raw, market, key):
     return item
 
 
-def _rankings(raw, symbol, today):
+def _rankings(raw, symbol, today, czce_holding=None):
     report = (raw.get("exchange_daily") or {}).get("member_positioning") or {}
+    if (
+        report.get("status") != "collected"
+        and isinstance(czce_holding, dict)
+        and czce_holding.get("status") == "collected"
+    ):
+        report = czce_holding
     day = futures._evidence_day(report.get("data_as_of"))
     source_url, contract = report.get("source_url"), report.get("contract")
     sides = {
@@ -418,6 +427,7 @@ def universe():
         "dimensions": [{"key": key, "label": label} for key, label in DIMENSIONS.items()],
         "archetypes": [{"key": k, "label": v} for k, v in futures_ontology.ARCHETYPE_LABELS.items()],
         "products": products,
+        "global_benchmarks": futures_global.cached_universe_benchmarks(),
         "radar": futures_auto_engine.build_market_radar(
             histories, names, now, fresh_days=FRESH_DAYS, percentiles_by_symbol=percentiles_by_symbol
         ),
@@ -535,6 +545,15 @@ async def refresh_overview_periodically(manager):
         except Exception:
             _log.exception("Futures overview refresh failed")
         try:
+            await futures_global.refresh_global_quotes(force=True)
+            for gcode in ("CL", "OIL", "GC", "SI", "CAD", "S"):
+                try:
+                    await futures_global.get_global_history(gcode)
+                except Exception:
+                    continue
+        except Exception:
+            _log.exception("Global futures overview warmup failed")
+        try:
             await futures_jm_sources.capture_for_saved_judgments()
         except Exception:
             _log.exception("JM research publication refresh failed")
@@ -576,26 +595,34 @@ async def refresh_overview_periodically(manager):
 async def _read_card(symbol):
     now = _now()
     day = futures_panel._trading_day(None)
+    is_czce = UNIVERSE.get(symbol) == "CZCE"
     sources = await asyncio.gather(
         futures.snapshot(symbol, workspace=True),
         futures_panel._spread_dimension(symbol, day),
         futures_panel._inventory_dimension(symbol),
         futures_panel._basis_dimension(symbol),
         _history(symbol, now.date()),
+        futures_global.read_global_linkage(symbol),
+        czce_futures.read_holdings(symbol, now.date()) if is_czce else asyncio.sleep(0, result=None),
         *([futures_jm_sources.editions(now)] if symbol == "JM" else []),
         return_exceptions=True,
     )
-    raw, spread, inventory, basis, history, *jm = sources
+    raw, spread, inventory, basis, history, global_raw, czce_hold, *jm = sources
     if jm and isinstance(jm[0], asyncio.CancelledError):
         raise jm[0]
+    if isinstance(czce_hold, asyncio.CancelledError):
+        raise czce_hold
+    if isinstance(global_raw, asyncio.CancelledError):
+        raise global_raw
     if isinstance(raw, asyncio.CancelledError):
         raise raw
     snapshot = {} if isinstance(raw, BaseException) else raw
+    czce_hold_val = None if isinstance(czce_hold, BaseException) else czce_hold
     value = {
         **_product(symbol),
         "generated_at": now.isoformat(timespec="seconds"),
         **_series_observations(snapshot, symbol, now.date()),
-        "rankings": _rankings(snapshot, symbol, now.date()),
+        "rankings": _rankings(snapshot, symbol, now.date(), czce_holding=czce_hold_val),
         **(
             {
                 "benchmark": _benchmarks.get(symbol)
@@ -631,15 +658,26 @@ async def _read_card(symbol):
     own_bars = histories.get(symbol) or snapshot.get("bars") or []
     if own_bars and not histories.get(symbol):
         histories[symbol] = own_bars
+    dom_close = ((value.get("market") or {}).get("values") or {}).get("close")
+    g_linkage = (
+        {"status": "unavailable", "items": [], "cross_spreads": [], "usdcnh": None}
+        if isinstance(global_raw, BaseException)
+        else global_raw
+    )
+    value["global_linkage"] = futures_global.enrich_linkage_with_domestic_close(g_linkage, symbol, dom_close)
     value["percentiles"] = snapshot.get("workspace_percentiles") or futures_signals.percentiles(own_bars)
     value["roll_guard"] = futures_signals.roll_diagnostics(own_bars, snapshot.get("exchange_daily"))
     value["margins"] = futures_margins.margins_for_symbol(
         symbol, histories, today=now.date(), fresh_days=FRESH_DAYS
     )
     value["research_brief"] = futures_evidence.research_brief(value, now, jm_editions, fresh_days=FRESH_DAYS)
+    value["fundamental_research"] = futures_fundamental_research.build_fundamental_research(symbol, value)
     value["chain_canvas"] = futures_equity_bridge.build_chain_canvas(
         symbol, value, histories, value["margins"]
     )
+    from . import futures_card_insights
+
+    futures_card_insights.attach_card_insights(value)
     return value
 
 
@@ -661,6 +699,58 @@ router = APIRouter(prefix="/api/futures", tags=["futures"])
 async def read_universe(request: Request):
     require_auth(request)
     return JSONResponse(universe(), headers={"Cache-Control": "no-store"})
+
+
+@router.get("/global/quotes")
+async def read_global_quotes(request: Request):
+    owner = require_auth(request)
+    if not check_rate_limit("futures_global_quotes:" + owner, max_req=20, window=60):
+        raise HTTPException(429, "查询较频繁，请稍后再试。")
+    try:
+        _, usdcnh = await futures_global.refresh_global_quotes()
+    except Exception:
+        usdcnh = None
+    return JSONResponse(
+        {"benchmarks": futures_global.cached_universe_benchmarks(), "usdcnh": usdcnh},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@router.get("/global/{code}/card")
+async def read_global_card(code: str, request: Request):
+    owner = require_auth(request)
+    norm = futures_global.normalize_global_code(code)
+    if norm is None:
+        raise HTTPException(404, "该外盘品种不在全球基准目录中。")
+    if not check_rate_limit("futures_global_card:" + owner, max_req=12, window=60):
+        raise HTTPException(429, "查询较频繁，请稍后再试。")
+    names = {s: _product(s)["name"] for s in UNIVERSE}
+    histories = {s: futures.series_history(s) for s in UNIVERSE}
+    try:
+        payload = await futures_global.build_global_card(norm, names, histories)
+    except Exception as exc:
+        raise HTTPException(503, "外盘数据源暂不可用，请稍后重试。") from exc
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/{symbol}/fundamental-research")
+async def refresh_fundamental_research(symbol: str, request: Request):
+    owner = require_auth(request)
+    verify_csrf(request)
+    code = normalize_symbol(symbol)
+    if code is None:
+        raise HTTPException(404, "该品种不在期货分析目录中。")
+    if not check_rate_limit("futures_fund_research:" + owner, max_req=4, window=60):
+        raise HTTPException(429, "研判请求较频繁，请稍后再试。")
+    current = futures_interpretation.enrich(await card(code))
+    try:
+        ai_deep = await futures_fundamental_research.generate_ai_fundamental_research(
+            code, current, force=True
+        )
+    except futures_fundamental_research.AuxiliaryModelUnavailable as exc:
+        raise HTTPException(503, str(exc) or "研究模型暂不可用，请稍后重试。") from exc
+    _cards.pop(code, None)
+    return JSONResponse({"ok": True, "ai_deep": ai_deep}, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/{symbol}/card")

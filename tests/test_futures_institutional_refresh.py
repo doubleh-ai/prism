@@ -14,7 +14,7 @@ from server.work_lifecycle import Manager
 
 
 def stamp(day, hour=12, minute=0):
-    return datetime(2026, 12, day, hour, minute, tzinfo=iv.SHANGHAI)
+    return datetime(2027, 1, day, hour, minute, tzinfo=iv.SHANGHAI)
 
 
 def report(publisher, day, text, suffix=None):
@@ -23,7 +23,7 @@ def report(publisher, day, text, suffix=None):
     tail = suffix or (
         f"content/show/61/{200000 + day}"
         if publisher == "ruida"
-        else f"storage/file/202612{day:02d}/abcdef1234567890.pdf#page=3"
+        else f"storage/file/202701{day:02d}/abcdef1234567890.pdf#page=3"
     )
     return dict(
         symbol="EC",
@@ -92,8 +92,8 @@ async def test_partial_publisher_failure_keeps_other_update_and_retries_later(fe
     await refresh.refresh_due(Manager())
     rows = iv.views("EC", clock[0])["items"]
     assert {(r["institution"], r["published_on"]) for r in rows} == {
-        ("上海东亚期货", "2026-12-03"),
-        ("瑞达期货", "2026-12-05"),
+        ("上海东亚期货", "2027-01-03"),
+        ("瑞达期货", "2027-01-05"),
     }
     count = len(calls)
     clock[0] += timedelta(minutes=29)
@@ -124,9 +124,9 @@ async def test_same_url_revision_and_later_unclassified_supersede_only_when_obse
     await refresh.refresh_due(Manager())
     result = iv.views("EC", clock[0])
     assert not any(i["institution"] == "瑞达期货" for i in result["items"])
-    assert [r["published_on"] for r in result["unclassified_items"]] == ["2026-12-05"]
-    assert row(t2)["published_on"] == "2026-12-04"
-    assert not iv.views("EC", stamp(13))["items"]
+    assert [r["published_on"] for r in result["unclassified_items"]] == ["2027-01-05"]
+    assert row(t2)["published_on"] == "2027-01-04"
+    assert not iv.views("EC", datetime(2027, 2, 5, 12, tzinfo=iv.SHANGHAI))["items"]
 
 
 async def test_closed_market_admission_stops_collector_before_network_or_sqlite_claim(feeds):
@@ -173,12 +173,12 @@ async def test_publisher_correction_to_earlier_release_time_supersedes_existing_
     await refresh.refresh_due(Manager())
     row = publishers["ruida"][0]
     row.update(
-        published_on="2026-12-03", available_at=stamp(3, 10).isoformat(), excerpt="预计欧线运价继续上涨。"
+        published_on="2027-01-03", available_at=stamp(3, 10).isoformat(), excerpt="预计欧线运价继续上涨。"
     )
     clock[0] += timedelta(hours=6)
     await refresh.refresh_due(Manager())
     corrected = next(i for i in iv.views("EC", clock[0])["items"] if i["institution"] == "瑞达期货")
-    assert corrected["published_on"] == "2026-12-03" and corrected["stance"] == "bullish"
+    assert corrected["published_on"] == "2027-01-03" and corrected["stance"] == "bullish"
 
 
 async def test_failed_pdf_download_keeps_same_issue_but_new_issue_displaces_old_quote(feeds):
@@ -195,5 +195,5 @@ async def test_failed_pdf_download_keeps_same_issue_but_new_issue_displaces_old_
     view = iv.views("EC", clock[0])
     assert "上海东亚期货" not in {i["institution"] for i in view["items"]}
     assert [(i["institution"], i["published_on"]) for i in view["unclassified_items"]] == [
-        ("上海东亚期货", "2026-12-05")
+        ("上海东亚期货", "2027-01-05")
     ]

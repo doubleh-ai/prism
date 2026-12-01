@@ -39,8 +39,25 @@ var ChatRender = (function() {
     return _stripObjectArtifacts(_s(t), true);
   }
 
+  function _normalizeInlineLatex(s) {
+    return String(s || '').replace(/\$([^$\n]{1,64})\$/g, function(m, inner) {
+      var c = inner
+        .replace(/\\(?:ge|geq)\b\s*/g, '≥ ')
+        .replace(/\\(?:le|leq)\b\s*/g, '≤ ')
+        .replace(/\\(?:rightarrow|to)\b\s*/g, '→ ')
+        .replace(/\\(?:leftarrow)\b\s*/g, '← ')
+        .replace(/\\(?:approx)\b\s*/g, '≈ ')
+        .replace(/\\(?:pm)\b\s*/g, '±')
+        .replace(/\\(?:times)\b\s*/g, '× ')
+        .replace(/\\%/g, '%')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+      return /\\[a-zA-Z]+/.test(c) ? m : c;
+    });
+  }
+
   function _md(t) {
-    t = _s(t); if (!t) return '';
+    t = _normalizeInlineLatex(_s(t)); if (!t) return '';
     try { return render(t); } catch(e) { return esc(t); }
   }
 

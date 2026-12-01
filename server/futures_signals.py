@@ -88,6 +88,42 @@ def ema_series(values, period):
     return _smooth(values, period, 2 / (period + 1))
 
 
+def _sma(values: list[float], period: int) -> float | None:
+    if len(values) < period or period <= 0:
+        return None
+    return sum(values[-period:]) / period
+
+
+def _ema_full(values: list[float], period: int) -> list[float]:
+    if not values:
+        return []
+    alpha = 2.0 / (period + 1.0)
+    out = [float(values[0])]
+    for v in values[1:]:
+        out.append(alpha * float(v) + (1.0 - alpha) * out[-1])
+    return out
+
+
+def _rsi_wilder(closes: list[float], period: int = 14) -> float | None:
+    if len(closes) < period + 1:
+        return None
+    gains: list[float] = []
+    losses: list[float] = []
+    for prev, cur in pairwise(closes):
+        diff = cur - prev
+        gains.append(diff if diff > 0 else 0.0)
+        losses.append(-diff if diff < 0 else 0.0)
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for g, ls in zip(gains[period:], losses[period:], strict=True):
+        avg_gain = (avg_gain * (period - 1) + g) / period
+        avg_loss = (avg_loss * (period - 1) + ls) / period
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
 def technicals(bars):
     closes = [bar["close"] for bar in bars]
     ranges, gains, losses = [], [], []
@@ -103,7 +139,15 @@ def technicals(bars):
         for up, down in zip(_smooth(gains, 14, 1 / 14), _smooth(losses, 14, 1 / 14), strict=True)
     ]
     adx = _smooth(dx, 14, 1 / 14)
-    values = {"atr14": atr[-1] if atr else None, "adx14": adx[-1] if adx else None}
+    values: dict[str, float | None] = {
+        "atr14": atr[-1] if atr else None,
+        "adx14": adx[-1] if adx else None,
+        "ma5": _sma(closes, 5),
+        "ma10": _sma(closes, 10),
+        "ma20": _sma(closes, 20),
+        "ma60": _sma(closes, 60),
+        "rsi14": _rsi_wilder(closes, 14),
+    }
     for period in (20, 60):
         ema = _smooth(closes, period, 2 / (period + 1))
         values[f"ema{period}"] = ema[-1] if ema else None
@@ -121,6 +165,63 @@ def technicals(bars):
             if high > low:
                 position = 100 * (closes[-1] - low) / (high - low)
         values[f"range{period}_pct"] = position
+
+    # MACD (12, 26, 9)
+    if len(closes) >= 26:
+        ema12 = _ema_full(closes, 12)
+        ema26 = _ema_full(closes, 26)
+        dif_series = [a - b for a, b in zip(ema12, ema26, strict=True)]
+        dea_series = _ema_full(dif_series, 9)
+        hist_series = [2.0 * (d - e) for d, e in zip(dif_series, dea_series, strict=True)]
+        values["macd_dif"] = dif_series[-1]
+        values["macd_dea"] = dea_series[-1]
+        values["macd_hist"] = hist_series[-1]
+        values["macd_prev_hist"] = hist_series[-2] if len(hist_series) >= 2 else None
+    else:
+        values["macd_dif"] = values["macd_dea"] = values["macd_hist"] = values["macd_prev_hist"] = None
+
+    # KDJ (9, 3, 3) standard Chinese terminal SMA(1/3) recursion
+    if len(bars) >= 9:
+        k_val, d_val = 50.0, 50.0
+        prev_k, prev_d = 50.0, 50.0
+        for idx in range(8, len(bars)):
+            win = bars[idx - 8 : idx + 1]
+            hh = max(b["high"] for b in win)
+            ll = min(b["low"] for b in win)
+            rsv = 100.0 * (bars[idx]["close"] - ll) / (hh - ll) if hh > ll else 50.0
+            prev_k, prev_d = k_val, d_val
+            k_val = (2.0 / 3.0) * k_val + (1.0 / 3.0) * rsv
+            d_val = (2.0 / 3.0) * d_val + (1.0 / 3.0) * k_val
+        values["kdj_k"] = k_val
+        values["kdj_d"] = d_val
+        values["kdj_j"] = 3.0 * k_val - 2.0 * d_val
+        values["kdj_prev_diff"] = prev_k - prev_d
+    else:
+        values["kdj_k"] = values["kdj_d"] = values["kdj_j"] = values["kdj_prev_diff"] = None
+
+    # Bollinger Bands (20, 2)
+    if len(closes) >= 20:
+        w20 = closes[-20:]
+        mid = sum(w20) / 20.0
+        sd = sqrt(sum((x - mid) ** 2 for x in w20) / 20.0)
+        upper = mid + 2.0 * sd
+        lower = mid - 2.0 * sd
+        values["boll_mid"] = mid
+        values["boll_upper"] = upper
+        values["boll_lower"] = lower
+        values["boll_pct_b"] = 100.0 * (closes[-1] - lower) / (upper - lower) if upper > lower else 50.0
+        values["boll_bandwidth_pct"] = 100.0 * (upper - lower) / mid if mid > 0 else None
+        if len(closes) >= 25:
+            w20_prev = closes[-25:-5]
+            mid_p = sum(w20_prev) / 20.0
+            sd_p = sqrt(sum((x - mid_p) ** 2 for x in w20_prev) / 20.0)
+            values["boll_prev_bw_pct"] = 100.0 * (4.0 * sd_p) / mid_p if mid_p > 0 else None
+        else:
+            values["boll_prev_bw_pct"] = None
+    else:
+        values["boll_mid"] = values["boll_upper"] = values["boll_lower"] = None
+        values["boll_pct_b"] = values["boll_bandwidth_pct"] = values["boll_prev_bw_pct"] = None
+
     return {key: round(value, 4) if value is not None else None for key, value in values.items()}
 
 

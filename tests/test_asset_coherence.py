@@ -31,3 +31,68 @@ def test_worker_upgrade_preserves_other_products_caches():
     if not node:
         pytest.skip("node is not installed")
     subprocess.run([node, str(Path(__file__).with_name("service_worker_cache.cjs"))], check=True, timeout=15)
+
+
+def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
+    """Guard against stale variety/workspace counts, broken `?` tours, manual drift, or missing hover glossary."""
+    from server.futures_global import GLOBAL_BENCHMARKS
+    from server.futures_workspace import UNIVERSE
+    from server.platform_guide import CHAPTERS, lookup_platform_guide
+
+    root = Path(__file__).resolve().parent.parent
+    dom_n = len(UNIVERSE)
+    glb_n = len(GLOBAL_BENCHMARKS)
+
+    # 1. Zero stale 46-variety or 7-day institutional copy across UI, manual, and README
+    stale_re = re.compile(
+        r"(?:/\s*46\s*个活跃品种|\b46\s*个?(?:活跃|主力)?品种|46\s*品种期货|近\s*7\s*日收录的公开研报)"
+    )
+    for p in [
+        *sorted((root / "static/js").rglob("*.js")),
+        *sorted((root / "templates").rglob("*.html")),
+        root / "server/platform_guide.py",
+        root / "README.md",
+        root / "docs/CAPABILITY_STATUS.md",
+    ]:
+        hit = stale_re.search(p.read_text("utf-8"))
+        assert not hit, f"Stale copy '{hit.group(0)}' found in {p.relative_to(root)}"
+
+    # 2. Agent platform_guide.py counts, valid URLs, and routing
+    assert str(dom_n) in CHAPTERS["futures_global"]["summary"]
+    assert str(glb_n) in CHAPTERS["futures_global"]["summary"]
+    valid_modes = {
+        "chat",
+        "market",
+        "lhb",
+        "radar",
+        "intel",
+        "reports",
+        "screener",
+        "indicators",
+        "library",
+        "trade",
+    }
+    blob = str(CHAPTERS)
+    for m_param in re.findall(r"/prism\?mode=([a-z0-9_]+)", blob):
+        assert m_param in valid_modes, f"Invalid mode '{m_param}' in platform_guide.py"
+    assert "trade_suite" in lookup_platform_guide(query="怎么用T+1模拟盘")["matched_topics"]
+    assert "lhb_board" in lookup_platform_guide(query="盘后龙虎榜怎么看")["matched_topics"]
+    assert "screener_indicators" in lookup_platform_guide(query="指标实验室在哪里")["matched_topics"]
+
+    # 3. Guided tours (`app.tour.js` + `futures.js`) and Hover Glossary (`app.radar.js`)
+    tour_js = (root / "static/js/app.tour.js").read_text("utf-8")
+    for mode in ("market", "lhb", "radar", "intel", "reports", "screener", "indicators", "trade"):
+        assert re.search(rf"\b{mode}\s*:", tour_js), f"Missing `?` tour branch for mode '{mode}'"
+    futures_js = (root / "static/js/futures.js").read_text("utf-8")
+    assert "OVERVIEW_TOUR_STEPS" in futures_js and "DETAIL_TOUR_STEPS" in futures_js
+    assert "radar.total_products" in futures_js
+    radar_js = (root / "static/js/app.radar.js").read_text("utf-8")
+    for term in (
+        "龙虎榜净额",
+        "机构专用",
+        "折合实物量",
+        "进口平价",
+        "MACD 趋势动能 (12,26,9)",
+        "以损定量算仓",
+    ):
+        assert f"'{term}'" in radar_js, f"Missing hover glossary term '{term}' in app.radar.js"

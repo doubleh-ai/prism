@@ -274,6 +274,22 @@ def _insert_event(db, row, payload):
     return {**payload, "run_id": row["run_id"], "seq": seq, "created_at": now}
 
 
+def find_existing_run(user, conv_id, request_id, expected_fingerprint: str):
+    """Check idempotent request_id before running pre-admission side effects."""
+    if not request_id:
+        return None
+    with get_db() as db:
+        existing = db.execute(
+            "SELECT * FROM native_agent_runs WHERE username=? AND conv_id IS ? AND request_id=?",
+            [user, conv_id, request_id],
+        ).fetchone()
+    if not existing:
+        return None
+    if existing["input_sha256"] != expected_fingerprint:
+        raise HTTPException(409, "请求编号已用于不同输入")
+    return {**_public_run(existing), "created": False, "reused": True}
+
+
 def create_run(
     user,
     conv_id,
@@ -284,6 +300,7 @@ def create_run(
     *,
     exclusive_conversation=False,
     page_context=None,
+    fingerprint_override: str | None = None,
 ):
     if type(exclusive_conversation) is not bool:
         _reject()
@@ -298,7 +315,10 @@ def create_run(
             _reject()
     if request_id is not None and (not isinstance(request_id, str) or not _IDENTIFIER.fullmatch(request_id)):
         _reject()
-    fingerprint = hashlib.sha256(_json([question, model_id, workflow]).encode("utf-8")).hexdigest()
+    fingerprint = (
+        fingerprint_override
+        or hashlib.sha256(_json([question, model_id, workflow]).encode("utf-8")).hexdigest()
+    )
     safe_question = _safe_text(question, 20000)
     with _transaction() as db:
         if not db.execute("SELECT 1 FROM users WHERE username=? AND disabled_at IS NULL", [user]).fetchone():

@@ -31,7 +31,7 @@ Object.assign(App, {
 
   switchMode: function(mode) {
     if (mode === 'trade' && this.hasFeature && !this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) mode = 'market';
-    if (mode !== 'reports' && mode !== 'radar' && mode !== 'intel' && mode !== 'trade') mode = 'market';
+    if (mode !== 'reports' && mode !== 'radar' && mode !== 'intel' && mode !== 'lhb' && mode !== 'trade') mode = 'market';
     if (mode === this._mode) return;
     this._mode = mode;
     try { if (this.user) localStorage.setItem('prism-last-pillar:' + this.user, mode); } catch(e) {}
@@ -48,6 +48,7 @@ Object.assign(App, {
     var panelReports = document.getElementById('reportsPanel');
     var panelRadar = document.getElementById('radarPanel');
     var panelIntel = document.getElementById('intelPanel');
+    var panelLhb = document.getElementById('lhbPanel');
     var panelTrade = document.getElementById('tradePanel');
     if (sideMarket) sideMarket.style.display = mode === 'market' ? '' : 'none';
     if (sideReports) sideReports.style.display = mode === 'reports' ? '' : 'none';
@@ -56,6 +57,7 @@ Object.assign(App, {
     if (panelReports) panelReports.style.display = mode === 'reports' ? 'flex' : 'none';
     if (panelRadar) panelRadar.style.display = mode === 'radar' ? 'flex' : 'none';
     if (panelIntel) panelIntel.style.display = mode === 'intel' ? 'flex' : 'none';
+    if (panelLhb) panelLhb.style.display = mode === 'lhb' ? 'flex' : 'none';
     if (panelTrade) panelTrade.style.display = mode === 'trade' ? 'flex' : 'none';
     try {
       if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location && window.location.pathname === '/prism') {
@@ -95,6 +97,11 @@ Object.assign(App, {
       this._stopWatchlistRefresh();
       if (window.PrismIntel && typeof window.PrismIntel.renderWorkspace === 'function') {
         window.PrismIntel.renderWorkspace();
+      }
+    } else if (mode === 'lhb') {
+      this._stopWatchlistRefresh();
+      if (window.PrismLhb && typeof window.PrismLhb.open === 'function') {
+        window.PrismLhb.open();
       }
     } else if (mode === 'trade') {
       this._stopWatchlistRefresh();
@@ -164,7 +171,7 @@ Object.assign(App, {
           '<div><h3 style="margin:0;font-size:16px;font-weight:600;">我的自选股 (' + watch.length + ')</h3><span style="font-size:12px;color:var(--text3);">点击任意标的进入 K 线、财务估值与上下游商品联动复盘</span></div>' +
           '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">' +
             '<button type="button" class="copilot-trigger-chip" onclick="App.intervene(\'请读取我的自选股池最新行情，先给 3 行核心异动结论，再简明列出今日值得重点关注的标的与潜在风险点。\',\'prism-research\',\'compact\')">Agent 扫描自选异动</button>' +
-            '<a href="/futures" class="market-futures-jump">期货 46 品种极值 ↗</a>' +
+            '<a href="/futures" class="market-futures-jump">期货全品种极值 ↗</a>' +
           '</div>' +
         '</div>' +
         watchHtml +
@@ -315,20 +322,28 @@ Object.assign(App, {
   },
   _startWatchlistRefresh: function(skipImmediate) {
     this._stopWatchlistRefresh();
-    if (!skipImmediate) this._refreshWatchlist();
+    if (!skipImmediate && !document.hidden) this._refreshWatchlist({ bg: false });
     var self = this;
-    // Adaptive refresh: 30s when visible, 120s when hidden
+    // Pause completely when tab is hidden; poll every 30s only while visible
     var _schedule = function() {
-      var interval = document.hidden ? 120000 : 30000;
-      self._watchlistTimer = setTimeout(function() { self._refreshWatchlist(); _schedule(); }, interval);
+      if (document.hidden) {
+        self._stopWatchlistRefresh();
+        return;
+      }
+      self._watchlistTimer = setTimeout(function() {
+        if (!document.hidden) self._refreshWatchlist({ bg: true });
+        _schedule();
+      }, 30000);
     };
     _schedule();
-    // Listen for visibility changes
-    if (!this._visibilityBound) {
+    // Resume immediately when tab returns to foreground
+    if (!this._visibilityBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._visibilityBound = true;
       document.addEventListener('visibilitychange', function() {
-        if (self._mode === 'market' && self._watchlistTimer) {
-          clearTimeout(self._watchlistTimer);
+        if (document.hidden) {
+          self._stopWatchlistRefresh();
+        } else if (self._mode === 'market') {
+          self._refreshWatchlist({ bg: true });
           _schedule();
         }
       });
@@ -337,11 +352,13 @@ Object.assign(App, {
   _stopWatchlistRefresh: function() {
     if (this._watchlistTimer) { clearTimeout(this._watchlistTimer); this._watchlistTimer = null; }
   },
-  _refreshWatchlist: function() {
+  _refreshWatchlist: function(opts) {
     if (!this._watchlist.length) return;
     var self = this;
+    var isBg = !!(opts && opts.bg);
     var tickers = this._watchlist.slice(0, 20).map(function(w) { return w.ticker; });
-    this.api('/api/quotes?tickers=' + encodeURIComponent(tickers.join(','))).then(function(r) {
+    var url = '/api/quotes?tickers=' + encodeURIComponent(tickers.join(',')) + (isBg ? '&bg=1' : '');
+    this.api(url).then(function(r) {
       if (!r.ok) return;
       return r.json().then(function(data) {
         var quotes = data.quotes || {};

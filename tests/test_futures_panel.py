@@ -125,7 +125,7 @@ def install_collected(monkeypatch, *, change=0):
 
 def test_catalog_reports_each_dimension_coverage_with_reason_codes():
     catalog = futures_panel.catalog()
-    assert catalog["count"] == 54
+    assert catalog["count"] == 80
     assert [dimension["key"] for dimension in catalog["dimensions"]] == [
         "snapshot",
         "spread",
@@ -175,7 +175,7 @@ def test_catalog_reports_each_dimension_coverage_with_reason_codes():
 
 def test_catalog_markup_renders_visible_availability_without_a_client_fetch():
     markup = futures_panel.catalog_markup()
-    assert markup.count('<tr data-symbol="') == 54
+    assert markup.count('<tr data-symbol="') == 80
     for symbol in ("CU", "IF", "SC"):
         assert f'data-symbol="{symbol}"' in markup
     assert "spread_unavailable:contract_months_not_covered" in markup
@@ -308,7 +308,7 @@ async def test_legacy_panel_catalog_stays_available(client, auth_cookies):
     response = await client.get("/api/futures/panel/catalog", cookies=auth_cookies)
     assert response.status_code == 200
     catalog = response.json()
-    assert catalog["count"] == 54
+    assert catalog["count"] == 80
     assert {dimension["key"] for dimension in catalog["dimensions"]} == {
         "snapshot",
         "spread",

@@ -97,6 +97,13 @@ class FeedbackUpdate(BaseModel):
     expected_revision: int | None = Field(default=None, ge=1)
 
 
+class FeedbackAttachmentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    image_data_url: str = Field(min_length=32, max_length=6_000_000)
+    viewport: str = Field(default="", max_length=48)
+    diagnostics_summary: str = Field(default="", max_length=1200)
+
+
 def init_feedback_db() -> None:
     """Additive atomic schema; old applications also purge feedback on deletion."""
     with get_db() as db:
@@ -157,6 +164,23 @@ def init_feedback_db() -> None:
                         (SELECT id FROM feedback_items WHERE username=OLD.username);
                     DELETE FROM feedback_items WHERE username=OLD.username;
                     UPDATE feedback_updates SET actor='[removed]' WHERE actor=OLD.username;
+                END"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS feedback_attachments (
+                    feedback_id INTEGER PRIMARY KEY,
+                    mime_type TEXT NOT NULL,
+                    image_b64 TEXT NOT NULL,
+                    viewport TEXT NOT NULL DEFAULT '',
+                    diagnostics_summary TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                )"""
+            )
+            db.execute(
+                """CREATE TRIGGER IF NOT EXISTS feedback_attachment_account_delete BEFORE DELETE ON users
+                BEGIN
+                    DELETE FROM feedback_attachments WHERE feedback_id IN
+                        (SELECT id FROM feedback_items WHERE username=OLD.username);
                 END"""
             )
             db.execute("COMMIT")
@@ -432,6 +456,78 @@ async def admin_feedback(
         before_id=before_id,
         limit=limit,
     )
+
+
+@router.post("/api/feedback/{feedback_id}/attachment")
+async def upload_feedback_attachment(feedback_id: int, request: Request):
+    username = require_auth(request)
+    verify_csrf(request)
+    if not check_rate_limit("feedback-att:" + username, 10, 60):
+        raise HTTPException(429, "反馈截图上传较频繁，请稍后再试")
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 6_200_000:
+            raise HTTPException(413, "反馈截图过大，请控制在 4MB 以内")
+    try:
+        parsed = FeedbackAttachmentCreate.model_validate(json.loads(raw))
+    except (ValueError, TypeError, RecursionError, ValidationError):
+        raise HTTPException(422, "反馈截图格式无效")
+    from .agent.vision import validate_image_data_url
+
+    mime_type, b64_clean = validate_image_data_url(parsed.image_data_url, max_bytes=4 * 1024 * 1024)
+    vp = re.sub(r"[^0-9x×X\s.-]", "", parsed.viewport)[:32].strip()
+    diag_sum = _text(parsed.diagnostics_summary)[:1000] if parsed.diagnostics_summary.strip() else ""
+    now = int(time.time())
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _owned(db, feedback_id, username)
+            db.execute(
+                """INSERT INTO feedback_attachments(feedback_id, mime_type, image_b64, viewport, diagnostics_summary, created_at)
+                   VALUES (?,?,?,?,?,?)
+                   ON CONFLICT(feedback_id) DO UPDATE SET
+                       mime_type=excluded.mime_type,
+                       image_b64=excluded.image_b64,
+                       viewport=excluded.viewport,
+                       diagnostics_summary=excluded.diagnostics_summary,
+                       created_at=excluded.created_at""",
+                [feedback_id, mime_type, b64_clean, vp, diag_sum, now],
+            )
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    return {"ok": True, "feedback_id": feedback_id, "mime_type": mime_type}
+
+
+@router.get("/api/admin/feedback-attachments")
+async def admin_feedback_attachment_index(request: Request):
+    require_admin(request)
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT feedback_id, viewport, created_at FROM feedback_attachments ORDER BY feedback_id DESC LIMIT 200"
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@router.get("/api/admin/feedback/{feedback_id}/attachment")
+async def admin_feedback_attachment_detail(feedback_id: int, request: Request):
+    require_admin(request)
+    with get_db() as db:
+        _owned(db, feedback_id, None)
+        row = db.execute("SELECT * FROM feedback_attachments WHERE feedback_id=?", [feedback_id]).fetchone()
+    if not row:
+        return {"has_attachment": False}
+    return {
+        "has_attachment": True,
+        "feedback_id": feedback_id,
+        "mime_type": row["mime_type"],
+        "image_data_url": f"data:{row['mime_type']};base64,{row['image_b64']}",
+        "viewport": row["viewport"],
+        "diagnostics_summary": row["diagnostics_summary"],
+        "created_at": row["created_at"],
+    }
 
 
 @router.get("/api/admin/feedback/{feedback_id}")

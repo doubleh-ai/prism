@@ -4,7 +4,9 @@ const $ = id => document.getElementById(id);
 const root = $('futures-content');
 const status = $('futures-status');
 const retry = $('futures-retry');
-const symbol = new URLSearchParams(location.search).get('symbol')?.trim().toUpperCase();
+const _searchParams = new URLSearchParams(location.search);
+const symbol = _searchParams.get('symbol')?.trim().toUpperCase();
+const globalSymbol = !symbol ? _searchParams.get('global')?.trim().toUpperCase() : null;
 const stateLabels = {
   collected: '有数据', partial: '部分可用', unknown: '待核验', unavailable: '不可用',
   recent: '近期', stale: '较早',
@@ -26,6 +28,10 @@ function node(tag, value, className) {
 
 function productLink(code) {
   return '/futures?symbol=' + encodeURIComponent(code);
+}
+
+function globalProductLink(code) {
+  return '/futures?global=' + encodeURIComponent(code);
 }
 
 function formatSignedPct(val) {
@@ -65,7 +71,7 @@ function renderMarketRadar(radar, quantProvider) {
   titleWrap.append(
     node('h2', '全市场异动与对账雷达'),
     node('span', radar.observed_products
-      ? '已核验 ' + radar.observed_products + ' / 46 个活跃品种连续序列'
+      ? '已核验 ' + radar.observed_products + ' / ' + (radar.total_products || 80) + ' 个活跃品种连续序列'
       : '正在按序建立历史分位与跨品种利润缓存', 'futures-meta')
   );
   head.append(titleWrap);
@@ -183,6 +189,79 @@ function renderUniverse(data) {
       exchanges.get(key).push(product);
     }
     const sections = [];
+    const rawGlobals = Array.isArray(data.global_benchmarks) ? data.global_benchmarks : [];
+    const filteredGlobals = rawGlobals.filter(gb => {
+      if (activeArchetype !== 'all' && gb.archetype !== activeArchetype) return false;
+      return [gb.name, gb.code, gb.symbol, gb.exchange, gb.exchange_name, gb.archetype_label || '', (gb.domestic_symbols || []).join(' ')]
+        .join(' ').toUpperCase().includes(term);
+    });
+    if (filteredGlobals.length) {
+      const gSection = node('section', null, 'futures-group futures-global-group');
+      const gHeading = node('div', null, 'futures-group-heading');
+      gHeading.append(
+        node('h2', '全球外盘基准合约（NYMEX · ICE · COMEX · LME · CBOT · 24h）'),
+        node('span', String(filteredGlobals.length), 'futures-group-count')
+      );
+      const gGrid = node('div', null, 'futures-grid');
+      for (const gb of filteredGlobals) {
+        const link = node('a', null, 'futures-tile futures-global-tile');
+        link.href = globalProductLink(gb.code);
+        const identity = node('div', null, 'futures-tile-heading');
+        const nameBox = node('div', null, 'futures-tile-identity');
+        nameBox.append(
+          node('h3', gb.name),
+          node('p', gb.exchange + ':' + gb.code + ' · ' + gb.quote_unit, 'futures-meta')
+        );
+        const arrow = node('span', '↗', 'futures-tile-arrow');
+        arrow.setAttribute('aria-hidden', 'true');
+        identity.append(nameBox, arrow);
+        link.append(identity);
+
+        const qp = gb.quote_preview;
+        if (qp && qp.close != null) {
+          const quoteRow = node('div', null, 'futures-tile-quote');
+          quoteRow.append(node('strong', String(qp.close)));
+          const chgTxt = formatSignedPct(qp.change_pct);
+          if (chgTxt) {
+            const chg = node('span', chgTxt, 'futures-tile-chg');
+            chg.setAttribute('data-dir', qp.change_pct > 0 ? 'up' : qp.change_pct < 0 ? 'down' : 'flat');
+            quoteRow.append(chg);
+          }
+          link.append(quoteRow);
+          if (typeof qp.pct_5y === 'number' && Number.isFinite(qp.pct_5y)) {
+            const mini = node('div', null, 'futures-tile-pct');
+            const barTrack = node('span', null, 'futures-tile-pct-track');
+            const barFill = node('i');
+            barFill.setAttribute('data-zone', pctZone(qp.pct_5y));
+            barFill.setAttribute('style', 'width:' + Math.max(4, Math.min(100, qp.pct_5y)) + '%');
+            barTrack.append(barFill);
+            mini.append(barTrack, node('em', Math.round(qp.pct_5y) + '%分位'));
+            link.append(mini);
+          }
+          const foot = node('div', null, 'futures-tile-foot');
+          const parityStr = qp.rmb_equiv != null ? ('折约 ' + qp.rmb_equiv + ' ' + qp.rmb_unit) : (qp.data_as_of || '24h实时');
+          foot.append(node('span', parityStr, 'futures-tile-metrics'));
+          if (Array.isArray(gb.domestic_symbols) && gb.domestic_symbols.length) {
+            const domBadge = node('span', '联动 ' + gb.domestic_symbols.slice(0, 2).join('/'), 'futures-tile-tag');
+            domBadge.setAttribute('data-tone', 'neutral');
+            foot.append(domBadge);
+          }
+          link.append(foot);
+        } else {
+          const foot = node('div', null, 'futures-tile-foot');
+          foot.append(node('span', '24h 外盘盘口同步中…', 'futures-tile-metrics'));
+          if (Array.isArray(gb.domestic_symbols) && gb.domestic_symbols.length) {
+            const domBadge = node('span', '联动 ' + gb.domestic_symbols.slice(0, 2).join('/'), 'futures-tile-tag');
+            domBadge.setAttribute('data-tone', 'neutral');
+            foot.append(domBadge);
+          }
+          link.append(foot);
+        }
+        gGrid.append(link);
+      }
+      gSection.append(gHeading, gGrid);
+      sections.push(gSection);
+    }
     for (const [exchange, items] of exchanges) {
       const section = node('section', null, 'futures-group');
       const heading = node('div', null, 'futures-group-heading');
@@ -258,13 +337,21 @@ function renderUniverse(data) {
       sections.push(section);
     }
     groups.replaceChildren(...sections);
-    stateKey.hidden = products.length === 0;
-    status.textContent = products.length ? (data.refreshing ? '正在分批核验数据…' : '') : '没有符合条件的品种。';
+    stateKey.hidden = products.length === 0 && filteredGlobals.length === 0;
+    status.textContent = (products.length || filteredGlobals.length) ? (data.refreshing ? '正在分批核验数据…' : '') : '没有符合条件的品种。';
   }
   $('futures-search-label').hidden = false;
   $('futures-search').oninput = draw;
   root.replaceChildren(overview);
   draw();
+  if (Array.isArray(data.global_benchmarks) && data.global_benchmarks.some(g => !g.quote_preview) && typeof fetch === 'function') {
+    fetch('/api/futures/global/quotes?bg=1', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).then(payload => {
+      if (payload && Array.isArray(payload.benchmarks)) {
+        data.global_benchmarks = payload.benchmarks;
+        draw();
+      }
+    }).catch(() => {});
+  }
 }
 
 function sourceLink(source) {
@@ -544,6 +631,60 @@ function renderChainCanvas(card) {
   return wrap;
 }
 
+function renderGlobalLinkageCard(linkage) {
+  if (!linkage || linkage.status !== 'collected' || !Array.isArray(linkage.items) || !linkage.items.length) {
+    return null;
+  }
+  const section = node('section', null, 'futures-card futures-global-linkage');
+  const head = node('div', null, 'futures-global-linkage-head');
+  head.append(node('h3', '全球外盘锚与内外实时比价'));
+  if (linkage.usdcnh) {
+    head.append(node('span', '离岸汇率 USD/CNH ' + linkage.usdcnh, 'futures-meta'));
+  }
+  section.append(head);
+
+  for (const item of linkage.items) {
+    const row = node('div', null, 'futures-margin-row futures-global-row');
+    const top = node('div', null, 'futures-margin-head');
+    const leftTitle = node('div', null, 'futures-global-row-title');
+    const jumpLink = node('a', item.exchange + ' · ' + item.name + ' ↗', 'futures-chain-link');
+    jumpLink.href = globalProductLink(item.code);
+    leftTitle.append(jumpLink);
+    if (item.pct_5y != null) {
+      leftTitle.append(node('span', '近5年 ' + Math.round(item.pct_5y) + '%分位', 'futures-pill'));
+    }
+    const rightVal = node('div', null, 'futures-global-row-quote');
+    rightVal.append(node('strong', item.price + ' ' + item.quote_unit));
+    const chgTxt = formatSignedPct(item.change_pct);
+    if (chgTxt) {
+      const chg = node('span', chgTxt, 'futures-tile-chg');
+      chg.setAttribute('data-dir', item.change_pct > 0 ? 'up' : item.change_pct < 0 ? 'down' : 'flat');
+      rightVal.append(chg);
+    }
+    top.append(leftTitle, rightVal);
+    row.append(top);
+    if (item.parity?.note) {
+      row.append(node('p', item.parity.note, 'futures-margin-hint'));
+    }
+    const metaParts = [item.data_as_of, item.quote_time].filter(Boolean).join(' ');
+    const srcRow = node('p', null, 'futures-meta');
+    if (metaParts) srcRow.append(metaParts + ' · ');
+    srcRow.append(sourceLink(item.source));
+    row.append(srcRow);
+    section.append(row);
+  }
+
+  for (const sp of linkage.cross_spreads || []) {
+    const spRow = node('div', null, 'futures-margin-row futures-global-spread');
+    const spTop = node('div', null, 'futures-margin-head');
+    spTop.append(node('strong', sp.label), node('span', sp.value, 'futures-margin-val'));
+    spRow.append(spTop);
+    if (sp.hint) spRow.append(node('p', sp.hint, 'futures-meta'));
+    section.append(spRow);
+  }
+  return section;
+}
+
 function renderMarginsCard(margins) {
   if (!Array.isArray(margins) || !margins.length) return null;
   const section = node('section', null, 'futures-card');
@@ -705,23 +846,47 @@ function renderCard(card) {
       reason: [trend.label, trend.reason, trendObservation.reason].filter(Boolean).join(' '),
     };
   }
+  const cardInsights = card.card_insights || {};
+  function appendInsightTag(parent, badgeText, tone) {
+    if (!badgeText) return;
+    const pill = node('span', badgeText, 'futures-insight-pill');
+    if (tone) pill.setAttribute('data-tone', tone);
+    parent.append(pill);
+  }
+  function renderTechnicalMatrixInto(section, techList) {
+    if (!Array.isArray(techList) || !techList.length) return;
+    const wrap = node('div', null, 'futures-tech-matrix');
+    for (const item of techList) {
+      const row = node('div', null, 'futures-tech-item');
+      const top = node('div', null, 'futures-tech-head');
+      const left = node('div', null, 'futures-tech-title-wrap');
+      left.append(node('strong', item.name));
+      appendInsightTag(left, item.badge, item.tone);
+      top.append(left, node('span', item.reading, 'futures-tech-reading'));
+      row.append(top, node('p', item.explain, 'futures-tech-explain'));
+      wrap.append(row);
+    }
+    section.append(wrap);
+  }
+
   marketAnalysis.append(
     node('h2', '技术与持仓', 'futures-section-title'),
     observation('技术面', trendObservation, (section, v) => {
-      let metrics = section;
       if (trend) {
         section.id = 'brief-T1';
         section.append(node('strong', trend.label), node('p', trend.reason, 'futures-meta'));
-        metrics = node('details');
-        metrics.append(node('summary', '查看技术指标'));
-        section.append(metrics);
       }
+      renderTechnicalMatrixInto(section, cardInsights.technicals);
+      const metrics = node('details', null, 'futures-tech-raw-details');
+      metrics.append(node('summary', '查看技术指标'));
       facts(metrics, [
-        ['20 / 60 日指数均线', [value(v.ema20), value(v.ema60)].join(' / ')],
+        ['MA5 / MA10 / MA20 / MA60', [v.ma5, v.ma10, v.ma20, v.ma60].map(n => value(n)).join(' / ')],
+        ['20 / 60 日指数均线（EMA）', [value(v.ema20), value(v.ema60)].join(' / ')],
         ['14 日趋势强度（ADX）', v.adx14], ['14 日平均真实波幅（ATR）', v.atr14],
         ['20 / 60 日年化波动率', [value(v.volatility20_pct, '%'), value(v.volatility60_pct, '%')].join(' / ')],
         ['20 / 60 / 250 日区间位置', [v.range20_pct, v.range60_pct, v.range250_pct].map(n => value(n, '%')).join(' / ')],
       ]);
+      section.append(metrics);
     }),
     observation('资金面 · 成交与持仓', card.positioning, (section, v) => {
       facts(section, [
@@ -729,13 +894,80 @@ function renderCard(card) {
         ['持仓较上一条日线变化' + (v.previous_date ? '（' + v.previous_date + '）' : ''), v.change, '手'],
         ['成交量 / 持仓量', v.volume_to_interest],
       ]);
+      const vti = typeof v.volume_to_interest === 'number' ? v.volume_to_interest : null;
+      const oiChg = typeof v.change === 'number' ? v.change : null;
+      if (vti !== null || oiChg !== null) {
+        const posBox = node('div', null, 'futures-insight-box');
+        const vtiDesc = vti !== null
+          ? (vti >= 1.2 ? '投机换手极度活跃（成交/持仓比 ≥ 1.2，短线日内博弈浓厚）'
+            : vti >= 0.5 ? '盘面交投适中（成交/持仓比 ' + vti + '）'
+            : '隔夜持仓锁仓为主（成交/持仓比 < 0.5，产业套保与中线配置盘沉淀）')
+          : '';
+        const oiDesc = oiChg !== null
+          ? (oiChg > 0 ? '总持仓较上日增仓 +' + oiChg.toLocaleString('zh-CN') + ' 手（场外增量资金入场博弈，分歧或趋势能量积聚）。'
+            : oiChg < 0 ? '总持仓较上日减仓 ' + oiChg.toLocaleString('zh-CN') + ' 手（存量资金止盈止损离场或移仓换月）。'
+            : '总持仓与上日持平。')
+          : '';
+        posBox.append(node('p', [vtiDesc, oiDesc].filter(Boolean).join('；'), 'futures-insight-line'));
+        section.append(posBox);
+      }
       section.append(node('p', '连续序列可能换月。手数反映市场参与度，资金净额须有独立的资金数据。', 'futures-meta'));
     }),
     observation('交易所会员排名', card.rankings, (section, v) => {
       const labels = {volume: '成交', long: '持买', short: '持卖'};
-      section.append(node('p', v.contract.toUpperCase(), 'futures-meta'));
+      const headRow = node('div', null, 'futures-insight-head');
+      headRow.append(node('span', '统计合约/口径：' + v.contract.toUpperCase(), 'futures-meta'));
+      const rkInsight = cardInsights.rankings;
+      if (rkInsight) appendInsightTag(headRow, rkInsight.badge, rkInsight.tone);
+      section.append(headRow);
       facts(section, Object.entries(v.sides).map(([key, side]) =>
         [labels[key] + '上榜 ' + side.ranked_members + ' 家合计', side.quantity_sum, '手']));
+      if (rkInsight) {
+        const rkBox = node('div', null, 'futures-insight-box');
+        const totalLS = (rkInsight.long_sum || 0) + (rkInsight.short_sum || 0);
+        if (totalLS > 0) {
+          const longPct = Math.round((rkInsight.long_sum / totalLS) * 100);
+          const bar = node('div', null, 'futures-tug-bar');
+          const bFill = node('span', null, 'futures-tug-bull');
+          bFill.setAttribute('style', 'width:' + longPct + '%');
+          const sFill = node('span', null, 'futures-tug-bear');
+          sFill.setAttribute('style', 'width:' + (100 - longPct) + '%');
+          bar.append(bFill, sFill);
+          rkBox.append(bar);
+        }
+        rkBox.append(node('p', rkInsight.summary, 'futures-insight-line'));
+        if ((rkInsight.top_long?.length || 0) > 0 || (rkInsight.top_short?.length || 0) > 0) {
+          const seatGrid = node('div', null, 'futures-seat-split');
+          const mkCol = (colTitle, rows, sideDir) => {
+            const col = node('div', null, 'futures-seat-col');
+            col.append(node('h4', colTitle));
+            for (const m of rows) {
+              const r = node('div', null, 'futures-seat-row');
+              const chgNum = Number(m.change || 0);
+              const chgStr = chgNum > 0 ? '+' + chgNum.toLocaleString('zh-CN') : chgNum.toLocaleString('zh-CN');
+              const chgEl = node('em', chgStr, 'futures-seat-chg');
+              chgEl.setAttribute('data-chg', chgNum > 0 ? 'up' : chgNum < 0 ? 'down' : 'flat');
+              const cleanMember = String(m.member || '').replace(/[（(]代客[）)]/g, '').trim();
+              const nameEl = node('span', m.rank + '. ' + cleanMember, 'futures-seat-name');
+              nameEl.title = String(m.member || '');
+              r.append(
+                nameEl,
+                node('strong', Number(m.quantity || 0).toLocaleString('zh-CN'), 'futures-seat-qty'),
+                chgEl
+              );
+              col.append(r);
+            }
+            col.setAttribute('data-side', sideDir);
+            return col;
+          };
+          seatGrid.append(
+            mkCol('前五多头主力席位（持买 / 日增减）', rkInsight.top_long || [], 'long'),
+            mkCol('前五空头主力席位（持卖 / 日增减）', rkInsight.top_short || [], 'short')
+          );
+          rkBox.append(seatGrid);
+        }
+        section.append(rkBox);
+      }
       if (v.notice) section.append(node('p', v.notice, 'futures-meta'));
     }),
   );
@@ -744,19 +976,57 @@ function renderCard(card) {
   if (chainCanvas) panels.append(chainCanvas);
   panels.append(market);
 
+  const globalLinkCard = renderGlobalLinkageCard(card.global_linkage);
+  if (globalLinkCard) physical.append(globalLinkCard);
+
   const marginsCard = renderMarginsCard(card.margins);
   if (marginsCard) physical.append(marginsCard);
 
   physical.append(
-    observation('现货基差', card.basis, (section, v) => facts(section, [
-      ['现货价', v.spot_price, v.quote_unit], [(v.futures_contract?.toUpperCase() || '合约未提供') + ' 期货价', v.futures_price, v.quote_unit],
-      ['现货减期货', v.basis, v.quote_unit],
-      ['基差率（基差 / 现货价）', v.basis_rate_pct, '%'],
-    ])),
+    observation('现货基差', card.basis, (section, v) => {
+      const bIns = cardInsights.basis;
+      if (bIns) {
+        const bHead = node('div', null, 'futures-insight-head');
+        appendInsightTag(bHead, bIns.badge, bIns.tone);
+        section.append(bHead);
+      }
+      facts(section, [
+        ['现货价', v.spot_price, v.quote_unit], [(v.futures_contract?.toUpperCase() || '合约未提供') + ' 期货价', v.futures_price, v.quote_unit],
+        ['现货减期货', v.basis, v.quote_unit],
+        ['基差率（基差 / 现货价）', v.basis_rate_pct, '%'],
+      ]);
+      if (bIns) {
+        const box = node('div', null, 'futures-insight-box');
+        const addRow = (kicker, text) => {
+          const p = node('p', null, 'futures-insight-line');
+          p.append(node('strong', kicker + '：'), text);
+          box.append(p);
+        };
+        addRow('当前什么水平', bIns.level_summary);
+        addRow('为什么有此基差', bIns.why_exists);
+        addRow('对行情影响', bIns.market_impact);
+        section.append(box);
+      }
+    }),
     observation('仓单库存', card.inventory, (section, v) => {
+      const iIns = cardInsights.inventory;
+      if (iIns) {
+        const iHead = node('div', null, 'futures-insight-head');
+        appendInsightTag(iHead, iIns.badge, iIns.tone);
+        section.append(iHead);
+      }
       facts(section, [['仓单', v.quantity, v.unit], ['日变化', v.change, v.unit]]);
       const scope = [v.segment, v.basis].filter(Boolean).join(' · ');
       if (scope) section.append(node('p', scope, 'futures-meta'));
+      if (iIns) {
+        const box = node('div', null, 'futures-insight-box');
+        const p1 = node('p', null, 'futures-insight-line');
+        p1.append(node('strong', '仓单量级解读：'), iIns.status_summary);
+        const p2 = node('p', null, 'futures-insight-line');
+        p2.append(node('strong', '对行情影响：'), iIns.market_impact);
+        box.append(p1, p2);
+        section.append(box);
+      }
     }),
     observation('现货历史', card.spot_history, (section, v) => {
       section.append(node('p', v.first_date + ' 至 ' + v.last_date + ' · ' + v.unit, 'futures-meta'));
@@ -787,6 +1057,8 @@ function renderCard(card) {
         'spec_long_margin_pct', 'spec_short_margin_pct'], v.contracts, '交易参数')),
   );
   if (brief?.fundamentals) physicalTitle.after(fundamentalChanges(brief.fundamentals));
+  const fundRes = typeof fundamentalResearchCard === 'function' ? fundamentalResearchCard(card) : null;
+  if (fundRes) physicalTitle.after(fundRes);
   panels.append(physical, marketAnalysis);
   const scenariosCard = renderScenariosCard(card.causal_view);
   if (scenariosCard) panels.append(scenariosCard);
@@ -797,9 +1069,224 @@ function renderCard(card) {
   } else root.replaceChildren(panels);
 }
 
+function renderGlobalCard(card) {
+  $('futures-title').textContent = card.name;
+  $('futures-meta').textContent = card.exchange + ':' + card.code + ' · ' + card.exchange_name +
+    (card.archetype_label ? ' · ' + card.archetype_label : '');
+  $('futures-meta').hidden = false;
+  document.title = card.name + ' · 全球外盘期货 · Prism';
+
+  const panels = node('div', null, 'futures-panels');
+
+  const hero = node('section', null, 'futures-card futures-causal-hero');
+  hero.setAttribute('aria-label', '外盘基准核心定位与历史分位');
+  const tags = node('div', null, 'futures-causal-tags');
+  const exchPill = node('span', card.exchange + ' 24h 全球基准', 'futures-pill');
+  exchPill.setAttribute('data-tone', 'accent');
+  tags.append(exchPill);
+  if (card.archetype_label) tags.append(node('span', card.archetype_label, 'futures-pill'));
+  if (card.usdcnh) tags.append(node('span', '离岸汇率 USD/CNH ' + card.usdcnh, 'futures-pill'));
+  hero.append(tags);
+
+  if (card.role_note) {
+    hero.append(node('h2', card.role_note, 'futures-causal-headline'));
+  }
+  if (card.parity?.note) {
+    hero.append(node('p', '内外盘折算参考：' + card.parity.note, 'futures-causal-explain'));
+  }
+
+  const pct5 = card.percentiles?.close_pct_5y;
+  if (typeof pct5 === 'number' && Number.isFinite(pct5)) {
+    const thermoGrid = node('div', null, 'futures-thermometers');
+    const box = node('div', null, 'futures-thermo');
+    const top = node('div', null, 'futures-thermo-head');
+    top.append(node('span', '近 5 年外盘价格历史分位', 'futures-thermo-label'), node('strong', pct5 + '% 分位'));
+    const track = node('div', null, 'futures-thermo-track');
+    const fill = node('span', null, 'futures-thermo-fill');
+    const pct = Math.max(0, Math.min(100, Number(pct5) || 0));
+    fill.setAttribute('data-zone', pctZone(pct));
+    fill.setAttribute('style', 'width:' + pct + '%');
+    const pin = node('i', null, 'futures-thermo-pin');
+    pin.setAttribute('style', 'left:' + pct + '%');
+    track.append(fill, pin);
+    const scale = node('div', null, 'futures-thermo-scale');
+    scale.append(node('span', '0% 五年低位'), node('em', pct + '% 分位'), node('span', '100% 五年高位'));
+    box.append(top, track, scale);
+    thermoGrid.append(box);
+    hero.append(thermoGrid);
+  }
+  panels.append(hero);
+
+  const market = observation('外盘连续日线与实时盘口', card.market, (section, values) => {
+    const timeMeta = [values.series_symbol, values.quote_time ? ('北京时间 ' + values.quote_time + ' 刷新') : ''].filter(Boolean).join(' · ');
+    section.append(node('p', timeMeta, 'futures-meta'));
+    const priceHero = node('div', null, 'futures-price');
+    const headline = node('div');
+    headline.append(node('strong', value(values.close)));
+    if (values.quote_unit) headline.append(node('span', values.quote_unit, 'futures-price-unit'));
+    const chgTxt = formatSignedPct(values.change_pct);
+    if (chgTxt) {
+      const chg = node('span', chgTxt, 'futures-tile-chg');
+      chg.setAttribute('data-dir', values.change_pct > 0 ? 'up' : values.change_pct < 0 ? 'down' : 'flat');
+      headline.append(chg);
+    }
+    priceHero.append(node('span', '最新价'), headline);
+    section.append(priceHero);
+
+    const points = (values.bars || []).filter(bar => Number.isFinite(bar.close));
+    if (points.length > 1) {
+      const legend = node('div', null, 'futures-chart-legend');
+      legend.append(
+        node('span', '— 收盘价', 'futures-legend-close'),
+        node('span', '— EMA20 短均线', 'futures-legend-ema20'),
+        node('span', '-- EMA60 中均线', 'futures-legend-ema60')
+      );
+      const chart = node('canvas', null, 'futures-chart');
+      chart.width = 900;
+      chart.height = 190;
+      chart.setAttribute('role', 'img');
+      chart.setAttribute('aria-label', card.name + '日线及均线走势');
+      const span = node('p', null, 'futures-chart-dates');
+      span.append(node('span', points[0].date), node('span', points.at(-1).date));
+      section.append(legend, chart, span);
+      const prices = points.map(point => point.close);
+      const ema20 = computeEma(prices, 20);
+      const ema60 = computeEma(prices, 60);
+      const allVals = [...prices, ...ema20, ...ema60];
+      const min = Math.min(...allVals);
+      const max = Math.max(...allVals);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          const ctx = chart.getContext('2d');
+          if (!ctx) return;
+          const accent = typeof getComputedStyle === 'function' ? getComputedStyle(chart).color : '#256451';
+          const plotSeries = (arr, color, width, dash = []) => {
+            ctx.save();
+            ctx.strokeStyle = color;
+            ctx.lineWidth = width;
+            if (ctx.setLineDash) ctx.setLineDash(dash);
+            ctx.beginPath();
+            arr.forEach((price, index) => {
+              const x = 6 + index * (chart.width - 12) / (arr.length - 1);
+              const y = max === min ? chart.height / 2 : 14 + (max - price) * (chart.height - 28) / (max - min);
+              if (index === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            });
+            ctx.stroke();
+            ctx.restore();
+          };
+          plotSeries(ema60, '#6366f1', 1.6, [6, 4]);
+          plotSeries(ema20, '#d97706', 1.9);
+          plotSeries(prices, accent, 2.8);
+        });
+      }
+    }
+    facts(section, [
+      ['开盘', values.open, values.quote_unit],
+      ['最高', values.high, values.quote_unit],
+      ['最低', values.low, values.quote_unit],
+      ['昨结', values.prev_settle, values.quote_unit],
+    ]);
+    if (points.length) {
+      const history = node('details');
+      history.append(node('summary', '近 ' + points.length + ' 条外盘日线'));
+      table(history, '交易日', 'date', ['open', 'high', 'low', 'close'], [...points].reverse(), '外盘连续日线历史');
+      section.append(history);
+    }
+  }, 'h2');
+  market.classList.add('futures-card-market');
+  panels.append(market);
+
+  const leftCol = node('div', null, 'futures-panel-group');
+  leftCol.append(node('h2', '国内联动与跨市价差', 'futures-section-title'));
+  const peersCard = node('section', null, 'futures-card');
+  peersCard.append(node('h3', '对应国内期货品种与内外比价'));
+  if (Array.isArray(card.domestic_peers) && card.domestic_peers.length) {
+    for (const dp of card.domestic_peers) {
+      const row = node('div', null, 'futures-margin-row');
+      const top = node('div', null, 'futures-margin-head');
+      const pLink = node('a', dp.name + ' (' + dp.symbol + ') ↗', 'futures-chain-link');
+      pLink.href = productLink(dp.symbol);
+      top.append(pLink);
+      if (dp.close != null) {
+        const chgTxt = formatSignedPct(dp.change_pct);
+        top.append(node('span', '国内收盘 ' + dp.close + (chgTxt ? ' (' + chgTxt + ')' : ''), 'futures-margin-val'));
+      } else {
+        top.append(node('span', '点击进入国内品种页核验', 'futures-meta'));
+      }
+      row.append(top);
+      if (dp.parity_note) row.append(node('p', dp.parity_note, 'futures-margin-hint'));
+      peersCard.append(row);
+    }
+  } else {
+    peersCard.append(node('p', '暂无直接映射品种。', 'futures-meta'));
+  }
+  for (const sp of card.cross_spreads || []) {
+    const spRow = node('div', null, 'futures-margin-row');
+    const spTop = node('div', null, 'futures-margin-head');
+    spTop.append(node('strong', sp.label), node('span', sp.value, 'futures-margin-val'));
+    spRow.append(spTop);
+    if (sp.hint) spRow.append(node('p', sp.hint, 'futures-meta'));
+    peersCard.append(spRow);
+  }
+  leftCol.append(peersCard);
+
+  const rightCol = node('div', null, 'futures-panel-group');
+  rightCol.append(
+    node('h2', '外盘技术结构', 'futures-section-title'),
+    observation('技术面指标与多维诊断', card.technicals, (section, v) => {
+      const gTechList = card.card_insights?.technicals || [];
+      if (gTechList.length) {
+        const wrap = node('div', null, 'futures-tech-matrix');
+        for (const item of gTechList) {
+          const row = node('div', null, 'futures-tech-item');
+          const top = node('div', null, 'futures-tech-head');
+          const left = node('div', null, 'futures-tech-title-wrap');
+          left.append(node('strong', item.name));
+          if (item.badge) {
+            const pill = node('span', item.badge, 'futures-insight-pill');
+            if (item.tone) pill.setAttribute('data-tone', item.tone);
+            left.append(pill);
+          }
+          top.append(left, node('span', item.reading, 'futures-tech-reading'));
+          row.append(top, node('p', item.explain, 'futures-tech-explain'));
+          wrap.append(row);
+        }
+        section.append(wrap);
+      }
+      const rawDet = node('details', null, 'futures-tech-raw-details');
+      rawDet.append(node('summary', '查看技术指标'));
+      facts(rawDet, [
+        ['MA5 / MA10 / MA20 / MA60', [v.ma5, v.ma10, v.ma20, v.ma60].map(n => value(n)).join(' / ')],
+        ['20 / 60 日指数均线', [value(v.ema20), value(v.ema60)].join(' / ')],
+        ['14 日趋势强度（ADX）', v.adx14],
+        ['14 日平均真实波幅（ATR）', v.atr14],
+        ['20 / 60 日年化波动率', [value(v.volatility20_pct, '%'), value(v.volatility60_pct, '%')].join(' / ')],
+        ['20 / 60 / 250 日区间位置', [v.range20_pct, v.range60_pct, v.range250_pct].map(n => value(n, '%')).join(' / ')],
+      ]);
+      section.append(rawDet);
+    })
+  );
+  panels.append(leftCol, rightCol);
+  root.replaceChildren(panels);
+}
+
 let overviewTimer;
+let overviewDeferredOnHidden = false;
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && overviewDeferredOnHidden && !symbol && !globalSymbol) {
+      overviewDeferredOnHidden = false;
+      load(true);
+    }
+  });
+}
 async function load(background = false) {
   clearTimeout(overviewTimer);
+  if (background && typeof document !== 'undefined' && document.hidden) {
+    overviewDeferredOnHidden = true;
+    return;
+  }
   if (!background) {
     root.setAttribute('aria-busy', 'true');
     status.textContent = '正在读取…';
@@ -807,7 +1294,7 @@ async function load(background = false) {
   }
   try {
     let data = null;
-    if (!background && !symbol) {
+    if (!background && !symbol && !globalSymbol) {
       const boot = $('futures-bootstrap');
       if (boot && typeof boot.textContent === 'string' && boot.textContent.trim()) {
         try {
@@ -820,7 +1307,12 @@ async function load(background = false) {
       }
     }
     if (!data) {
-      const path = symbol ? '/api/futures/' + encodeURIComponent(symbol) + '/card' : '/api/futures/universe';
+      const basePath = symbol
+        ? '/api/futures/' + encodeURIComponent(symbol) + '/card'
+        : globalSymbol
+          ? '/api/futures/global/' + encodeURIComponent(globalSymbol) + '/card'
+          : '/api/futures/universe';
+      const path = background ? basePath + '?bg=1' : basePath;
       const response = await fetch(path, {cache: 'no-store'});
       if (response.status === 401 || response.status === 403) {
         location.assign('/login');
@@ -847,6 +1339,17 @@ async function load(background = false) {
           summary: [pct5 != null ? ('近5年 ' + pct5 + '% 分位') : '', headline].filter(Boolean).join(' · ')
         });
       }
+    } else if (globalSymbol) {
+      renderGlobalCard(data);
+      if (typeof window !== 'undefined' && window.PrismFuturesCopilot) {
+        const pct5 = data.percentiles?.close_pct_5y;
+        window.PrismFuturesCopilot.setContext({
+          surface: 'futures_global_detail',
+          symbol: data.symbol || ('HF_' + globalSymbol),
+          name: data.name || globalSymbol,
+          summary: [data.exchange_name || data.exchange, pct5 != null ? ('近5年 ' + pct5 + '% 分位') : '', data.role_note || ''].filter(Boolean).join(' · ')
+        });
+      }
     } else {
       const focused = root.contains && root.contains(document.activeElement) && document.activeElement.getAttribute('href');
       renderUniverse(data);
@@ -858,6 +1361,9 @@ async function load(background = false) {
       }
       if (focused) [...root.querySelectorAll('.futures-tile')].find(link => link.getAttribute('href') === focused)?.focus();
       if (data.refreshing) overviewTimer = setTimeout(() => load(true), 10000);
+    }
+    if (typeof window !== 'undefined' && window.PrismGlossary && typeof window.PrismGlossary.scan === 'function') {
+      window.PrismGlossary.scan(root);
     }
   } catch (error) {
     if (background) return;
@@ -875,24 +1381,24 @@ const OVERVIEW_TOUR_STEPS = [
     sel: '.futures-radar',
     title: '全市场异动与自动对账雷达',
     text: '一进页面先看这里：系统自动筛出近 5 年价格高低极值（≥82% / ≤18% 分位）、产业链利润极值与主力换月跳空提醒，不用逐个品种翻找。',
-    note: '运转机制：后台每 30 分钟自动巡检 46 个品种并重算雷达，无需手动刷新触发。',
+    note: '运转机制：后台每 30 分钟自动巡检国内 80 个活跃品种与 16 个全球外盘基准并重算雷达，无需手动刷新触发。',
   },
   {
-    sel: '.futures-archetype-bar, #futures-search-label',
-    title: '按产业定价逻辑筛选与搜索',
-    text: '按「黑色建材、有色贵金属、能化航运、农牧油脂」等产业原型一键归类，也可在右上角直接输入品种名称或代码定位。',
+    sel: '.futures-global-group, .futures-archetype-bar',
+    title: '全球外盘基准与产业定价筛选',
+    text: '24 小时实时同步 NYMEX 原油、ICE 布伦特、COMEX 金银、LME 有色与 CBOT 农产品 16 个外盘基准及人民币折算价；也可按六大产业原型一键筛选国内 80 个活跃品种。',
     note: null,
   },
   {
     sel: '.futures-tile',
     title: '品种卡片：5 年分位、同期季节性与基差/仓单信号',
-    text: '卡片直观展示最新收盘、涨跌幅与 5 年历史分位条；底部直接标出历年同期分位与持仓拥挤分位，并在触发基差升贴水、仓单去累库或历史极值时高亮短标签，点进即可查看全产业链因果画布。',
+    text: '卡片直观展示最新收盘、涨跌幅与 5 年历史分位条；底部直接标出历年同期分位与持仓拥挤分位，并在触发基差升贴水、仓单去累库或历史极值时高亮短标签，悬停带虚线术语可查看通俗解释。',
     note: null,
   },
   {
     sel: '#futuresCopilotLauncher, #accountMenuWrap',
-    title: '私人投研助理、盯盘守望与画像模板',
-    text: '按 ⌘K 呼出随行 Agent（自动关联当前品种分位与你的私人仓位底牌，账号间严格物理隔离）；右上角个人菜单可一键套用投研画像模板、设置 0-Token 价格盯盘推送或切换默认模型。',
+    title: '私人投研助理、瞬时识图与问题反馈',
+    text: '按 ⌘K 呼出随行 Agent（自动关联当前品种分位与你的私人仓位底牌，支持 Ctrl+V 阅后即焚识图与零上下文污染的问题上报）；右上角个人菜单可配置投研画像、0-Token 价格盯盘或默认模型。',
     note: '随时点击右上角「?」可再次打开本指引。',
   },
 ];
@@ -909,6 +1415,18 @@ const DETAIL_TOUR_STEPS = [
     title: '四段式产业链传导与期股联动',
     text: '串联「上游原料 → 中游盘面利润阀门 → 本品种期现库存 → 下游映射 A 股」，自动识别期强股弱 / 股强期弱，点击关联 A 股可直接跳回 Prism 个股研究。',
     note: null,
+  },
+  {
+    sel: '.futures-fund-research, .futures-global-linkage',
+    title: '买方 vs 卖方基本面研究 & 内外盘实时比价',
+    text: '在基本面顶部提炼「卖方主流共识（供需平衡表与成本估值）」与「买方交易预期差（多空抓手与抢跑计价）」，支持一键触发 AI 深度研判（7日缓存），并实时对照外盘基准折人民币比价与近 30 日机构研报脉络。',
+    note: null,
+  },
+  {
+    sel: '.futures-insight-box, .futures-tech-matrix, .futures-seats-tug',
+    title: '现货基差成因 · 仓单折算 · 五维技术指标与前20会员席位',
+    text: '自动定性现货升贴水成因与收敛推演、将郑商所“张”折算为实物吨位，同时展开均线/MACD/KDJ/BOLL/RSI&ATR 五维技术指标解读及交易所前 20 主力多空席位对比。',
+    note: '鼠标悬停带虚线的专业指标名称可随时查看白话释义。',
   },
   {
     sel: '.futures-interpretation, .futures-card-market',
@@ -1080,7 +1598,7 @@ function startFuturesTour() {
   if (!document.body) return;
   markGuideSeen();
   closeFuturesTour(false);
-  const rawSteps = symbol ? DETAIL_TOUR_STEPS : OVERVIEW_TOUR_STEPS;
+  const rawSteps = (symbol || globalSymbol) ? DETAIL_TOUR_STEPS : OVERVIEW_TOUR_STEPS;
   const activeSteps = rawSteps.filter(s => !s.sel || findVisibleTarget(s.sel));
   const steps = activeSteps.length ? activeSteps : [OVERVIEW_TOUR_STEPS.at(-1)];
   const reposition = () => positionFuturesTour();
@@ -1114,6 +1632,6 @@ try {
 $('futures-help-btn')?.addEventListener?.('click', startFuturesTour);
 $('futures-guide-start')?.addEventListener?.('click', startFuturesTour);
 $('futures-guide-dismiss')?.addEventListener?.('click', markGuideSeen);
-$('all-futures').hidden = !symbol;
+$('all-futures').hidden = !(symbol || globalSymbol);
 retry.addEventListener('click', () => load());
 load();

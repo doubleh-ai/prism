@@ -1,5 +1,137 @@
 'use strict';
 
+function getCsrfToken() {
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') return '';
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
+function fundamentalResearchCard(card) {
+  const fr = card.fundamental_research;
+  if (!fr) return null;
+  const section = node('section', null, 'futures-card futures-fund-research');
+  section.setAttribute('aria-label', '基本面研究与买卖方主流观点');
+
+  const head = node('div', null, 'futures-fund-research-head');
+  const titleWrap = node('div', null, 'futures-fund-research-title');
+  titleWrap.append(node('h3', '基本面研究 · 买方 vs 卖方主流博弈'));
+  if (fr.regime_tag) {
+    const tag = node('span', fr.regime_tag, 'futures-pill');
+    tag.setAttribute('data-tone', 'accent');
+    titleWrap.append(tag);
+  }
+  head.append(titleWrap);
+
+  const actions = node('div', null, 'futures-fund-research-actions');
+  const modeNote = node('span', fr.ai_deep?.cached_at ? ('AI 深度研判 · ' + fr.ai_deep.cached_at) : '实证规则秒出底稿', 'futures-meta');
+  const aiBtn = node('button', fr.ai_deep ? '↻ 刷新 AI 深度研判' : 'AI 深度基本面研判', 'futures-chain-warm futures-fund-ai-btn');
+  aiBtn.type = 'button';
+  aiBtn.title = '基于当期库存、基差、利润、外盘比价与近30日机构研报生成买方/卖方深度博弈研判（7日缓存复用）';
+  actions.append(modeNote, aiBtn);
+  head.append(actions);
+  section.append(head);
+
+  const body = node('div', null, 'futures-fund-research-body');
+  section.append(body);
+
+  function renderBody(aiDeep) {
+    body.replaceChildren();
+    const contradiction = aiDeep?.core_contradiction || fr.core_contradiction;
+    if (contradiction) {
+      const thesisBox = node('div', null, 'futures-fund-thesis');
+      thesisBox.append(node('strong', '核心定价矛盾：'), node('span', contradiction));
+      body.append(thesisBox);
+    }
+
+    const cols = node('div', null, 'futures-fund-columns');
+
+    const sellCard = node('div', null, 'futures-fund-col');
+    sellCard.setAttribute('data-side', 'sell');
+    const sellHead = node('div', null, 'futures-fund-col-head');
+    sellHead.append(
+      node('h4', '卖方主流共识'),
+      node('span', '供需平衡表 · 库存与成本估值', 'futures-meta')
+    );
+    sellCard.append(sellHead);
+    const sellList = node('ul', null, 'futures-fund-list');
+    const sellItems = (aiDeep?.sell_side_consensus?.length ? aiDeep.sell_side_consensus : fr.sell_side_consensus) || [];
+    for (const item of sellItems) {
+      sellList.append(node('li', item));
+    }
+    sellCard.append(sellList);
+
+    const buyCard = node('div', null, 'futures-fund-col');
+    buyCard.setAttribute('data-side', 'buy');
+    const buyHead = node('div', null, 'futures-fund-col-head');
+    buyHead.append(
+      node('h4', '买方交易逻辑与预期差'),
+      node('span', '边际斜率 · 赔率与抢跑计价', 'futures-meta')
+    );
+    buyCard.append(buyHead);
+
+    const bullRow = node('p', null, 'futures-fund-stance');
+    bullRow.setAttribute('data-dir', 'bull');
+    bullRow.append(node('strong', '多头抓手：'), node('span', aiDeep?.buy_side_bull || fr.buy_side_focus?.bull_thesis || ''));
+
+    const bearRow = node('p', null, 'futures-fund-stance');
+    bearRow.setAttribute('data-dir', 'bear');
+    bearRow.append(node('strong', '空头抓手：'), node('span', aiDeep?.buy_side_bear || fr.buy_side_focus?.bear_thesis || ''));
+
+    const gapRow = node('p', null, 'futures-fund-stance');
+    gapRow.setAttribute('data-dir', 'gap');
+    gapRow.append(node('strong', '计价体检：'), node('span', aiDeep?.expectation_gap || fr.buy_side_focus?.pricing_check || ''));
+
+    buyCard.append(bullRow, bearRow, gapRow);
+    cols.append(sellCard, buyCard);
+    body.append(cols);
+
+    const signposts = (aiDeep?.key_signposts?.length ? aiDeep.key_signposts : fr.signposts) || [];
+    if (signposts.length) {
+      const spWrap = node('div', null, 'futures-fund-signposts');
+      spWrap.append(node('span', '证伪观测路标：', 'futures-meta'));
+      for (const sp of signposts) {
+        spWrap.append(node('span', sp, 'futures-pill'));
+      }
+      body.append(spWrap);
+    }
+  }
+
+  renderBody(fr.ai_deep || null);
+
+  aiBtn.addEventListener('click', async () => {
+    if (aiBtn.disabled) return;
+    aiBtn.disabled = true;
+    const prevTxt = aiBtn.textContent;
+    aiBtn.textContent = 'AI 深度研判中…';
+    try {
+      const headers = {'X-Requested-With': 'XMLHttpRequest'};
+      const csrf = getCsrfToken();
+      if (csrf) headers['X-CSRF-Token'] = csrf;
+      const resp = await fetch('/api/futures/' + encodeURIComponent(card.symbol) + '/fundamental-research', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ai_deep) {
+        throw new Error(typeof data.detail === 'string' ? data.detail : '深度研判暂不可用，请稍后重试');
+      }
+      fr.ai_deep = data.ai_deep;
+      renderBody(data.ai_deep);
+      modeNote.textContent = 'AI 深度研判 · ' + (data.ai_deep.cached_at || '刚刚更新');
+      aiBtn.textContent = '↻ 刷新 AI 深度研判';
+    } catch (err) {
+      modeNote.textContent = err instanceof Error ? err.message : '请求异常';
+      aiBtn.textContent = prevTxt;
+    } finally {
+      aiBtn.disabled = false;
+    }
+  });
+
+  return section;
+}
+
 function fundamentalChanges(data) {
   const section = node('section', null, 'futures-card');
   section.append(node('h3', '基本面变化'));
@@ -72,6 +204,26 @@ function institutionViews(data) {
     source.append(report.published_on + ' · ', sourceLink({name: report.title + location, url: report.url}));
     entry.append(source);
     content.append(entry);
+  }
+  const historyItems = data.history_items || [];
+  if (historyItems.length) {
+    const histBox = node('details', null, 'futures-inst-history');
+    histBox.append(node('summary', '查看近 ' + (data.window_days || 30) + ' 日历史研报观点脉络（' + historyItems.length + ' 期）'));
+    const histList = node('div', null, 'futures-inst-history-list');
+    for (const h of historyItems) {
+      const row = node('div', null, 'futures-evidence-row futures-inst-history-row');
+      const hBadge = node('span', sides[h.stance] || h.stance, 'futures-stance-pill');
+      hBadge.setAttribute('data-stance', h.stance || 'unclassified');
+      row.append(node('strong', h.published_on + ' · ' + h.institution), hBadge);
+      row.append(node('p', h.summary || h.anchor || ''));
+      const hSrc = node('p', null, 'futures-meta');
+      const loc = h.locator ? ' · ' + h.locator : '';
+      hSrc.append(sourceLink({name: h.title + loc, url: h.url}));
+      row.append(hSrc);
+      histList.append(row);
+    }
+    histBox.append(histList);
+    content.append(histBox);
   }
   const missing = data.missing_sides.map(side => sides[side]).filter(Boolean);
   if (missing.length) content.append(node('p', '本期研报未明确给出' + missing.join('、') + '判断。', 'futures-meta'));
