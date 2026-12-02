@@ -6,6 +6,11 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.27.2] - 2026-12-02
+
+### Fixed
+- **未刷新旧标签页轮询审计防刷屏与后台静默热升级（`server/activity.py`、`server/release.py`、`static/js/app.radar.js`、`?v=214`）**：针对长期停留未刷新的旧版浏览器标签页持续发起不带 `?bg=1` 的 `60s` 定时拉取问题，在 `ActivityMiddleware` 服务端新增按 `(用户, 模块, 动作)` 的 `300s` 滑动空闲窗口去重拦截（含跨重启 SQLite 最近时间回填），立即阻断旧版未刷新客户端高频写入 `风向雷达 · 拉取流` 等只读列表记录；同时为 `/api/*` 响应注入 `X-Prism-Asset-Version` 头，使切入后台的挂机标签页在检测到前端静态资源版本更新且无进行中对话时自动静默刷新对齐最新脚本。
+
 ## [v0.27.1] - 2026-12-02
 
 ### Fixed

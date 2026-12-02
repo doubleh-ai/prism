@@ -301,3 +301,28 @@ async def test_overview_excludes_connectivity_probes_and_tracks_active_release_r
     assert feats["futures"]["p95_duration_ms"] >= 5200
     assert feats["futures"]["active_read_events"] == 4
     assert feats["futures"]["active_read_p95_ms"] <= 30
+
+
+@pytest.mark.asyncio
+async def test_legacy_unrefreshed_tab_sliding_poll_is_suppressed(client, auth_cookies, monkeypatch):
+    from server import activity
+    from server.database import get_db
+
+    monkeypatch.setattr(activity, "_recent_poll_hits", {})
+    with get_db() as db:
+        before = db.execute(
+            "SELECT COUNT(*) AS c FROM activity_events WHERE feature='radar' AND action='feed'"
+        ).fetchone()["c"]
+
+    # First foreground / unflagged GET records once; immediate 60s-style repeats without ?bg=1 are suppressed
+    r1 = await client.get("/api/radar/feed?limit=50&tier=all", cookies=auth_cookies)
+    r2 = await client.get("/api/radar/feed?limit=50&tier=all", cookies=auth_cookies)
+    r3 = await client.get("/api/radar/feed?limit=50&tier=all", cookies=auth_cookies)
+    assert r1.status_code == r2.status_code == r3.status_code == 200
+    assert r1.headers.get("X-Prism-Asset-Version")
+
+    with get_db() as db:
+        after = db.execute(
+            "SELECT COUNT(*) AS c FROM activity_events WHERE feature='radar' AND action='feed'"
+        ).fetchone()["c"]
+    assert after == before + 1
