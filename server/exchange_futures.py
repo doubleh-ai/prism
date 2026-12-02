@@ -37,6 +37,12 @@ HOSTS = {
     "SS": "www.shfe.com.cn",
     "SP": "www.shfe.com.cn",
     "EC": "www.ine.cn",
+    "PB": "www.shfe.com.cn",
+    "WR": "www.shfe.com.cn",
+    "FU": "www.shfe.com.cn",
+    "BR": "www.shfe.com.cn",
+    "AD": "www.shfe.com.cn",
+    "BC": "www.ine.cn",
 }
 PRODUCTS = {
     "RB": ("rb_f", "螺纹钢"),
@@ -57,6 +63,12 @@ PRODUCTS = {
     "SS": ("ss_f", "不锈钢"),
     "SP": ("sp_f", "纸浆"),
     "EC": ("ec_f", "SCFIS欧线"),
+    "PB": ("pb_f", "铅"),
+    "WR": ("wr_f", "线材"),
+    "FU": ("fu_f", "燃料油"),
+    "BR": ("br_f", "丁二烯橡胶"),
+    "AD": ("ad_f", "铸造铝合金"),
+    "BC": ("bc_f", "国际铜"),
 }
 LIMIT = 2 * 1024 * 1024
 PRICE_UNITS = {
@@ -78,6 +90,12 @@ PRICE_UNITS = {
     "SS": "元/吨",
     "SP": "元/吨",
     "EC": "指数点",
+    "PB": "元/吨",
+    "WR": "元/吨",
+    "FU": "元/吨",
+    "BR": "元/吨",
+    "AD": "元/吨",
+    "BC": "元/吨（不含税）",
 }
 
 
@@ -147,7 +165,14 @@ def parse_contracts(raw: bytes, symbol: str, day: date):
         if not 1 <= number <= 12 or not day.year - 1 <= year <= day.year + 5 or month in seen:
             raise ValueError("invalid contract month")
         name = str(row.get("PRODUCTNAME", "")).strip()
-        if name not in ({product_name, "中质含硫原油"} if symbol == "SC" else {product_name}):
+        allowed_names = {
+            "SC": {product_name, "中质含硫原油"},
+            "FU": {product_name, "燃料油"},
+            "BR": {product_name, "丁二烯橡胶", "合成橡胶"},
+            "AD": {product_name, "铸造铝合金", "铝合金"},
+            "BC": {product_name, "国际铜"},
+        }.get(symbol, {product_name})
+        if name not in allowed_names:
             raise ValueError("exchange product mismatch")
         seen.add(month)
 

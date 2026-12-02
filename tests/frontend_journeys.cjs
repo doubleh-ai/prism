@@ -96,7 +96,7 @@ async function researchLedgerAndUntrustedData() {
 async function configuredModelSelection() {
   const {app,doc,ctx}=env();ctx.localStorage.getItem=()=> 'unconfigured';
   app.api=async()=>response([{id:'unconfigured',name:'未配置模型',configured:false,default:false},{id:'configured',name:'可选模型',configured:true,default:true}]);
-  await app.loadModels();assert.equal(app.model,'configured');assert.match(doc.getElementById('modelSelect').innerHTML,/unconfigured" disabled/);assert.match(doc.getElementById('modelSelect').title,/以执行结果为准/);
+  await app.loadModels();assert.equal(app.model,'configured');assert.doesNotMatch(doc.getElementById('modelSelect').innerHTML,/unconfigured/);assert.match(doc.getElementById('modelSelect').title,/以执行结果为准/);
   app.setModel('unconfigured');assert.equal(app.model,'configured');
   app.api=async()=>response([{id:'unconfigured',name:'未配置模型',configured:false,default:false}]);await app.loadModels();assert.equal(app.model,'');assert.equal(doc.getElementById('modelConfigurationNotice').hidden,false);
   let requests=0;ctx.fetch=()=>{requests++;throw Error('must not start');};doc.getElementById('input').value='question';await app.send();assert.equal(requests,0);

@@ -29,7 +29,8 @@ DAY = date(2026, 11, 20)
 def test_workspace_and_native_tools_cover_same_products():
     rows = BeautifulSoup(futures_panel.catalog_markup(), "html.parser")
     selects = BeautifulSoup(futures_panel.options_markup(), "html.parser")
-    expected = REQUESTED | set("ZN LU PF IF IC T TF TS".split())
+    expected = set(futures.PRODUCTS)
+    assert len(expected) == 80 and REQUESTED <= expected
     assert set(futures.PRODUCTS) == {option["value"] for option in selects.find_all("option")} == expected
     assert {row["data-symbol"] for row in rows.select("tr[data-symbol]")} == expected
     for symbol, term in {"AU": "沪金", "TA": "PTA", "V": "PVC", "EC": "集运欧线"}.items():

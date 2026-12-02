@@ -190,3 +190,29 @@ def latest(symbol, cutoff):
                     (datetime.fromisoformat(row[0]), datetime.fromisoformat(row[1]), json.loads(row[2]))
                 )
     return result
+
+
+def recent_history(symbol, cutoff, *, limit: int = 10):
+    """Return recent point-in-time verified editions across the monthly window (newest first)."""
+    stamp = _stamp(cutoff)
+    result = []
+    with get_db() as db:
+        rows = db.execute(
+            """SELECT available_at,captured_at,edition_json FROM futures_institutional_editions
+               WHERE symbol=? AND available_at<=? AND captured_at<=?
+               AND NOT EXISTS (
+                   SELECT 1 FROM futures_institutional_editions AS revision
+                   WHERE revision.symbol=futures_institutional_editions.symbol
+                   AND revision.publisher=futures_institutional_editions.publisher
+                   AND revision.source_url=futures_institutional_editions.source_url
+                   AND revision.captured_at<=? AND (revision.captured_at,revision.id)>
+                       (futures_institutional_editions.captured_at,futures_institutional_editions.id)
+               )
+               ORDER BY available_at DESC,captured_at DESC,id DESC LIMIT ?""",
+            (symbol, stamp, stamp, stamp, limit),
+        ).fetchall()
+        for row in rows:
+            result.append(
+                (datetime.fromisoformat(row[0]), datetime.fromisoformat(row[1]), json.loads(row[2]))
+            )
+    return result

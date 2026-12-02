@@ -57,8 +57,13 @@ MAX_CLAIM_ARGUMENT_BYTES = 131072
 _ARGUMENT_BYTES = {"research_record_claims": MAX_CLAIM_ARGUMENT_BYTES}
 MAX_OUTPUT_BYTES = 120000
 _CUSTOM = {
+    "platform_guide": ("查阅Prism平台功能指南", "platform_data"),
     "portfolio_risk": ("核对我的持仓风险", "portfolio_snapshot"),
     "futures_intelligence": ("读取期货V2分位与产业利润", "platform_data"),
+    "dragon_tiger_summary": ("读取盘后龙虎榜与主力席位", "platform_data"),
+    "trade_sizing_ticket": ("以损定量算仓与条件单配方", "platform_data"),
+    "shadow_portfolio_read": ("读取T+1模拟盘与底牌持仓", "platform_data"),
+    "shadow_paper_order": ("执行T+1影子模拟盘委托记账", "platform_data"),
     "persona_propose_trait": ("提议写入投研画像", "historical_research"),
     "circle_intel_search": ("检索圈内鲜活情报池", "platform_data"),
     "circle_intel_submit": ("收录圈内情报或私密笔记", "historical_research"),
@@ -68,6 +73,16 @@ _CUSTOM = {
     "source_read": ("读取公开资料节选", "external_web"),
     "source_find": ("查找公开资料", "external_web"),
     "source_original": ("获取巨潮公告原文", "external_web"),
+}
+_CUSTOM_META = {
+    "futures_intelligence": ("futures", True),
+    "dragon_tiger_summary": ("lhb", True),
+    "trade_sizing_ticket": ("trade", True),
+    "shadow_portfolio_read": ("trade", True),
+    "shadow_paper_order": ("trade", False),
+    "circle_intel_submit": ("intel", False),
+    "watchman_create": ("reports", False),
+    "persona_propose_trait": ("preferences", False),
 }
 _ERRORS = {
     "risk_permission_required": "请先在持仓与风险检查中允许公开行情对价及新研究风险摘要，再新建研究；本次未查询行情",
@@ -163,23 +178,172 @@ def _custom_definitions():
 
     return [
         {
+            "name": "platform_guide",
+            "description": "查阅 Prism 投研工作台的权威功能说明书与操作指南。凡用户询问平台任何模块怎么用、按钮在哪里、T+1影子模拟盘有什么作用、算仓条件单如何与同花顺/东方财富联动、持仓截图导入隐私机制、外盘期货与比价怎么看、风向雷达GLOBAL作战简报或弹窗提醒怎么开、如何发图片或上报Bug等问题，必须优先调用本工具获取准确官方说明，严禁凭空猜测平台功能。",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": [
+                            "all",
+                            "overview",
+                            "lhb_board",
+                            "trade_suite",
+                            "futures_global",
+                            "radar_intel",
+                            "market_kline",
+                            "screener_indicators",
+                            "copilot_privacy",
+                        ],
+                        "description": "可选模块主题：lhb_board=盘后龙虎榜(A股席位+期货主力持仓)；trade_suite=T+1模拟盘/条件单/同花顺联动/持仓导入；futures_global=80国内期货+16外盘/比价/基差仓单五维技术面；radar_intel=风向雷达/作战简报/弹窗提醒/圈内情报；market_kline=个股K线/产业链/回测；screener_indicators=选股口诀/指标实验室；copilot_privacy=Agent双模/识图/上报问题/画像底牌。",
+                    },
+                    "query": {
+                        "type": "string",
+                        "maxLength": 120,
+                        "description": "用户关于平台用法或细节的提问关键词，如‘怎么用t+1’、‘同花顺联动’、‘作战午报’。",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
             "name": "portfolio_risk",
             "description": "在本人已允许行情对价及风险摘要分享时，按本轮固定持仓版本核对风险。只返回汇总金额、规则和行情日期，不返回代码、数量或持仓明细；保留缺项与假设，不连接券商、不下单。一轮只采集一次；变更或撤销授权需新建研究。",
             "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
         },
         {
             "name": "futures_intelligence",
-            "description": "读取期货研究 V2 本体引擎的品种全景情报：包含近5年历史价格分位、历年同期季节性分位与同期中位数、20日波动率热度分位、跨品种产业链盘面利润（如钢厂利润、压榨利润、金银比等）、近端现实与中期结构因果摘要、主力换月预警以及期股联动A股龙头映射。支持全部46个活跃品种代码（如 AU、CU、RB、M、SC、PS、LC、EC 等）。",
+            "description": "读取期货研究 V2.5 本体引擎的品种全景情报：覆盖国内六大交易所全部80个活跃品种（上期所19、上期能源5、大商所23、郑商所20、广期所5、中金所8，含近5年分位、季节性分位、现货基差成因与仓单折算解读、MA/MACD/KDJ/BOLL/RSI五维技术面、前20会员多空持仓、跨品种利润、内外盘比价、买卖方基本面博弈及期股映射）以及16个全球外盘基准代码（CL=WTI原油、OIL=布伦特原油、NG=美天然气、GC=美黄金、SI=美白银、HG=美精铜、CAD=伦铜、AHD=伦铝、NID=伦镍、SND=伦锡、ZSD=伦锌、S=美豆、SM=美豆粕、BO=美豆油、HF_C=美玉米、CT=美棉）。",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "symbol": {
                         "type": "string",
-                        "pattern": "^[A-Za-z]{1,3}$",
-                        "description": "期货品种代码，如 AU、RB、PS、LC、M、EC。",
+                        "pattern": "^(?:[Hh][Ff]_)?[A-Za-z]{1,4}$",
+                        "description": "国内期货代码（如 AU、CF、RB、SC、M、IF、TL）或全球外盘代码（如 CL、OIL、GC、CAD、HF_C）。",
                     }
                 },
                 "required": ["symbol"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "dragon_tiger_summary",
+            "description": "读取『盘后龙虎榜』公开披露汇总：支持查询（1）scope='ashare'：沪深北当日龙虎榜总览简报、机构专用席位合计净买额、知名游资动向、拉萨散户集中营预警及上榜个股排行；（2）scope='stock_seats'：单只上榜 A 股的买方前五 vs 卖方前五营业部/机构席位明细（需传6位 ticker）；（3）scope='futures'：上期所/上期能源/郑商所主力期货品种前20名会员多空持仓龙虎榜与头部期货席位净增减。",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["ashare", "stock_seats", "futures"],
+                        "description": "查询范围：ashare=A股盘后龙虎榜全市场汇总；stock_seats=单只股票买五卖五席位明细；futures=期货主力会员持仓龙虎榜。",
+                    },
+                    "ticker": {
+                        "type": "string",
+                        "maxLength": 16,
+                        "description": "当 scope='stock_seats' 时必填 6 位股票代码（如 000977、300308）。",
+                    },
+                    "date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "可选交易日期 YYYY-MM-DD（留空默认取最新已披露交易日）。",
+                    },
+                },
+                "required": ["scope"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "trade_sizing_ticket",
+            "description": "A股/ETF『以损定量』算仓与同花顺/东方财富条件单配方生成器：结合用户已存风控纪律（总资金、单票上限%、单笔最大止损%）与实时盘口，精确反推整手买入手数（自动适配主板100股、科创板688之200股起+1股规则、涨跌停及科创/创业板±2%价格笼子保护限价），输出可直接填入同花顺或东方财富App的条件单与次日T+1止损单参数卡。不连接券商且不下实盘单。",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "ticker": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16,
+                        "description": "6位A股或场内ETF代码，如 000977、688041、300308、510300。",
+                    },
+                    "entry_price": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1000000,
+                        "description": "计划触发买入价（留空默认取实时现价）。",
+                    },
+                    "stop_price": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1000000,
+                        "description": "破位止损价（留空按板块波动自动推算）。",
+                    },
+                    "target_price": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1000000,
+                        "description": "目标止盈价（留空默认 2.2R 赔率位）。",
+                    },
+                    "entry_mode": {
+                        "type": "string",
+                        "enum": ["breakout", "pullback"],
+                        "default": "breakout",
+                        "description": "breakout=突破买入条件单，pullback=回踩低吸条件单。",
+                    },
+                    "broker": {
+                        "type": "string",
+                        "enum": ["ths", "em"],
+                        "description": "ths=同花顺App，em=东方财富App（留空取用户默认券商软件偏好）。",
+                    },
+                },
+                "required": ["ticker"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "shadow_portfolio_read",
+            "description": "读取当前登录用户的『A股 T+1 影子模拟盘』账户状态（初始本金、可用资金、总资产净值、累计收益率、平仓胜率、累计印花税/佣金、当前模拟持仓的T+1今日冻结股数与可卖股数、最近模拟交割流水）以及本人已导入的『私人仓位底牌』概要。",
+            "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        },
+        {
+            "name": "shadow_paper_order",
+            "description": "仅当用户在对话中明确要求『用模拟盘买入/卖出某只A股或ETF』或『把这笔策略记入T+1模拟盘』时调用，在当前用户的 A股 T+1 影子模拟盘中执行实时盘口撮合记账（严格执行当日买入T+1锁仓冻结、卖出扣万5印花税与最低5元佣金）。严禁在普通分析问答中未经用户指令擅自下单；本工具仅操作平台内模拟盘，绝不触碰真实券商账户。",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "ticker": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 16,
+                        "description": "6位A股或ETF代码，如 000977、688041、510300。",
+                    },
+                    "side": {
+                        "type": "string",
+                        "enum": ["buy", "sell"],
+                        "description": "buy=模拟买入（计入今日T+1冻结），sell=模拟卖出（校验可卖股数并扣除印花税）。",
+                    },
+                    "quantity": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50000000,
+                        "description": "委托股数（主板/创业板100股整数倍，科创板688最少200股起+1股递增）。",
+                    },
+                    "price": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "maximum": 1000000,
+                        "description": "可选指定成交价（留空自动按实时最新盘口价撮合）。",
+                    },
+                    "stop_price": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000},
+                    "target_price": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000000},
+                    "strategy_tag": {
+                        "type": "string",
+                        "maxLength": 40,
+                        "description": "可选战法标签，如‘严选启动’、‘Agent模拟跟踪’。",
+                    },
+                    "note": {"type": "string", "maxLength": 160},
+                },
+                "required": ["ticker", "side", "quantity"],
                 "additionalProperties": False,
             },
         },
@@ -342,6 +506,7 @@ def native_catalog() -> list[dict]:
     rows = [copy.deepcopy(row) for row in _platform().capability_catalog() if row["id"] in PLATFORM_TOOLS]
     for spec in _custom_definitions():
         label, kind = _CUSTOM[spec["name"]]
+        target_view, is_read_only = _CUSTOM_META.get(spec["name"], ("reports", True))
         rows.append(
             {
                 "id": spec["name"],
@@ -349,9 +514,9 @@ def native_catalog() -> list[dict]:
                 "description": spec["description"],
                 "input_schema": copy.deepcopy(spec["input_schema"]),
                 "source_kind": kind,
-                "view": "reports",
-                "target_view": "reports",
-                "read_only": True,
+                "view": target_view,
+                "target_view": target_view,
+                "read_only": is_read_only,
             }
         )
     return rows
@@ -657,16 +822,109 @@ class NativeTools:
                     details=_pydantic_details(error),
                     kind="pydantic",
                 ) from None
+        elif name == "platform_guide":
+            from ..platform_guide import TOPIC_IDS
+
+            if (
+                not set(arguments) <= {"topic", "query"}
+                or ("topic" in arguments and arguments["topic"] not in {"", "all", *TOPIC_IDS})
+                or (
+                    "query" in arguments
+                    and (type(arguments["query"]) is not str or len(arguments["query"]) > 120)
+                )
+            ):
+                raise NativeToolError("invalid_arguments")
         elif name == "portfolio_risk":
             if arguments:
                 raise NativeToolError("invalid_arguments")
         elif name == "futures_intelligence":
-            from .. import futures_workspace
+            from .. import futures_global, futures_workspace
 
+            raw_sym = arguments.get("symbol")
+            is_hf_prefixed = type(raw_sym) is str and raw_sym.strip().upper().startswith("HF_")
+            dom_sym = (
+                None
+                if is_hf_prefixed
+                else (futures_workspace.normalize_symbol(raw_sym) if type(raw_sym) is str else None)
+            )
+            glb_sym = futures_global.normalize_global_code(raw_sym) if type(raw_sym) is str else None
+            if set(arguments) != {"symbol"} or (dom_sym is None and glb_sym is None):
+                raise NativeToolError("invalid_arguments")
+        elif name == "dragon_tiger_summary":
+            from ..ashare_trade import _clean_code6
+
+            allowed_keys = {"scope", "ticker", "date"}
+            scope = arguments.get("scope")
             if (
-                set(arguments) != {"symbol"}
-                or type(arguments["symbol"]) is not str
-                or futures_workspace.normalize_symbol(arguments["symbol"]) is None
+                not {"scope"} <= set(arguments) <= allowed_keys
+                or scope not in {"ashare", "stock_seats", "futures"}
+                or (
+                    "date" in arguments
+                    and (
+                        type(arguments["date"]) is not str
+                        or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", arguments["date"])
+                    )
+                )
+                or (
+                    "ticker" in arguments
+                    and (type(arguments["ticker"]) is not str or len(arguments["ticker"]) > 16)
+                )
+                or (scope == "stock_seats" and not _clean_code6(str(arguments.get("ticker") or "")))
+            ):
+                raise NativeToolError("invalid_arguments")
+        elif name == "trade_sizing_ticket":
+            from ..ashare_trade import _clean_code6
+
+            allowed_keys = {"ticker", "entry_price", "stop_price", "target_price", "entry_mode", "broker"}
+            if (
+                not {"ticker"} <= set(arguments) <= allowed_keys
+                or type(arguments["ticker"]) is not str
+                or not _clean_code6(arguments["ticker"])
+                or any(
+                    k in arguments
+                    and (type(arguments[k]) not in {int, float} or not 0 < float(arguments[k]) <= 1_000_000)
+                    for k in ("entry_price", "stop_price", "target_price")
+                )
+                or ("entry_mode" in arguments and arguments["entry_mode"] not in {"breakout", "pullback"})
+                or ("broker" in arguments and arguments["broker"] not in {"ths", "em"})
+            ):
+                raise NativeToolError("invalid_arguments")
+        elif name == "shadow_portfolio_read":
+            if arguments:
+                raise NativeToolError("invalid_arguments")
+        elif name == "shadow_paper_order":
+            from ..ashare_trade import _clean_code6
+
+            allowed_keys = {
+                "ticker",
+                "side",
+                "quantity",
+                "price",
+                "stop_price",
+                "target_price",
+                "strategy_tag",
+                "note",
+            }
+            if (
+                not {"ticker", "side", "quantity"} <= set(arguments) <= allowed_keys
+                or type(arguments["ticker"]) is not str
+                or not _clean_code6(arguments["ticker"])
+                or arguments["side"] not in {"buy", "sell"}
+                or type(arguments["quantity"]) is not int
+                or not 1 <= arguments["quantity"] <= 50_000_000
+                or any(
+                    k in arguments
+                    and (type(arguments[k]) not in {int, float} or not 0 < float(arguments[k]) <= 1_000_000)
+                    for k in ("price", "stop_price", "target_price")
+                )
+                or (
+                    "strategy_tag" in arguments
+                    and (type(arguments["strategy_tag"]) is not str or len(arguments["strategy_tag"]) > 40)
+                )
+                or (
+                    "note" in arguments
+                    and (type(arguments["note"]) is not str or len(arguments["note"]) > 160)
+                )
             ):
                 raise NativeToolError("invalid_arguments")
         elif name == "persona_propose_trait":
@@ -808,9 +1066,39 @@ class NativeTools:
         label, kind = _CUSTOM[name]
         target = {"view": "reports", "run_id": self.context["run_id"]}
         if name == "futures_intelligence" and isinstance(arguments, dict):
-            sym = str(arguments.get("symbol") or "").strip().upper()
-            if sym:
-                target = {"view": "futures", "symbol": sym, "href": f"/futures?symbol={sym}"}
+            from .. import futures_global, futures_workspace
+
+            raw_s = str(arguments.get("symbol") or "").strip().upper()
+            dom_s = None if raw_s.startswith("HF_") else futures_workspace.normalize_symbol(raw_s)
+            glb_s = futures_global.normalize_global_code(raw_s)
+            if dom_s:
+                target = {"view": "futures", "symbol": dom_s, "href": f"/futures?symbol={dom_s}"}
+            elif glb_s:
+                target = {"view": "futures", "global": glb_s, "href": f"/futures?global={glb_s}"}
+        elif name == "trade_sizing_ticket":
+            tk = str((arguments or {}).get("ticker") or "").strip()
+            target = {"view": "trade", "tab": "ticket", "ticker": tk, "href": "/prism?mode=trade"}
+        elif name in {"shadow_portfolio_read", "shadow_paper_order"}:
+            tk = str((arguments or {}).get("ticker") or "").strip()
+            target = {"view": "trade", "tab": "shadow", "ticker": tk, "href": "/prism?mode=trade"}
+        elif name == "dragon_tiger_summary":
+            sc = str((arguments or {}).get("scope") or "ashare")
+            tk = str((arguments or {}).get("ticker") or "").strip()
+            target = {
+                "view": "lhb",
+                "tab": "futures" if sc == "futures" else "ashare",
+                "ticker": tk,
+                "href": "/prism?mode=lhb",
+            }
+        summary_map = {
+            "platform_guide": "已查阅平台官方功能指南",
+            "dragon_tiger_summary": "已读取交易所盘后龙虎榜与主力席位公开披露",
+            "portfolio_risk": "已返回风险估算摘要，缺项仍保留；不是实际账户认证",
+            "source_original": "已取得公告原文并按页登记，内容仍待语义核验",
+            "trade_sizing_ticket": "已生成以损定量整手仓位与同花顺/东方财富条件单配方（非实盘下单）",
+            "shadow_portfolio_read": "已读取本人 T+1 影子模拟盘与底牌持仓状态",
+            "shadow_paper_order": "已在本人 T+1 影子模拟盘完成模拟委托记账",
+        }
         return {
             "call_id": hashlib.sha256((self.context["run_id"] + "\0" + call_id).encode()).hexdigest(),
             "run_id": self.context["run_id"],
@@ -823,15 +1111,7 @@ class NativeTools:
             "created_at": started,
             "completed_at": int(time.time()),
             "input_summary": label,
-            "result_summary": (
-                "已返回风险估算摘要，缺项仍保留；不是实际账户认证"
-                if name == "portfolio_risk"
-                else (
-                    "已取得公告原文并按页登记，内容仍待语义核验"
-                    if name == "source_original"
-                    else "已读取资料，内容仍待语义核验"
-                )
-            )
+            "result_summary": summary_map.get(name, "已读取资料，内容仍待语义核验")
             if ok
             else "未形成可用资料，保留研究缺口",
         }
@@ -1213,6 +1493,22 @@ class NativeTools:
             if renderer is not None and output["ok"]:
                 await self._register_market_evidence(output, arguments, call_id, name, renderer)
             return output
+        if name == "platform_guide":
+            from ..platform_guide import lookup_platform_guide
+
+            guide = await self.lease.manager.run_blocking(
+                "auxiliary",
+                lookup_platform_guide,
+                str(arguments.get("topic") or ""),
+                str(arguments.get("query") or ""),
+                parent=self.lease,
+            )
+            return {
+                "ok": True,
+                "data": self._safe(guide),
+                "refs": [],
+                "source_kind": "platform_data",
+            }
         if name == "portfolio_risk":
             from ..portfolio_valuation import agent_inputs, reprice
 
@@ -1255,11 +1551,48 @@ class NativeTools:
             }
             return copy.deepcopy(self._risk_result)
         if name == "futures_intelligence":
-            from .. import futures_interpretation, futures_workspace
+            from .. import futures, futures_global, futures_interpretation, futures_workspace
 
-            code = futures_workspace.normalize_symbol(arguments["symbol"])
+            raw_sym = str(arguments["symbol"]).strip().upper()
+            code = None if raw_sym.startswith("HF_") else futures_workspace.normalize_symbol(raw_sym)
             if code is None:
-                raise NativeToolError("invalid_arguments")
+                g_code = futures_global.normalize_global_code(raw_sym)
+                if g_code is None:
+                    raise NativeToolError("invalid_arguments")
+                names = {s: futures_workspace._product(s)["name"] for s in futures_workspace.UNIVERSE}
+                histories = {s: futures.series_history(s) for s in futures_workspace.UNIVERSE}
+                gcard = await futures_global.build_global_card(g_code, names, histories)
+                gmkt = dict((gcard.get("market") or {}).get("values") or {})
+                gmkt.pop("bars", None)
+                return {
+                    "ok": True,
+                    "data": self._safe(
+                        {
+                            "is_global": True,
+                            "code": gcard.get("code"),
+                            "name": gcard.get("name"),
+                            "exchange": gcard.get("exchange"),
+                            "exchange_name": gcard.get("exchange_name"),
+                            "quote_unit": gcard.get("quote_unit"),
+                            "role_note": gcard.get("role_note"),
+                            "usdcnh": gcard.get("usdcnh"),
+                            "market": {
+                                "status": (gcard.get("market") or {}).get("status"),
+                                "data_as_of": (gcard.get("market") or {}).get("data_as_of"),
+                                **gmkt,
+                            },
+                            "percentiles": gcard.get("percentiles"),
+                            "technicals": (gcard.get("technicals") or {}).get("values"),
+                            "card_insights": gcard.get("card_insights"),
+                            "parity": gcard.get("parity"),
+                            "cross_spreads": gcard.get("cross_spreads"),
+                            "domestic_peers": gcard.get("domestic_peers"),
+                            "entry_path": f"/futures?global={g_code}",
+                        }
+                    ),
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
             enriched = futures_interpretation.enrich(await futures_workspace.card(code))
             mkt = (enriched.get("market") or {}).get("values") or {}
             compact = {
@@ -1282,16 +1615,216 @@ class NativeTools:
                 "basis": (enriched.get("basis") or {}).get("values"),
                 "inventory": (enriched.get("inventory") or {}).get("values"),
                 "spread": (enriched.get("spread") or {}).get("values"),
+                "card_insights": enriched.get("card_insights"),
                 "margins": enriched.get("margins"),
+                "global_linkage": enriched.get("global_linkage"),
+                "fundamental_research": enriched.get("fundamental_research"),
                 "causal_view": enriched.get("causal_view"),
                 "chain_canvas": enriched.get("chain_canvas"),
                 "roll_guard": enriched.get("roll_guard"),
                 "pre_interpretation": (enriched.get("research_brief") or {}).get("pre_interpretation"),
-                "notice": "期货研究V2平台核验快照；连续序列非可交易月份合约，具体期现与跨期可配合 futures_basis / futures_spread / futures_inventory 交叉核对。",
+                "notice": "期货研究V2.5平台核验快照；连续序列非可交易月份合约，具体期现与跨期可配合 futures_basis / futures_spread / futures_inventory 交叉核对。",
             }
             return {
                 "ok": True,
                 "data": self._safe(compact),
+                "refs": [],
+                "source_kind": "platform_data",
+            }
+        if name == "dragon_tiger_summary":
+            from .. import dragon_tiger
+            from ..ashare_trade import _clean_code6
+
+            scope = arguments["scope"]
+            req_date = str(arguments.get("date") or "").strip()
+            if scope == "futures":
+                fut_lhb = await dragon_tiger.fetch_futures_lhb()
+                return {
+                    "ok": True,
+                    "data": self._safe(
+                        {
+                            "scope": "futures",
+                            "trade_date": fut_lhb.get("trade_date"),
+                            "summary": fut_lhb.get("summary"),
+                            "items": (fut_lhb.get("items") or [])[:20],
+                            "entry_path": "/prism?mode=lhb",
+                        }
+                    ),
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
+            if scope == "stock_seats":
+                code6 = _clean_code6(str(arguments.get("ticker") or ""))
+                eff_date = req_date
+                if not eff_date:
+                    board = await dragon_tiger.fetch_ashare_lhb("")
+                    eff_date = str(board.get("trade_date") or "")
+                seats = await dragon_tiger.fetch_ashare_stock_seats(code6, eff_date)
+                return {
+                    "ok": True,
+                    "data": self._safe(seats),
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
+            board = await dragon_tiger.fetch_ashare_lhb(req_date)
+            return {
+                "ok": True,
+                "data": self._safe(
+                    {
+                        "scope": "ashare",
+                        "trade_date": board.get("trade_date"),
+                        "summary": board.get("summary"),
+                        "top_items": (board.get("items") or [])[:20],
+                        "source": board.get("source"),
+                        "entry_path": "/prism?mode=lhb",
+                    }
+                ),
+                "refs": [],
+                "source_kind": "platform_data",
+            }
+        if name == "trade_sizing_ticket":
+            from .. import ashare_trade
+            from ..billing_ops import has_user_feature
+
+            owner = self.context["username"]
+            if not has_user_feature(owner, "exec_ticket"):
+                return {
+                    "ok": True,
+                    "data": {
+                        "permission_required": True,
+                        "feature": "exec_ticket",
+                        "message": "当前账号尚未开通『以损定量算仓与条件单配方』子权限，可联系管理员在运维台『账号与权限管理』勾选开启。",
+                    },
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
+            prefs = await self.lease.manager.run_blocking(
+                "auxiliary", ashare_trade.get_trade_risk_prefs, owner, parent=self.lease
+            )
+            quote = await ashare_trade._resolve_live_quote(arguments["ticker"])
+            ticket = ashare_trade.build_sizing_ticket(
+                ticker=quote["ticker"],
+                name=quote["name"],
+                live_price=quote["price"],
+                prev_close=quote["prev_close"],
+                entry_price=arguments.get("entry_price"),
+                stop_price=arguments.get("stop_price"),
+                target_price=arguments.get("target_price"),
+                account_capital=prefs["account_capital"],
+                max_pos_pct=prefs["max_pos_pct"],
+                max_risk_pct=prefs["max_risk_pct"],
+                broker=arguments.get("broker") or prefs["preferred_broker"],
+                entry_mode=arguments.get("entry_mode", "breakout"),
+            )
+            ticket["compliance_notice"] = (
+                "本参数卡仅为风控算仓与条件单填写辅助，不连接券商且不自动下实盘单；"
+                "请本人在正版同花顺/东方财富 App 内核对参数后自主设单，或前往『实盘与模拟 (/prism?mode=trade)』一键复制/推送手机。"
+            )
+            return {
+                "ok": True,
+                "data": self._safe(ticket),
+                "refs": [],
+                "source_kind": "platform_data",
+            }
+        if name == "shadow_portfolio_read":
+            from .. import ashare_trade, private_agent
+            from ..billing_ops import has_user_feature
+            from ..database import get_db
+
+            owner = self.context["username"]
+            if not has_user_feature(owner, "shadow_paper"):
+                return {
+                    "ok": True,
+                    "data": {
+                        "permission_required": True,
+                        "feature": "shadow_paper",
+                        "message": "当前账号尚未开通『A股 T+1 影子模拟盘』子权限，可联系管理员在运维台开启。",
+                    },
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
+
+            def _read_both():
+                ashare_trade.init_ashare_trade_db()
+                shd = ashare_trade.get_shadow_portfolio_state_sync(owner)
+                shd_compact = {k: v for k, v in shd.items() if k != "equity_curve"}
+                shd_compact["positions"] = (shd.get("positions") or [])[:20]
+                shd_compact["orders"] = (shd.get("orders") or [])[:10]
+                with get_db() as db:
+                    pos_state = private_agent.get_position_state_in_tx(db, owner)
+                return {
+                    "shadow_paper": shd_compact,
+                    "imported_real_holdings": pos_state
+                    if pos_state.get("configured")
+                    else {"configured": False},
+                    "entry_path": "/prism?mode=trade",
+                }
+
+            payload = await self.lease.manager.run_blocking("auxiliary", _read_both, parent=self.lease)
+            return {
+                "ok": True,
+                "data": self._safe(payload),
+                "refs": [],
+                "source_kind": "platform_data",
+            }
+        if name == "shadow_paper_order":
+            from .. import ashare_trade
+            from ..billing_ops import has_user_feature
+
+            owner = self.context["username"]
+            if not has_user_feature(owner, "shadow_paper"):
+                return {
+                    "ok": True,
+                    "data": {
+                        "permission_required": True,
+                        "feature": "shadow_paper",
+                        "message": "当前账号尚未开通『A股 T+1 影子模拟盘』子权限，无法执行模拟记账。",
+                    },
+                    "refs": [],
+                    "source_kind": "platform_data",
+                }
+            quote = await ashare_trade._resolve_live_quote(arguments["ticker"])
+            exec_px = arguments.get("price") if arguments.get("price") is not None else quote["price"]
+            if not exec_px or exec_px <= 0:
+                raise NativeToolError("data_insufficient")
+
+            def _exec_and_read():
+                ashare_trade.init_ashare_trade_db()
+                rec = ashare_trade.execute_shadow_order_sync(
+                    owner,
+                    ticker=quote["ticker"],
+                    name=quote["name"],
+                    side=arguments["side"],
+                    quantity=int(arguments["quantity"]),
+                    exec_price=float(exec_px),
+                    stop_price=arguments.get("stop_price"),
+                    target_price=arguments.get("target_price"),
+                    strategy_tag=str(arguments.get("strategy_tag") or "Agent模拟记账"),
+                    note=str(arguments.get("note") or ""),
+                )
+                st = ashare_trade.get_shadow_portfolio_state_sync(owner)
+                return {
+                    "receipt": rec,
+                    "name": quote["name"],
+                    "t1_notice": (
+                        f"已按实时盘口记入 T+1 影子模拟盘：今日新买入 {rec['quantity']} 股处于 T+1 冻结状态，下一交易日解冻可卖。"
+                        if arguments["side"] == "buy"
+                        else f"已完成模拟卖出 {rec['quantity']} 股（已扣除印花税 ¥{rec['fees']['stamp_duty']:.2f} 与佣金 ¥{rec['fees']['commission']:.2f}）。"
+                    ),
+                    "account_summary": {
+                        "cash": st["cash"],
+                        "total_equity": st["total_equity"],
+                        "nav": st["nav"],
+                        "total_return_pct": st["total_return_pct"],
+                        "position_ratio_pct": st["position_ratio_pct"],
+                    },
+                    "entry_path": "/prism?mode=trade",
+                }
+
+            order_res = await self.lease.manager.run_blocking("auxiliary", _exec_and_read, parent=self.lease)
+            return {
+                "ok": True,
+                "data": self._safe(order_res),
                 "refs": [],
                 "source_kind": "platform_data",
             }

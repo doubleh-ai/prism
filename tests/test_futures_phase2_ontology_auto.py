@@ -16,12 +16,12 @@ from server import (
 from server.work_lifecycle import Manager
 
 
-def test_ontology_covers_exact_46_workspace_products_and_6_archetypes():
+def test_ontology_covers_exact_80_workspace_products_and_7_archetypes():
     assert set(futures_ontology.ONTOLOGY) == set(futures_workspace.UNIVERSE)
-    assert len(futures_ontology.ONTOLOGY) == 46
+    assert len(futures_ontology.ONTOLOGY) == 80
     archetypes = {item.archetype for item in futures_ontology.ONTOLOGY.values()}
     assert archetypes == set(futures_ontology.ARCHETYPE_LABELS)
-    assert len(archetypes) == 6
+    assert len(archetypes) == 7
     for sym, meta in futures_ontology.ONTOLOGY.items():
         assert len(meta.drivers) >= 3, sym
         assert len(meta.presets) == 3, sym

@@ -33,7 +33,7 @@
 }
 .futures-heading input::placeholder { color: var(--muted); }
 .futures-header-actions { display: inline-flex; align-items: center; gap: 14px; }
-#all-futures { color: var(--muted); font-size: .875rem; }
+#all-futures, .futures-back-pill { color: var(--muted); font-size: .875rem; white-space: nowrap; flex-shrink: 0; }
 #all-futures::before { content: '←'; margin-right: 8px; }
 #all-futures:hover { color: var(--accent); }
 .futures-help-btn {
@@ -116,10 +116,12 @@
 .futures-radar-bucket[data-tone="warn"] .futures-radar-chip { border-color: var(--warning); color: var(--warning); background: var(--notice); }
 
 /* Archetype Filter Chips */
-.futures-archetype-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+.futures-archetype-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
 .futures-archetype-chip {
-  padding: 6px 13px; border: 1px solid var(--line); border-radius: 999px;
-  background: var(--surface); color: var(--muted); font: inherit; font-size: .8125rem; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 30px; padding: 0 13px; line-height: 1; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--surface); color: var(--muted); font: inherit; font-size: .8125rem; cursor: pointer; white-space: nowrap;
 }
 .futures-archetype-chip:hover { border-color: var(--accent); color: var(--text); }
 .futures-archetype-chip[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
@@ -233,9 +235,10 @@
 .futures-chain-head h2 { margin: 0 0 4px; font-size: 1.02rem; font-weight: 650; }
 .futures-chain-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .futures-chain-link, .futures-chain-warm {
-  display: inline-flex; align-items: center; padding: 6px 12px; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 30px; padding: 0 12px; line-height: 1; box-sizing: border-box; border-radius: 7px;
   border: 1px solid var(--line); background: var(--soft); color: var(--accent) !important;
-  font: inherit; font-size: .8rem; font-weight: 600; text-decoration: none !important; cursor: pointer;
+  font: inherit; font-size: .8rem; font-weight: 600; text-decoration: none !important; cursor: pointer; white-space: nowrap;
 }
 .futures-chain-link:hover, .futures-chain-warm:hover { border-color: var(--accent); }
 .futures-chain-warm:disabled { opacity: .6; cursor: default; }
@@ -366,3 +369,151 @@
 .futures-interpretation-result details { color: var(--muted); font-size: .875rem; }
 .futures-interpretation-result summary { cursor: pointer; }
 .futures-interpretation-result a { color: var(--accent); text-decoration: underline; }
+
+/* ── Global Overseas Benchmarks & Domestic-Overseas Linkage ── */
+.futures-global-group .futures-group-heading h2 { color: var(--accent); }
+.futures-global-tile { border-left: 3px solid var(--accent); }
+.futures-global-linkage-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.futures-global-linkage-head h3 { margin: 0; }
+.futures-global-row-title { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.futures-global-row-quote {
+  display: inline-flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; flex-shrink: 0;
+}
+.futures-price .futures-tile-chg { margin-left: 8px; font-size: .9rem; vertical-align: middle; }
+
+/* ── Fundamental Research: Buy-Side vs Sell-Side Debate Card ── */
+.futures-fund-research { border-top: 3px solid var(--accent); }
+.futures-fund-research-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.futures-fund-research-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.futures-fund-research-title h3 { margin: 0; }
+.futures-fund-research-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.futures-fund-ai-btn { white-space: nowrap; flex-shrink: 0; font-size: .78rem; padding: 5px 11px; }
+.futures-fund-thesis {
+  margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: var(--soft);
+  border-left: 3px solid var(--accent); font-size: .85rem; line-height: 1.55;
+}
+.futures-fund-thesis strong { color: var(--accent); }
+.futures-fund-columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.futures-fund-col {
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+}
+.futures-fund-col-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+  margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px dashed var(--line);
+}
+.futures-fund-col-head h4 { margin: 0; font-size: .86rem; font-weight: 650; color: var(--text); }
+.futures-fund-list { margin: 0; padding-left: 18px; display: grid; gap: 6px; font-size: .83rem; line-height: 1.5; }
+.futures-fund-stance {
+  margin: 0 0 7px; padding: 6px 9px; border-radius: 6px; background: var(--surface);
+  border-left: 3px solid var(--line); font-size: .83rem; line-height: 1.5;
+}
+.futures-fund-stance:last-child { margin-bottom: 0; }
+.futures-fund-stance[data-dir="bull"] { border-left-color: var(--rise); }
+.futures-fund-stance[data-dir="bull"] strong { color: var(--rise); }
+.futures-fund-stance[data-dir="bear"] { border-left-color: var(--fall); }
+.futures-fund-stance[data-dir="bear"] strong { color: var(--fall); }
+.futures-fund-stance[data-dir="gap"] { border-left-color: var(--indigo); }
+.futures-fund-stance[data-dir="gap"] strong { color: var(--indigo); }
+.futures-fund-signposts {
+  margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line);
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+
+/* ── 30-Day Institutional Report Evolution Trail ── */
+.futures-inst-history {
+  margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line);
+}
+.futures-inst-history > summary {
+  cursor: pointer; color: var(--accent); font-size: .83rem; font-weight: 600; user-select: none;
+}
+.futures-inst-history-list { margin-top: 6px; }
+.futures-inst-history-row { padding: 9px 0; font-size: .83rem; }
+
+/* ── Deep Basis / Warrant / 5-Indicator Technical Matrix / Member Seat Split ── */
+.futures-insight-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.futures-insight-pill {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: .74rem; font-weight: 650; border: 1px solid var(--line); background: var(--soft); color: var(--text);
+  white-space: nowrap;
+}
+.futures-insight-pill[data-tone="bull"] {
+  background: rgba(220, 38, 38, .09); border-color: rgba(220, 38, 38, .28); color: var(--rise);
+}
+.futures-insight-pill[data-tone="bear"] {
+  background: rgba(22, 163, 74, .09); border-color: rgba(22, 163, 74, .28); color: var(--fall);
+}
+.futures-insight-pill[data-tone="warn"] {
+  background: rgba(217, 119, 6, .11); border-color: rgba(217, 119, 6, .32); color: #b45309;
+}
+.dark .futures-insight-pill[data-tone="warn"] { color: #fcd34d; }
+
+.futures-insight-box {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--soft); display: grid; gap: 7px;
+}
+.futures-insight-line {
+  margin: 0; font-size: .82rem; line-height: 1.56; color: var(--text);
+}
+.futures-insight-line strong { color: var(--accent); font-weight: 650; }
+
+.futures-tech-matrix {
+  margin-top: 10px; display: grid; gap: 8px;
+}
+.futures-tech-item {
+  padding: 9px 11px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg);
+}
+.futures-tech-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap;
+  margin-bottom: 4px;
+}
+.futures-tech-title-wrap {
+  display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap;
+}
+.futures-tech-title-wrap strong { font-size: .84rem; color: var(--text); }
+.futures-tech-reading {
+  font-size: .78rem; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.futures-tech-explain {
+  margin: 0; font-size: .81rem; line-height: 1.54; color: var(--text);
+}
+.futures-tech-raw-details {
+  margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line);
+}
+.futures-tech-raw-details > summary {
+  cursor: pointer; font-size: .8rem; color: var(--accent); font-weight: 600; user-select: none;
+}
+
+.futures-seat-split {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 4px;
+}
+.futures-seat-col {
+  padding: 8px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); min-width: 0;
+}
+.futures-seat-col h4 {
+  margin: 0 0 6px; font-size: .75rem; font-weight: 650; color: var(--muted);
+  padding-bottom: 5px; border-bottom: 1px dashed var(--line);
+}
+.futures-seat-col[data-side="long"] h4 { color: var(--rise); }
+.futures-seat-col[data-side="short"] h4 { color: var(--fall); }
+.futures-seat-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 4px;
+  padding: 3px 0; font-size: .76rem; font-variant-numeric: tabular-nums;
+}
+.futures-seat-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.futures-seat-qty { font-weight: 600; }
+.futures-seat-chg { font-style: normal; font-size: .73rem; color: var(--muted); min-width: 36px; text-align: right; }
+.futures-seat-chg[data-chg="up"] { color: var(--rise); }
+.futures-seat-chg[data-chg="down"] { color: var(--fall); }
+@media (max-width: 640px) {
+  .futures-seat-split { grid-template-columns: minmax(0, 1fr); }
+}

@@ -26,8 +26,8 @@ from .exchange_futures import (
 
 BASE = "http://www.gfex.com.cn"
 URL = f"{BASE}/u/interfacesWebTiDayQuotes/loadList"
-PRODUCTS = {"SI": "工业硅", "LC": "碳酸锂", "PS": "多晶硅"}
-PRICE_UNITS = {"SI": "元/吨", "LC": "元/吨", "PS": "元/吨"}
+PRODUCTS = {"SI": "工业硅", "LC": "碳酸锂", "PS": "多晶硅", "PT": "铂", "PD": "钯"}
+PRICE_UNITS = {"SI": "元/吨", "LC": "元/吨", "PS": "元/吨", "PT": "元/克", "PD": "元/克"}
 HEADERS = {
     "User-Agent": "prism-futures/1.0 (+public daily reports)",
     "Accept": "application/json, text/javascript, */*; q=0.01",

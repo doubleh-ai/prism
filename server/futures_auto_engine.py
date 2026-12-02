@@ -320,6 +320,7 @@ def build_market_radar(
     return {
         "generated_at": now.isoformat(timespec="seconds"),
         "observed_products": sum(1 for b in histories.values() if b),
+        "total_products": len(histories),
         "high_extremes": high_extremes[:5],
         "low_extremes": low_extremes[:5],
         "margin_extremes": margin_alerts[:5],

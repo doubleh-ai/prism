@@ -34,6 +34,7 @@ _SKIP_PREFIXES = (
     "/api/admin/analytics",
     "/api/admin/diagnostics",
     "/api/diagnostics/",
+    "/api/internal/",
 )
 
 _SKIP_PATHS = {
@@ -65,6 +66,10 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return None  # login success/failure is recorded inside auth.login()
 
     q = request.query_params
+    if method in ("GET", "HEAD") and (
+        q.get("bg") in ("1", "true") or request.headers.get("x-prism-background") == "1"
+    ):
+        return None
 
     if path == "/api/logout":
         return None  # logout is recorded inside auth.logout() before the session is deleted
@@ -187,6 +192,11 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("copilot", "stream")
     if path.startswith("/api/agent/"):
         return ActivityEventSpec("copilot", _part(path, 2) or method.lower())
+    if path.startswith("/api/capabilities") or path.startswith("/api/capability-calls"):
+        return ActivityEventSpec("copilot", "capabilities")
+
+    if path.startswith("/api/knowledge"):
+        return ActivityEventSpec("research", "knowledge_review" if method != "GET" else "knowledge")
 
     if path == "/api/radar/feed":
         return ActivityEventSpec("radar", "feed")
@@ -232,6 +242,23 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("private_agent", _part(path, 2) or method.lower())
 
     if path.startswith("/api/futures"):
+        if path == "/api/futures/global/quotes":
+            return ActivityEventSpec("futures", "global_quotes")
+        if path.startswith("/api/futures/global/") and path.endswith("/card"):
+            gcode = _part(path, 3).upper()[:16]
+            return ActivityEventSpec("futures", "global_card", "futures", gcode, gcode)
+        if path.endswith("/fundamental-research"):
+            fsym = _part(path, 2).upper()[:16]
+            return ActivityEventSpec("futures", "fundamental_research", "futures", fsym, fsym)
+        if path.endswith("/warm-chain"):
+            fsym = _part(path, 2).upper()[:16]
+            return ActivityEventSpec("futures", "warm_chain", "futures", fsym, fsym)
+        if path.endswith("/interpret"):
+            fsym = _part(path, 2).upper()[:16]
+            return ActivityEventSpec("futures", "interpret", "futures", fsym, fsym)
+        if path.endswith("/card"):
+            fsym = _part(path, 2).upper()[:16]
+            return ActivityEventSpec("futures", "card", "futures", fsym, fsym)
         sym = (q.get("symbol") or "").upper()[:16]
         act = _part(path, 2) or "overview"
         if sym:
@@ -255,6 +282,19 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
 
     if path.startswith("/api/scans") or path.startswith("/api/screener"):
         return ActivityEventSpec("screener", _part(path, 2) or method.lower())
+
+    if path.startswith("/api/feedback"):
+        if path.endswith("/attachment") and method == "POST":
+            return ActivityEventSpec("feedback", "upload_screenshot")
+        return ActivityEventSpec("feedback", "submit_feedback" if method == "POST" else "list")
+
+    if path.startswith("/api/lhb/"):
+        if path == "/api/lhb/futures":
+            return ActivityEventSpec("lhb", "futures_summary")
+        if path.endswith("/seats"):
+            tk = _part(path, 3)[:16]
+            return ActivityEventSpec("lhb", "stock_seats", "ticker", tk, tk)
+        return ActivityEventSpec("lhb", "ashare_summary")
 
     if path.startswith("/api/trade/"):
         if path == "/api/trade/risk-prefs":
@@ -386,6 +426,8 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             return response
         try:
             username = _resolve_request_actor(request)
+            if not username and response.status_code in (401, 403, 404, 405):
+                return response
             status = "success" if response.status_code < 400 else "failed"
             meta = {**spec.meta, "method": request.method.upper(), "status_code": response.status_code}
             ops_principal = getattr(request.state, "ops_principal", "")

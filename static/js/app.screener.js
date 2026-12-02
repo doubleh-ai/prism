@@ -572,8 +572,27 @@ Object.assign(App, {
   _scheduleScanPoll: function(delay) {
     clearTimeout(this._scanPollTimer);
     var self = this, id = this._scanJobId, sequence = this._scanSelectionSeq;
+    if (!this._scanVisBound && typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      this._scanVisBound = true;
+      document.addEventListener('visibilitychange', function() {
+        if (!document.hidden && self._scanJobId && self._scanPollDeferred) {
+          self._scanPollDeferred = false;
+          self._pollScanJob();
+        }
+      });
+    }
+    if (typeof document !== 'undefined' && document.hidden) {
+      this._scanPollDeferred = true;
+      return;
+    }
     this._scanPollTimer = setTimeout(function() {
-      if (id === self._scanJobId && sequence === self._scanSelectionSeq) self._pollScanJob();
+      if (id === self._scanJobId && sequence === self._scanSelectionSeq) {
+        if (typeof document !== 'undefined' && document.hidden) {
+          self._scanPollDeferred = true;
+          return;
+        }
+        self._pollScanJob();
+      }
     }, delay == null ? 1500 : delay);
   },
 
@@ -584,7 +603,7 @@ Object.assign(App, {
     if (this._scanPolling === key) return;
     this._scanPolling = key;
     try {
-      var r = await this.api("/api/indicators/scan-jobs/" + encodeURIComponent(id));
+      var r = await this.api("/api/indicators/scan-jobs/" + encodeURIComponent(id), { headers: { "X-Prism-Background": "1" } });
       if (id !== this._scanJobId || sequence !== this._scanSelectionSeq) return;
       if (r.status === 403 || r.status === 404) { this._setScanStatus('记录不存在或无权限', 'unavailable'); this._setScanBusy(false); return; }
       if (!r.ok) throw new Error("任务读取失败");

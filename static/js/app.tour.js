@@ -10,10 +10,11 @@ Object.assign(App, {
       {sel:"#marketChainAnchor",title:"四层穿透式产业链与顺价锚",text:"融合财报 F10 主营构成与微笑曲线毛利水位、近 60 日上下游相关系数与 T-1 领先识别、大宗商品成本/顺价极性叠图，并支持一键穿透二阶隐性卡脖子环节与高频跟踪路标。"},
       {sel:"#marketIndicatorDock",title:"量价体检与胜率回测",text:"自动解算趋势均线、MACD/RSI 动能、筹码峰分位与 5 日均量特征，支持一句话快测历史 T+5 / T+10 胜率。",proTitle:"换手×量比四象限体检与胜率回测",proText:"自动结合实时换手率、量比、5日均量线站稳态与 60 日高低分位给出四象限与实战口诀诊断，支持一句话快测 T+5 / T+10 胜率并一键跳转全市场选股。"},
       {sel:".icon-rail-btn[data-workbench-view='screener']",gate:"quant_screener",title:"全市场量价换手选股舱",text:"支持「成交量在5日线之上 + 换手率>6% + 量比2.8~3.8」等实战战法一键配参，叠加真阳线防长上影、站上 MA20 与流通市值过滤，秒级扫描沪深京 A 股。"},
-      {sel:".icon-rail-btn[data-workbench-view='trade']",gate:"exec_ticket,shadow_paper,holdings_ocr",title:"实盘算仓与 T+1 模拟舱",text:"按稳健风控算准 A 股合法手数与双创 ±2% 笼子保护价，生成同花顺/东方财富条件单配方，并在 T+1 影子模拟盘中对账真实税费净值。"},
-      {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，自动划分 T0/T1/T2 级别并联动跨市场实时价格印证。"},
+      {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
+      {sel:".icon-rail-btn[data-workbench-view='trade']",gate:"exec_ticket,shadow_paper,holdings_ocr",title:"实盘算仓与 T+1 模拟舱",text:"按稳健风控算准 A 股合法手数与双创 ±2% 笼子保护价，生成同花顺/东方财富条件单配方，并在 T+1 影子模拟盘中对账真实税费净值，亦可在随行 Agent 中直接自然语言调用。"},
+      {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"按 ⌘K 呼出伴随助理：严格按账号物理隔离，自动结合你的私人仓位底牌与圈内鲜活情报对号入座，并附反方证伪视角。"},
+      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"按 ⌘K 呼出伴随助理：支持平台功能全问答、A股算仓与 T+1 模拟记账、Ctrl+V 阅后即焚识图，以及零上下文污染的独立问题反馈通道。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},
@@ -22,10 +23,16 @@ Object.assign(App, {
       {sel:"#marketScanScopeFold",title:"股票池与信号回溯",text:"信号回溯（1=仅看最新，3~5=近几日触发）与最低成交额（10000万=1亿）等范围设置均收纳在此，标题栏实时显示摘要。"},
       {sel:"#marketScanStart",title:"秒级扫描与 Agent 精选",text:"启动扫描后实时输出换手、量比与四象限标签，完成后可点击「按画像优中选优」交由随行 Agent 二次把关。"},
     ],
+    indicators: [
+      {sel:"#indicatorInput",title:"自然语言生成量化指标",text:"直接输入中文条件（如「5日线上穿10日线，成交量大于前5日均量3倍」），系统自动解析为可调参的量化指标结构。"},
+      {sel:".library-presets",title:"实战量价口诀模板",text:"一键套用严选启动、启动信号、行情加速或虚涨诱多等常用量价口诀，快速生成基准指标。"},
+      {sel:"#indicatorList",title:"已保存指标库",text:"集中管理内置与自定义指标，点击任意条目即可在右侧打开参数面板修改阈值并保存。"},
+      {sel:"#indicatorPreview",title:"参数调优与单股/全市场联动",text:"实时调整周期、阈值与绘线样式，保存后可直接用于个股 K 线回测或全市场条件选股叠加。"},
+    ],
     radar: [
       {sel:"#radarTopbarPill",title:"顶栏实时风向哨兵",text:"无论在哪个模块看盘，一旦出现 T0 顶层重磅或 T1 产业强催化，顶栏胶囊会第一时间变色提醒。"},
       {sel:"#radarSidebarInner",title:"重要性分级与全球一手源筛选",text:"按 T0 顶层重磅、T1 强催化、GLOBAL 全球一手源或命中自选池一键过滤噪音。"},
-      {sel:".radar-warroom__top",title:"全球价格锚与早午报",text:"顶部实时展示离岸人民币、沪深300、恒科、纳指及核心大宗商品涨跌，每个交易日 08:45 与 12:45 自动汇总作战早午报。"},
+      {sel:".radar-warroom__top",title:"24h 外盘资金锚与全球作战简报",text:"顶部实时展示离岸人民币、沪深300、恒科、纳指及 24h WTI油/布油/美黄金/伦铜涨跌（点击直跳外盘详情），每个交易日自动汇总早/午/晚作战简报。"},
       {sel:"#copilotLauncher",title:"一键交由私人 Agent 推演",text:"在任意事件剧本底部点击「交给随行 Agent 结合画像推演」，即可结合你当前的真实仓位给出应对纪律。"},
     ],
     intel: [
@@ -40,7 +47,13 @@ Object.assign(App, {
     ],
     trade: [
       {sel:".trade-nav-tabs",title:"三大实盘协同模块（按权限独立解锁）",text:"可在 A 股 T+1 影子模拟盘、以损定量条件单配方、同花顺/东财持仓截图识别之间一键切换。"},
-      {sel:"#tradeTabMount",title:"零交易密码托管 · 本人确认执行",text:"系统自动处理 A 股 100/200 股手数、双创 ±2% 价格笼子、万 5 印花税与 T+1 隔日交收，支持一键复制或推送条件单配方到手机。"},
+      {sel:"#tradeTabMount",title:"零交易密码托管 · Agent 半自动协同",text:"自动处理 A 股 100/200 股手数、双创 ±2% 价格笼子、万 5 印花税与 T+1 隔日交收；支持一键复制条件单到手机，也可在右侧随行 Agent 中直接自然语言算仓或模拟记账。"},
+    ],
+    lhb: [
+      {sel:".lhb-top-tabs",title:"A 股龙虎榜 × 期货主力持仓双榜合一",text:"一站式查看沪深北每日收盘异动公开龙虎榜，或一键切换至上期所/上期能源/郑商所前 20 名会员多空持仓龙虎榜。"},
+      {sel:".lhb-hero",title:"盘后全市场主力资金一页总结",text:"自动统计当日上榜家数、龙虎榜总净额、机构专用席位净买入总额与抢筹榜首，也可切换历史披露日回溯。"},
+      {sel:".lhb-filter-bar",title:"机构抢筹与散户集中营快速筛选",text:"支持按机构净买、资金净流入、净流出排雷或双创弹性筛选，并可实时搜索股票代码、简称或上榜原因。"},
+      {sel:"#lhbSeatInspector",title:"买五 vs 卖五营业部席位穿透",text:"点击任意上榜股票即展示买方前五与卖方前五席位柱状拆解，自动识别机构专用、北向、知名游资及拉萨散户T0集中营，并可一键跳转K线或算条件单。"},
     ],
   },
 
@@ -48,9 +61,11 @@ Object.assign(App, {
   _tourMode: "",
 
   _startTour: function(mode) {
-    var effMode = mode || ((this._mode === "market" && this._marketWorkspaceTab === "screener") ? "screener" : this._mode);
+    var effMode = mode || (this._mode === "market" ? (this._marketWorkspaceTab === "screener" ? "screener" : this._marketWorkspaceTab === "library" ? "indicators" : "market") : this._mode);
+    if (!this._tourSteps[effMode]) effMode = "market";
     var allowPro = !this.hasFeature || this.hasFeature("quant_screener");
     if (effMode === "screener" && !allowPro) effMode = "market";
+    if (effMode === "indicators" && this.hasFeature && !this.hasFeature("indicator_lab")) effMode = "market";
     var rawSteps = (this._tourSteps[effMode] || []).filter(function(s) {
       return !s.gate || !App.hasFeature || App.hasFeature(s.gate);
     }).map(function(s) {
@@ -198,8 +213,7 @@ Object.assign(App, {
     var p = this._loadPrefs();
     p.seenTour = {};
     this._savePrefs();
-    var targetMode = this._tourSteps[this._mode] ? this._mode : "market";
-    this._startTour(targetMode);
+    this._startTour();
   },
 
 });

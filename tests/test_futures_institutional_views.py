@@ -35,7 +35,7 @@ def test_known_publication_minute_is_inclusive_and_in_shanghai():
 def test_reports_link_back_to_publishers_and_keep_horizon_and_conditions(symbol):
     card = iv.views(symbol, at(26))
     assert card["status"] == "available"
-    assert card["window_days"] == 7
+    assert card["window_days"] == 30
     assert all(
         urlsplit(r["url"]).scheme == "https"
         and urlsplit(r["url"]).hostname in {"www.eafutures.com", "www.rdqh.com"}
@@ -48,11 +48,11 @@ def test_reports_link_back_to_publishers_and_keep_horizon_and_conditions(symbol)
 
 
 def test_expired_opinion_does_not_populate_a_side():
-    card = iv.views("EC", at(30, 0))
+    card = iv.views("EC", datetime(2026, 12, 23, 0, 0, tzinfo=iv.SHANGHAI))
     assert len(card["items"]) == 1
     assert card["items"][0]["institution"] == "瑞达期货"
     assert card["missing_sides"] == ["bullish"]
-    card = iv.views("EC", datetime(2026, 12, 3, tzinfo=iv.SHANGHAI))
+    card = iv.views("EC", datetime(2026, 12, 26, tzinfo=iv.SHANGHAI))
     assert (card["status"], card["items"], card["latest_published_on"]) == ("stale", [], "2026-11-26")
     assert card["missing_sides"] == ["bullish", "bearish"]
 

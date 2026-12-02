@@ -1011,6 +1011,7 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
                 COUNT(DISTINCT NULLIF(username, '')) AS active_users,
                 COUNT(DISTINCT feature) AS feature_count,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) AS failed_events,
+                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND action NOT IN ('test_radar_ai', 'test_radar_push', 'probe_providers', 'discover_radar_models') THEN 1 ELSE 0 END) AS server_failed_events,
                 ROUND(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END)) AS avg_duration_ms,
                 MAX(created_at) AS last_event_at,
                 SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS events_24h,
@@ -1041,6 +1042,7 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
                 COUNT(DISTINCT NULLIF(username, '')) AS active_users,
                 COUNT(DISTINCT date(created_at, 'unixepoch', '+8 hours')) AS active_days,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) AS failed_events,
+                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND action NOT IN ('test_radar_ai', 'test_radar_push', 'probe_providers', 'discover_radar_models') THEN 1 ELSE 0 END) AS server_failed_events,
                 ROUND(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END)) AS avg_duration_ms,
                 MAX(created_at) AS last_event_at
             FROM activity_events
@@ -1109,6 +1111,7 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
         ).fetchall()
 
     totals["failed_events"] = totals.get("failed_events") or 0
+    totals["server_failed_events"] = totals.get("server_failed_events") or 0
     totals["events_24h"] = totals.get("events_24h") or 0
     totals["active_users_24h"] = totals.get("active_users_24h") or 0
     totals["avg_duration_ms"] = totals.get("avg_duration_ms") or 0
@@ -1125,6 +1128,7 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
         item = dict(row)
         daily_active = feature_dau_map.get(item["feature"], [])
         item["failed_events"] = item.get("failed_events") or 0
+        item["server_failed_events"] = item.get("server_failed_events") or 0
         item["avg_duration_ms"] = item.get("avg_duration_ms") or 0
         item["p95_duration_ms"] = _percentile(duration_map.get(item["feature"], []), 0.95)
         item["avg_dau"] = round(sum(daily_active) / max(1, days), 1)
@@ -1276,6 +1280,7 @@ def admin_activity_users(range_key: str = "7d") -> dict:
     for row in rows:
         item = dict(row)
         item["failed_events"] = item.get("failed_events") or 0
+        item["server_failed_events"] = item.get("server_failed_events") or 0
         item["successful_events"] = item.get("successful_events") or 0
         item["avg_duration_ms"] = item.get("avg_duration_ms") or 0
         item["success_rate"] = round(

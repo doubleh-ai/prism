@@ -54,7 +54,7 @@ _SEC_8K_ATOM_URL = (
 _TENCENT_TAPE_URL = (
     "https://qt.gtimg.cn/q=whUSDCNH,sh000300,hkHSTECH,usIXIC,usNVDA,s_sh518880,s_sh512480,s_sz159980"
 )
-_SINA_FUTURES_TAPE_URL = "https://hq.sinajs.cn/list=AU0,CU0,SC0"
+_SINA_FUTURES_TAPE_URL = "https://hq.sinajs.cn/list=fx_susdcnh,hf_CL,hf_OIL,hf_GC,hf_CAD,AU0,CU0,SC0"
 
 _MAX_INDEX_BYTES = 2 * 1024 * 1024
 _MAX_STORED_EVENTS = 450
@@ -72,9 +72,9 @@ _NOISE_RE = re.compile(
 _T0_AUTHORITY_RE = re.compile(
     r"国务院常务会议|国常会|中央政治局|政治局会议|中央经济工作会议|中央金融工作会议|"
     r"中国人民银行|央行|中国证监会|证监会|金融监管总局|国家金融监督管理总局|"
-    r"财政部|国家发改委|商务部|国务院关税税则委员会|中央汇金|美联储|FOMC|"
+    r"财政部|国家发改委|商务部|国务院关税税则委员会|中央汇金|美联储|FOMC|欧佩克|"
     r"\b(Federal Reserve|FOMC|Jerome Powell|U\.S\. Treasury|Bureau of Industry and Security|"
-    r"Department of Commerce|White House|USTR|OPEC\+|ECB|Bank of Japan)\b",
+    r"Department of Commerce|White House|USTR|OPEC\+|EIA|USDA|WASDE|IEA|ECB|Bank of Japan)\b",
     re.IGNORECASE,
 )
 
@@ -82,18 +82,21 @@ _T0_ACTION_RE = re.compile(
     r"平准基金|稳市机制|国家队|加力发挥|降准|降息|下调存款准备金|下调利率|印花税|"
     r"增量政策|逆周期调节|特别国债|专项债|增持ETF|增持A股|中长期资金入市|"
     r"出口管制|加征关税|关税反制|全面暂停|重大改革|资本市场高质量发展|降息\d+个基点|"
+    r"减产协议|暂停增产|战略石油储备|逼仓|不可抗力停产|封锁霍尔木兹|"
     r"\b(rate cut|rate hike|basis points|bps|interest rate decision|monetary policy|"
     r"tariff|export control|entity list|sanction|emergency liquidity|quantitative easing|"
-    r"production cut|ceasefire)\b",
+    r"production cut|output cut|ceasefire|Strategic Petroleum Reserve)\b",
     re.IGNORECASE,
 )
 
 _T1_CATALYST_RE = re.compile(
     r"停产|不可抗力|涨价|提价|上调报价|业绩预增|净利润同比增长|大幅预增|扭亏为盈|"
     r"回购注销|大手笔回购|增持计划|重大合同|中标|反倾销|限产|减产|产能出清|"
+    r"原油库存|EIA库存|API库存|LME库存|COMEX库存|红海航运|铜矿罢工|镍矿配额|"
     r"液冷|AI服务器|算力中心|光模块|固态电池|人形机器人|特高压|突破性进展|"
     r"\b(NVIDIA|NVDA|TSMC|Blackwell|Rubin|AI server|liquid cooling|optical transceiver|"
     r"HBM|CoWoS|guidance raised|beats estimates|record revenue|capex|data center|"
+    r"crude inventory|WASDE|short squeeze|mine strike|"
     r"force majeure|supply shortage|share buyback|Item 2\.02|Item 1\.01|Item 8\.01)\b",
     re.IGNORECASE,
 )
@@ -614,6 +617,12 @@ def fetch_cross_market_tape(*, force: bool = False) -> list[dict[str, object]]:
         "CU0": ("沪铜", "CMD"),
         "SC0": ("原油", "CMD"),
     }
+    global_hf_map = {
+        "hf_CL": ("WTI油", "CMD"),
+        "hf_OIL": ("布油", "CMD"),
+        "hf_GC": ("美黄金", "CMD"),
+        "hf_CAD": ("伦铜", "CMD"),
+    }
     try:
         with public_network.sync_client(timeout=3.5) as client:
             resp = client.get(
@@ -621,15 +630,58 @@ def fetch_cross_market_tape(*, force: bool = False) -> list[dict[str, object]]:
                 headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"},
             )
             if resp.status_code == 200:
-                text = resp.content[:32768].decode("gbk", errors="replace")
+                text = resp.content[:65536].decode("gbk", errors="replace")
                 for line in text.splitlines():
                     if "=" not in line or "," not in line:
                         continue
                     lhs, rhs = line.split("=", 1)
+                    raw_key = lhs.strip().removeprefix("var hq_str_")
+                    parts = rhs.strip().strip('";').split(",")
+                    if (
+                        raw_key == "fx_susdcnh"
+                        and len(parts) >= 9
+                        and not any(x["symbol"] == "whUSDCNH" for x in items)
+                    ):
+                        try:
+                            fx_p = float(parts[8] or parts[1])
+                            fx_prev = float(parts[5])
+                            if fx_p > 0 and fx_prev > 0:
+                                items.insert(
+                                    0,
+                                    {
+                                        "symbol": "whUSDCNH",
+                                        "name": "离岸汇率",
+                                        "group": "FX",
+                                        "price": round(fx_p, 4),
+                                        "change_pct": round((fx_p - fx_prev) / fx_prev * 100.0, 2),
+                                    },
+                                )
+                        except (ValueError, ZeroDivisionError):
+                            pass
+                        continue
+                    if raw_key in global_hf_map and len(parts) >= 8:
+                        try:
+                            last_p = float(parts[0])
+                            settle_prev = float(parts[7])
+                            if last_p <= 0 or settle_prev <= 0:
+                                continue
+                            chg_pct = round((last_p - settle_prev) / settle_prev * 100.0, 2)
+                            name, group = global_hf_map[raw_key]
+                            items.append(
+                                {
+                                    "symbol": raw_key,
+                                    "name": name,
+                                    "group": group,
+                                    "price": round(last_p, 2),
+                                    "change_pct": chg_pct,
+                                }
+                            )
+                        except (ValueError, ZeroDivisionError):
+                            continue
+                        continue
                     sym = lhs.strip().rsplit("_", 1)[-1]
                     if sym not in futures_map:
                         continue
-                    parts = rhs.strip().strip('";').split(",")
                     if len(parts) < 11:
                         continue
                     try:
@@ -798,15 +850,27 @@ def build_contextual_tape(
     base_raw = fetch_cross_market_tape()
     base_by_sym = {str(it["symbol"]): dict(it) for it in base_raw}
 
-    macro_order = ("whUSDCNH", "sh000300", "hkHSTECH", "usIXIC", "AU0")
+    macro_order = (
+        "whUSDCNH",
+        "sh000300",
+        "hkHSTECH",
+        "usIXIC",
+        *([s for s in ("hf_CL", "hf_GC", "hf_CAD") if s in base_by_sym] or ["AU0"]),
+    )
     macro_items: list[dict[str, object]] = []
     for sym in macro_order:
         if sym in base_by_sym:
             entry = dict(base_by_sym[sym])
             entry["source_kind"] = "macro"
-            entry["reason"] = "跨市场常驻宏观温度计"
-            entry["jump_kind"] = "futures" if sym == "AU0" else ""
-            entry["jump_code"] = "AU" if sym == "AU0" else ""
+            if sym.startswith("hf_"):
+                gcode = sym.removeprefix("hf_")
+                entry["reason"] = "24h全球外盘大宗基准锚（点击查看内外比价）"
+                entry["jump_kind"] = "global_futures"
+                entry["jump_code"] = gcode
+            else:
+                entry["reason"] = "跨市场常驻宏观温度计"
+                entry["jump_kind"] = "futures" if sym == "AU0" else ""
+                entry["jump_code"] = "AU" if sym == "AU0" else ""
             macro_items.append(entry)
 
     personal_codes: set[str] = {str(x).strip().upper() for x in watch_set if x}
@@ -1096,6 +1160,33 @@ def _cluster_key(title: str, theme: str, tier: str) -> str:
         cleaned = re.sub(r"[\W_]+", "", title.lower())[:28]
         raw = f"{tier}|{theme}|{cleaned}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+_SOURCE_PREFIX_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9]{2,12}[：:]")
+_DUP_SIMILARITY = 0.6
+
+
+def _dedupe_text(title: str) -> str:
+    """Normalize a headline for near-duplicate detection (drop source prefix, punctuation, case)."""
+    text = _SOURCE_PREFIX_RE.sub("", str(title or "").strip())
+    return re.sub(r"[\W_]+", "", text.lower())
+
+
+def _bigrams(text: str) -> set[str]:
+    return {text[i : i + 2] for i in range(len(text) - 1)} if len(text) >= 2 else {text}
+
+
+def _near_duplicate(a: str, b: str) -> bool:
+    """Same story re-worded / re-titled across wires (prefix containment or bigram overlap)."""
+    na, nb = _dedupe_text(a), _dedupe_text(b)
+    if len(na) < 6 or len(nb) < 6:
+        return na == nb and bool(na)
+    short, long_ = (na, nb) if len(na) <= len(nb) else (nb, na)
+    if long_.startswith(short) or short in long_:
+        return True
+    ga, gb = _bigrams(na), _bigrams(nb)
+    overlap = len(ga & gb) / max(1, min(len(ga), len(gb)))
+    return overlap >= _DUP_SIMILARITY
 
 
 def _lookup_cached_quote_and_fund(ticker: str) -> dict[str, object]:
@@ -1488,6 +1579,13 @@ def ingest_raw_items(
                     "WHERE cluster_key=? AND created_at>=? ORDER BY created_at DESC LIMIT 1",
                     [ckey, now_ts - _CLUSTER_WINDOW_SECONDS],
                 ).fetchone()
+                if not existing_cluster:
+                    # Same story re-titled by another wire (e.g. "华泰证券：X" vs "X，Y"): merge as an echo.
+                    recent = db.execute(
+                        "SELECT id, title FROM radar_events WHERE created_at>=? ORDER BY created_at DESC LIMIT 200",
+                        [now_ts - _CLUSTER_WINDOW_SECONDS],
+                    ).fetchall()
+                    existing_cluster = next((r for r in recent if _near_duplicate(title, r["title"])), None)
                 if existing_cluster:
                     db.execute(
                         "UPDATE radar_events SET echo_count=echo_count+1 WHERE id=?",

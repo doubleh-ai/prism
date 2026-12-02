@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '193',
+  _clientAssetVersion: '213',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -171,6 +171,9 @@ var App = {
     if (reqMode === 'radar' || params.get('radar')) {
       this._mode = '';
       this.switchMode('radar');
+    } else if (reqMode === 'lhb') {
+      this._mode = '';
+      this.switchMode('lhb');
     } else if (reqMode === 'intel') {
       this._mode = '';
       this.switchMode('intel');
@@ -185,7 +188,7 @@ var App = {
       this._marketWorkspaceTab = 'screener';
       this._mode = '';
       this.switchMode('market');
-    } else if (reqMode === 'indicators' && this.hasFeature('indicator_lab')) {
+    } else if ((reqMode === 'indicators' || reqMode === 'library') && this.hasFeature('indicator_lab')) {
       this._marketWorkspaceTab = 'library';
       this._mode = '';
       this.switchMode('market');
@@ -197,6 +200,9 @@ var App = {
     } else if (savedPillar === 'radar') {
       this._mode = '';
       this.switchMode('radar');
+    } else if (savedPillar === 'lhb') {
+      this._mode = '';
+      this.switchMode('lhb');
     } else if (savedPillar === 'intel') {
       this._mode = '';
       this.switchMode('intel');
@@ -306,6 +312,13 @@ var App = {
 
   /* ═══ Theme ═══ */
   toggleTheme: function() {
+    if (document.body && document.body.setAttribute) {
+      document.body.setAttribute('data-theme-xfade', '1');
+      clearTimeout(this._themeXfadeTimer);
+      this._themeXfadeTimer = setTimeout(function() {
+        if (document.body && document.body.removeAttribute) document.body.removeAttribute('data-theme-xfade');
+      }, 300);
+    }
     var n = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
     document.documentElement.className = n;
     document.documentElement.setAttribute('data-theme', n);
@@ -505,7 +518,7 @@ var App = {
   },
 
   _updateTrashLink: async function() {
-    var r = await this.api('/api/trash'); if (!r.ok) return;
+    var r = await this.api('/api/trash', { headers: { 'X-Prism-Background': '1' } }); if (!r.ok) return;
     var trash = await r.json();
     var link = document.getElementById('trashLink');
     if (trash.length) {

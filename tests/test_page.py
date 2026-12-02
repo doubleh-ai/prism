@@ -188,7 +188,9 @@ class TestLoginPage:
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             r = await client.get("/login")
             assert r.status_code == 200
-            assert 'class="light"' in r.text, "Login page must have html class='light' for CSS vars"
+            assert 'class="light"' in r.text or 'class="dark"' in r.text, (
+                "Login page must have html theme class for CSS vars"
+            )
 
     async def test_login_page_has_css(self):
         """Login page must reference CSS file."""

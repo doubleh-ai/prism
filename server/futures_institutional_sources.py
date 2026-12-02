@@ -71,12 +71,17 @@ EXTENDED_HEADINGS = {
     "豆二": "B",
     "菜粕": "RM",
     "菜籽粕": "RM",
+    "豆油": "Y",
+    "连豆油": "Y",
     "棕榈油": "P",
+    "连棕": "P",
     "菜油": "OI",
     "菜籽油": "OI",
+    "郑油": "OI",
     "花生": "PK",
     "玉米": "C",
     "玉米淀粉": "CS",
+    "淀粉": "CS",
     "郑棉": "CF",
     "棉花": "CF",
     "郑糖": "SR",
@@ -85,6 +90,56 @@ EXTENDED_HEADINGS = {
     "苹果": "AP",
     "红枣": "CJ",
     "鸡蛋": "JD",
+    "焦炭": "J",
+    "双焦": "J",
+    "线材": "WR",
+    "硅铁": "SF",
+    "锰硅": "SM",
+    "硅锰": "SM",
+    "沪锌": "ZN",
+    "锌": "ZN",
+    "沪铅": "PB",
+    "铅": "PB",
+    "铸造铝合金": "AD",
+    "铝合金": "AD",
+    "国际铜": "BC",
+    "铂": "PT",
+    "铂金": "PT",
+    "钯": "PD",
+    "钯金": "PD",
+    "低硫燃料油": "LU",
+    "燃料油": "FU",
+    "燃油": "FU",
+    "合成橡胶": "BR",
+    "丁二烯橡胶": "BR",
+    "PX": "PX",
+    "对二甲苯": "PX",
+    "短纤": "PF",
+    "涤纶短纤": "PF",
+    "瓶片": "PR",
+    "聚乙烯": "L",
+    "塑料": "L",
+    "乙二醇": "EG",
+    "苯乙烯": "EB",
+    "纯苯": "BZ",
+    "原木": "LG",
+    "纤维板": "FB",
+    "胶合板": "BB",
+    "粳米": "RR",
+    "棉纱": "CY",
+    "油菜籽": "RS",
+    "沪深300": "IF",
+    "股指": "IF",
+    "股指期货": "IF",
+    "上证50": "IH",
+    "中证500": "IC",
+    "中证1000": "IM",
+    "2年期国债": "TS",
+    "5年期国债": "TF",
+    "10年期国债": "T",
+    "国债": "T",
+    "国债期货": "T",
+    "30年期国债": "TL",
 }
 HTML_LIMIT = 1024 * 1024
 EXCERPT_LIMIT = 280
@@ -173,7 +228,7 @@ def _rd_editions(body, now):
             editions[day] = edition
     if not recognized:
         raise ValueError("unrecognized morning editions")
-    return sorted(editions.values(), reverse=True)[:2]
+    return sorted(editions.values(), reverse=True)[:5]
 
 
 def _rd_sections(body, day, title, url, now, *, headings=HEADINGS):
@@ -199,17 +254,19 @@ def _rd_sections(body, day, title, url, now, *, headings=HEADINGS):
         if not symbol or not p or p.get_text(strip=True) != label:
             continue
         section = p.find_next_sibling()
-        # A verified product heading still identifies today's edition when its body is
-        # unreadable or ambiguous. It must supersede yesterday's attributed opinion.
-        text = None
-        if (
-            symbol not in found
-            and section
-            and section.name == "p"
-            and not section.find(["p", "section", "strong"])
-        ):
-            text = _excerpt(section.get_text(strip=True))
-        found[symbol] = _row(symbol, "瑞达期货", title, url, day, known, f"晨会纪要 · {label}", text)
+        targets = ("AU", "AG") if (headings is EXTENDED_HEADINGS and label == "贵金属") else (symbol,)
+        for sym in targets:
+            # A verified product heading still identifies today's edition when its body is
+            # unreadable or ambiguous. It must supersede yesterday's attributed opinion.
+            text = None
+            if (
+                sym not in found
+                and section
+                and section.name == "p"
+                and not section.find(["p", "section", "strong"])
+            ):
+                text = _excerpt(section.get_text(strip=True))
+            found[sym] = _row(sym, "瑞达期货", title, url, day, known, f"晨会纪要 · {label}", text)
     if not found:
         raise ValueError("no identifiable morning sections")
     return list(found.values())
@@ -361,8 +418,14 @@ async def collect(publisher: str, as_of: datetime) -> list[dict]:
         if publisher == "east_asia":
             return await _read_east(client, now)
         editions = _rd_editions(await _get(client, RD_INDEX), now)
+        merged: list[dict] = []
         for day, title, url in editions:
-            rows = _rd_sections(await _get(client, url), day, title, url, now, headings=EXTENDED_HEADINGS)
+            try:
+                rows = _rd_sections(await _get(client, url), day, title, url, now, headings=EXTENDED_HEADINGS)
+            except (httpx.HTTPError, ValueError):
+                if not merged and len(editions) == 1:
+                    raise
+                continue
             if rows:
-                return rows
-        return []
+                merged.extend(rows)
+        return merged

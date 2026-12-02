@@ -162,6 +162,8 @@
     _selectedNegativeRules: [],
     _selectedTemplateId: '',
     _pendingTemplateTraits: [],
+    _pendingImageDataUrl: '',
+    _pendingImageMeta: '',
 
     _initCopilot: function () {
       var self = this;
@@ -175,6 +177,25 @@
         }
       } catch (e) {
         setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+      }
+
+      var chatInp = document.getElementById('input');
+      if (chatInp && !chatInp._prismImgPasteBound) {
+        chatInp._prismImgPasteBound = true;
+        chatInp.addEventListener('paste', function (ev) {
+          var items = ev.clipboardData && ev.clipboardData.items;
+          if (!items) return;
+          for (var i = 0; i < items.length; i++) {
+            if (items[i].type && items[i].type.indexOf('image/') === 0) {
+              var f = items[i].getAsFile();
+              if (f) {
+                ev.preventDefault();
+                self._attachComposerImageFile(f);
+                return;
+              }
+            }
+          }
+        });
       }
 
       document.addEventListener('keydown', function (ev) {
@@ -518,6 +539,13 @@
           summary: '圈内情报与策略共享池'
         };
       }
+      if (mode === 'lhb') {
+        return {
+          surface: 'dragon_tiger',
+          response_mode: rmode,
+          summary: (window.PrismLhb && window.PrismLhb.getContextSummary) ? window.PrismLhb.getContextSummary() : '盘后龙虎榜与主力席位中心'
+        };
+      }
       return { surface: mode, response_mode: rmode, summary: 'Prism 投研工作台' };
     },
 
@@ -602,6 +630,24 @@
             sub: '交叉比对最新政策/产业快讯与我当前关注标的的利好利空敞口',
             prompt: '请将最新风向快讯与我的自选股池及持仓底牌做交叉比对，简明列出直接受益或需要警惕冲击的标的。',
             skill: 'prism-research',
+            mode: 'compact'
+          }
+        ];
+      }
+      if (ctx.surface === 'dragon_tiger') {
+        return [
+          {
+            title: '汇总今日 A 股盘后龙虎榜机构主攻方向',
+            sub: '提取机构专用净买入榜首与拉萨散户集中营排雷名单',
+            prompt: '请调取今日盘后龙虎榜汇总数据，结合我的投研画像与仓位底牌，总结机构专用席位与知名游资净买入集中的板块个股，并标出散户席位扎堆的高危排雷标的。',
+            skill: 'prism-research',
+            mode: 'compact'
+          },
+          {
+            title: '扫描期货盘后主力持仓龙虎榜异动',
+            sub: '对比前 20 名会员多空净变动，区分产业套保与趋势加仓',
+            prompt: '请调取最新期货盘后主力持仓龙虎榜汇总，筛选多空席位净变动最大的 3 个活跃品种，结合各自现货基差判断属于产业空头套保还是趋势多头加仓。',
+            skill: 'futures-research',
             mode: 'compact'
           }
         ];
@@ -1250,6 +1296,77 @@
       if (dlg && dlg.open) dlg.close();
       if (this._toast) this._toast('已记入全域复盘账本，可在「研究与复盘」随时一键行情对账');
       this.loadPersona();
+    },
+
+    /* ═══ Ephemeral Composer Image Attachment (Zero Context Pollution) ═══ */
+    _pickComposerImage: function () {
+      var fi = document.getElementById('composerImageInput');
+      if (fi) { fi.value = ''; fi.click(); }
+    },
+    _onComposerImagePick: function (fi) {
+      if (fi && fi.files && fi.files[0]) this._attachComposerImageFile(fi.files[0]);
+    },
+    _attachComposerImageFile: async function (file) {
+      if (!file) return;
+      if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type || '')) {
+        if (this._toast) this._toast('仅支持 PNG / JPG / WEBP 图片');
+        return;
+      }
+      try {
+        var dataUrl = window.PrismVisionUtil
+          ? await window.PrismVisionUtil.fileToCompressedDataUrl(file)
+          : await new Promise(function (resolve, reject) {
+              var rd = new FileReader();
+              rd.onload = function () { resolve(String(rd.result || '')); };
+              rd.onerror = reject;
+              rd.readAsDataURL(file);
+            });
+        if (!dataUrl || dataUrl.length > 5800000) {
+          if (this._toast) this._toast('图片过大，请控制在 4MB 以内');
+          return;
+        }
+        this._pendingImageDataUrl = dataUrl;
+        this._pendingImageMeta = (file.name && file.name !== 'image.png') ? file.name : '剪贴板截图';
+        this._renderComposerImageStrip();
+        var inp = document.getElementById('input');
+        if (inp) inp.focus();
+      } catch (e) {
+        if (this._toast) this._toast('图片读取失败，请重试');
+      }
+    },
+    _renderComposerImageStrip: function () {
+      var strip = document.getElementById('composerImageStrip');
+      if (!strip) return;
+      if (!this._pendingImageDataUrl) {
+        strip.hidden = true;
+        strip.innerHTML = '';
+        return;
+      }
+      strip.hidden = false;
+      strip.innerHTML =
+        '<div class="cis-left">' +
+          '<img src="' + escAttr(this._pendingImageDataUrl) + '" alt="附图预览" class="cis-thumb">' +
+          '<div class="cis-copy">' +
+            '<strong>' + esc(this._pendingImageMeta || '已附图片') + ' · 瞬时摘要</strong>' +
+            '<span>仅本轮提取文字要点，原图阅后即焚不驻留上下文</span>' +
+          '</div>' +
+        '</div>' +
+        '<div class="cis-acts">' +
+          '<button type="button" class="cis-bug-link" onclick="App._transferImageToFeedback()" title="将此图转入独立问题上报，不污染投研对话">上报异常 →</button>' +
+          '<button type="button" class="cis-del-btn" onclick="App._clearComposerImage()" aria-label="移除附图" title="移除附图">✕</button>' +
+        '</div>';
+    },
+    _transferImageToFeedback: function () {
+      var img = this._pendingImageDataUrl || '';
+      this._clearComposerImage();
+      if (window.PrismFeedback && window.PrismFeedback.open) {
+        window.PrismFeedback.open({ imageDataUrl: img, category: 'bug' });
+      }
+    },
+    _clearComposerImage: function () {
+      this._pendingImageDataUrl = '';
+      this._pendingImageMeta = '';
+      this._renderComposerImageStrip();
     }
   });
 

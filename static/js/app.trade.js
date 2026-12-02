@@ -79,6 +79,7 @@
     state.pasteBound = true;
     document.addEventListener('paste', function (ev) {
       if (!window.App || window.App._mode !== 'trade' || state.activeTab !== 'ocr' || !hasFeat('holdings_ocr')) return;
+      if (ev.target && ev.target.closest && ev.target.closest('#copilotShell, #futuresCopilotShell, #feedbackReportDialog')) return;
       var items = ev.clipboardData && ev.clipboardData.items;
       if (!items) return;
       for (var i = 0; i < items.length; i++) {

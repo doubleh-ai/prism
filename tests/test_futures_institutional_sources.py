@@ -98,7 +98,7 @@ def test_weekly_visibility_uses_publication_date_and_only_expected_directory():
     assert day.isoformat() == "2026-11-23" and title.endswith("20261120") and link.endswith("id=11&cid=41")
     assert known.isoformat() == "2026-11-24T00:00:00+08:00"
     assert set(rows) == {"M"}
-    old = NOW.replace(month=12, day=5)
+    old = NOW + timedelta(days=31)
     assert sources._ea_entries(doc, ("M",), old) == {}
     with pytest.raises(ValueError, match="date after publication"):
         sources._ea_entries(doc.replace(b"20261120", b"20261130"), ("M",), NOW)
