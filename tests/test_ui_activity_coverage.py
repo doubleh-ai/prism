@@ -219,3 +219,85 @@ async def test_background_poll_does_not_spam_activity_log_or_dau(client, auth_co
             "c"
         ]
     assert after_fg == before + 1
+
+
+@pytest.mark.asyncio
+async def test_overview_excludes_connectivity_probes_and_tracks_active_release_read_p95(
+    client, ops_headers, monkeypatch
+):
+    import time
+
+    from server import release
+    from server.database import record_activity
+
+    now = int(time.time())
+    deploy_ts = now - 600
+    monkeypatch.setattr(release, "active_release_since", lambda: deploy_ts)
+
+    # Legacy & current manual upstream connectivity probes returning 502/504 must not trigger server_failed_events
+    record_activity(
+        username="admin",
+        feature="admin",
+        action="radar-ops",
+        status="failed",
+        duration_ms=11200,
+        meta={"method": "POST", "status_code": 502},
+        created_at=now - 3 * 86400,
+    )
+    record_activity(
+        username="admin",
+        feature="admin",
+        action="test_radar_ai",
+        status="failed",
+        duration_ms=9800,
+        meta={"method": "POST", "status_code": 504},
+        created_at=now - 120,
+    )
+    # Real server 500 on an admin PUT config write MUST still count
+    record_activity(
+        username="admin",
+        feature="admin",
+        action="save_radar_ai",
+        status="failed",
+        duration_ms=45,
+        meta={"method": "PUT", "status_code": 500},
+        created_at=now - 60,
+    )
+
+    # Pre-deploy slow cold GET + post-deploy fast SWR GETs + slow LLM POST
+    record_activity(
+        username="admin",
+        feature="futures",
+        action="card",
+        duration_ms=7400,
+        meta={"method": "GET", "status_code": 200},
+        created_at=now - 2 * 86400,
+    )
+    record_activity(
+        username="admin",
+        feature="futures",
+        action="fundamental_research",
+        duration_ms=5200,
+        meta={"method": "POST", "status_code": 200},
+        created_at=now - 90,
+    )
+    for ms in (14, 18, 22, 27):
+        record_activity(
+            username="admin",
+            feature="futures",
+            action="card",
+            duration_ms=ms,
+            meta={"method": "GET", "status_code": 200},
+            created_at=now - 45,
+        )
+
+    resp = await client.get("/api/admin/analytics/overview?range=7d", headers=ops_headers)
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["active_release_since"] == deploy_ts
+    feats = {item["feature"]: item for item in payload["features"]}
+    assert feats["admin"]["failed_events"] >= 3
+    assert feats["admin"]["server_failed_events"] == 1
+    assert feats["futures"]["p95_duration_ms"] >= 5200
+    assert feats["futures"]["active_read_events"] == 4
+    assert feats["futures"]["active_read_p95_ms"] <= 30

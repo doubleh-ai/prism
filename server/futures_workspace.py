@@ -53,10 +53,45 @@ DIMENSIONS = {
     "freshness": "数据新鲜度",
 }
 FUNDAMENTALS = ("spread", "inventory", "basis", "spot_history")
-CACHE_SECONDS = 60
+CACHE_SECONDS = 600
+STALE_WHILE_REVALIDATE_SECONDS = 43200
+SUBSOURCE_TIMEOUT_SECONDS = 3.5
+WARM_PRIORITY_SYMBOLS = (
+    "CF",
+    "JM",
+    "AU",
+    "AG",
+    "CU",
+    "AL",
+    "RB",
+    "HC",
+    "TA",
+    "MA",
+    "FG",
+    "SA",
+    "SR",
+    "SC",
+    "OI",
+    "RM",
+    "M",
+    "I",
+    "P",
+    "Y",
+    "IF",
+    "IM",
+    "TL",
+    "LC",
+    "SI",
+    "EC",
+    "SP",
+    "RU",
+    "ZN",
+    "NI",
+)
 FRESH_DAYS = 4  # Same calendar-age boundary as the continuous futures reader.
 OVERVIEW_SECONDS = 1800
 _cards: dict[str, tuple[float, dict]] = {}
+_bg_card_tasks: dict[str, asyncio.Task] = {}
 _locks = {symbol: asyncio.Lock() for symbol in UNIVERSE}
 _overview: dict[str, dict] = {}
 _overview_fundamentals: dict[str, dict] | None = None
@@ -589,7 +624,34 @@ async def refresh_overview_periodically(manager):
                 await futures_auto_engine.preinterpret_due_cards(manager, candidate_cards)
         except Exception:
             _log.exception("Futures event-gated pre-interpretation failed")
+        try:
+            await _warm_priority_cards()
+        except Exception:
+            _log.exception("Futures priority card pre-warming failed")
         await asyncio.sleep(OVERVIEW_SECONDS)
+
+
+async def _bounded_source(coro, timeout_s: float = SUBSOURCE_TIMEOUT_SECONDS):
+    return await asyncio.wait_for(coro, timeout=timeout_s)
+
+
+async def _warm_priority_cards():
+    """Keep core liquid varieties and recently visited cards warm in memory."""
+    now_mono = time.monotonic()
+    warm_targets: list[str] = []
+    for sym in (*WARM_PRIORITY_SYMBOLS, *list(_cards.keys())):
+        if sym not in UNIVERSE or sym in warm_targets:
+            continue
+        existing = _cards.get(sym)
+        if existing and now_mono - existing[0] < CACHE_SECONDS:
+            continue
+        warm_targets.append(sym)
+    for sym in warm_targets:
+        try:
+            await card(sym, force_refresh=True)
+        except Exception:
+            _log.debug("Background futures card warmup skipped for %s", sym, exc_info=True)
+        await asyncio.sleep(0.25)
 
 
 async def _read_card(symbol):
@@ -598,13 +660,15 @@ async def _read_card(symbol):
     is_czce = UNIVERSE.get(symbol) == "CZCE"
     sources = await asyncio.gather(
         futures.snapshot(symbol, workspace=True),
-        futures_panel._spread_dimension(symbol, day),
-        futures_panel._inventory_dimension(symbol),
-        futures_panel._basis_dimension(symbol),
-        _history(symbol, now.date()),
-        futures_global.read_global_linkage(symbol),
-        czce_futures.read_holdings(symbol, now.date()) if is_czce else asyncio.sleep(0, result=None),
-        *([futures_jm_sources.editions(now)] if symbol == "JM" else []),
+        _bounded_source(futures_panel._spread_dimension(symbol, day)),
+        _bounded_source(futures_panel._inventory_dimension(symbol)),
+        _bounded_source(futures_panel._basis_dimension(symbol)),
+        _bounded_source(_history(symbol, now.date())),
+        _bounded_source(futures_global.read_global_linkage(symbol)),
+        _bounded_source(czce_futures.read_holdings(symbol, now.date()))
+        if is_czce
+        else asyncio.sleep(0, result=None),
+        *([_bounded_source(futures_jm_sources.editions(now))] if symbol == "JM" else []),
         return_exceptions=True,
     )
     raw, spread, inventory, basis, history, global_raw, czce_hold, *jm = sources
@@ -681,10 +745,46 @@ async def _read_card(symbol):
     return value
 
 
-async def card(symbol):
+async def _revalidate_card_bg(symbol: str):
+    try:
+        async with _locks[symbol]:
+            existing = _cards.get(symbol)
+            if existing and time.monotonic() - existing[0] < CACHE_SECONDS:
+                return
+            value = await _read_card(symbol)
+            _cards[symbol] = (time.monotonic(), value)
+    except Exception:
+        _log.debug("Background futures card SWR failed for %s", symbol, exc_info=True)
+
+
+def _schedule_card_revalidate(symbol: str) -> None:
+    task = _bg_card_tasks.get(symbol)
+    if task is not None and not task.done():
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    new_task = loop.create_task(_revalidate_card_bg(symbol))
+    _bg_card_tasks[symbol] = new_task
+    new_task.add_done_callback(
+        lambda done, s=symbol: _bg_card_tasks.pop(s, None) if _bg_card_tasks.get(s) is done else None
+    )
+
+
+async def card(symbol: str, *, force_refresh: bool = False):
+    if not force_refresh:
+        existing = _cards.get(symbol)
+        if existing is not None:
+            age = time.monotonic() - existing[0]
+            if age < CACHE_SECONDS:
+                return {**existing[1], "dimensions": _dimensions(symbol, _now(), existing[1])}
+            if age < STALE_WHILE_REVALIDATE_SECONDS:
+                _schedule_card_revalidate(symbol)
+                return {**existing[1], "dimensions": _dimensions(symbol, _now(), existing[1])}
     async with _locks[symbol]:
         existing = _cards.get(symbol)
-        if existing and time.monotonic() - existing[0] < CACHE_SECONDS:
+        if not force_refresh and existing is not None and time.monotonic() - existing[0] < CACHE_SECONDS:
             value = existing[1]
         else:
             value = await _read_card(symbol)

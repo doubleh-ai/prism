@@ -997,21 +997,42 @@ def _complete_activity_daily(
 
 def admin_activity_overview(range_key: str = "7d") -> dict:
     """Return high-level behavior aggregates for the admin console."""
+    from .release import active_release_since
+
     days = _activity_days(range_key)
     now = int(time.time())
     cutoff = now - days * 86400
     prev_cutoff = cutoff - days * 86400
     day_ago = now - 86400
+    active_since = max(cutoff, min(now, active_release_since()))
+    probe_exclusion_sql = (
+        "action NOT IN ('test_radar_ai', 'test_radar_push', 'probe_providers', 'discover_radar_models') "
+        "AND NOT (feature = 'admin' AND action = 'radar-ops' "
+        "AND COALESCE(json_extract(meta_json, '$.method'), '') = 'POST')"
+    )
+    llm_heavy_actions = frozenset(
+        {
+            "stream",
+            "interpret",
+            "fundamental_research",
+            "warm_chain",
+            "enrich",
+            "briefing",
+            "deep_mine",
+            "translate",
+            "explain_term",
+        }
+    )
     with get_db() as db:
         totals = dict(
             db.execute(
-                """
+                f"""
             SELECT
                 COUNT(*) AS events,
                 COUNT(DISTINCT NULLIF(username, '')) AS active_users,
                 COUNT(DISTINCT feature) AS feature_count,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) AS failed_events,
-                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND action NOT IN ('test_radar_ai', 'test_radar_push', 'probe_providers', 'discover_radar_models') THEN 1 ELSE 0 END) AS server_failed_events,
+                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND {probe_exclusion_sql} THEN 1 ELSE 0 END) AS server_failed_events,
                 ROUND(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END)) AS avg_duration_ms,
                 MAX(created_at) AS last_event_at,
                 SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS events_24h,
@@ -1035,14 +1056,14 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
             ).fetchone()
         )
         feature_rows = db.execute(
-            """
+            f"""
             SELECT
                 feature,
                 COUNT(*) AS events,
                 COUNT(DISTINCT NULLIF(username, '')) AS active_users,
                 COUNT(DISTINCT date(created_at, 'unixepoch', '+8 hours')) AS active_days,
                 SUM(CASE WHEN status != 'success' THEN 1 ELSE 0 END) AS failed_events,
-                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND action NOT IN ('test_radar_ai', 'test_radar_push', 'probe_providers', 'discover_radar_models') THEN 1 ELSE 0 END) AS server_failed_events,
+                SUM(CASE WHEN status != 'success' AND CAST(COALESCE(json_extract(meta_json, '$.status_code'), 0) AS INTEGER) >= 500 AND {probe_exclusion_sql} THEN 1 ELSE 0 END) AS server_failed_events,
                 ROUND(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END)) AS avg_duration_ms,
                 MAX(created_at) AS last_event_at
             FROM activity_events
@@ -1055,7 +1076,12 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
         ).fetchall()
         feature_duration_rows = db.execute(
             """
-            SELECT feature, duration_ms
+            SELECT
+                feature,
+                action,
+                created_at,
+                duration_ms,
+                UPPER(COALESCE(json_extract(meta_json, '$.method'), 'GET')) AS http_method
             FROM activity_events
             WHERE created_at >= ? AND duration_ms > 0
             """,
@@ -1118,19 +1144,34 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
     previous["events"] = previous.get("events") or 0
     previous["active_users"] = previous.get("active_users") or 0
     duration_map: dict[str, list[int]] = {}
+    read_duration_map: dict[str, list[int]] = {}
+    active_read_duration_map: dict[str, list[int]] = {}
     for row in feature_duration_rows:
-        duration_map.setdefault(row["feature"], []).append(int(row["duration_ms"] or 0))
+        feat = row["feature"]
+        dur = int(row["duration_ms"] or 0)
+        duration_map.setdefault(feat, []).append(dur)
+        act = str(row["action"] or "")
+        method = str(row["http_method"] or "GET")
+        if method == "GET" and act not in llm_heavy_actions:
+            read_duration_map.setdefault(feat, []).append(dur)
+            if int(row["created_at"] or 0) >= active_since:
+                active_read_duration_map.setdefault(feat, []).append(dur)
     feature_dau_map: dict[str, list[int]] = {}
     for row in feature_daily_rows:
         feature_dau_map.setdefault(row["feature"], []).append(int(row["active_users"] or 0))
     feature_items = []
     for row in feature_rows:
         item = dict(row)
-        daily_active = feature_dau_map.get(item["feature"], [])
+        feat = item["feature"]
+        daily_active = feature_dau_map.get(feat, [])
+        active_reads = active_read_duration_map.get(feat, [])
         item["failed_events"] = item.get("failed_events") or 0
         item["server_failed_events"] = item.get("server_failed_events") or 0
         item["avg_duration_ms"] = item.get("avg_duration_ms") or 0
-        item["p95_duration_ms"] = _percentile(duration_map.get(item["feature"], []), 0.95)
+        item["p95_duration_ms"] = _percentile(duration_map.get(feat, []), 0.95)
+        item["read_p95_duration_ms"] = _percentile(read_duration_map.get(feat, []), 0.95)
+        item["active_read_events"] = len(active_reads)
+        item["active_read_p95_ms"] = _percentile(active_reads, 0.95)
         item["avg_dau"] = round(sum(daily_active) / max(1, days), 1)
         item["peak_dau"] = max(daily_active) if daily_active else 0
         item["event_share"] = round(int(item["events"] or 0) * 100 / max(1, int(totals["events"] or 0)), 1)
@@ -1140,6 +1181,7 @@ def admin_activity_overview(range_key: str = "7d") -> dict:
         "range": range_key,
         "days": days,
         "timezone": "Asia/Shanghai",
+        "active_release_since": active_since,
         "totals": totals,
         "previous": previous,
         "features": feature_items,

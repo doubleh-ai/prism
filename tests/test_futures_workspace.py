@@ -348,3 +348,88 @@ async def test_futures_overview_inlines_bootstrap_and_serves_warm_universe_in_mi
     assert detail_page.status_code == 200
     assert 'id="futures-bootstrap"' not in detail_page.text
     assert "__FUTURES_BOOTSTRAP__" not in detail_page.text
+
+
+async def test_card_stale_while_revalidate_returns_cached_immediately_and_refreshes_in_bg(monkeypatch):
+    import asyncio
+    import time
+
+    monkeypatch.setattr(futures_workspace, "_bg_card_tasks", {})
+    calls = []
+
+    async def fake_read_card(symbol):
+        calls.append(symbol)
+        base = futures_workspace._product(symbol)
+        return {
+            **base,
+            "generated_at": f"2026-11-25T18:00:0{len(calls)}+08:00",
+            "market": {
+                "status": "collected",
+                "reason_code": "collected",
+                "reason": "ok",
+                "data_as_of": "2026-11-25",
+                "values": {"close": 100 + len(calls)},
+            },
+            "technicals": {
+                "status": "collected",
+                "reason_code": "collected",
+                "reason": "ok",
+                "data_as_of": "2026-11-25",
+                "values": {"ema20": 99.0},
+            },
+            "positioning": {
+                "status": "collected",
+                "reason_code": "collected",
+                "reason": "ok",
+                "data_as_of": "2026-11-25",
+                "values": {"volume": 10},
+            },
+            "spread": {
+                "status": "unavailable",
+                "data_as_of": None,
+                "values": None,
+                "reason_code": "na",
+                "reason": "na",
+            },
+            "inventory": {
+                "status": "unavailable",
+                "data_as_of": None,
+                "values": None,
+                "reason_code": "na",
+                "reason": "na",
+            },
+            "basis": {
+                "status": "unavailable",
+                "data_as_of": None,
+                "values": None,
+                "reason_code": "na",
+                "reason": "na",
+            },
+            "spot_history": {
+                "status": "unavailable",
+                "data_as_of": None,
+                "values": None,
+                "reason_code": "na",
+                "reason": "na",
+            },
+        }
+
+    monkeypatch.setattr(futures_workspace, "_read_card", fake_read_card)
+
+    first = await futures_workspace.card("CF")
+    assert first["market"]["values"]["close"] == 101
+    assert calls == ["CF"]
+
+    # Age entry past CACHE_SECONDS but inside STALE_WHILE_REVALIDATE_SECONDS
+    stale_ts = time.monotonic() - (futures_workspace.CACHE_SECONDS + 120)
+    futures_workspace._cards["CF"] = (stale_ts, futures_workspace._cards["CF"][1])
+
+    second = await futures_workspace.card("CF")
+    # Immediate SWR hit returns existing cached snapshot without blocking
+    assert second["market"]["values"]["close"] == 101
+    bg_task = futures_workspace._bg_card_tasks.get("CF")
+    if bg_task is not None:
+        await asyncio.wait_for(bg_task, timeout=2.0)
+    assert calls == ["CF", "CF"]
+    refreshed = await futures_workspace.card("CF")
+    assert refreshed["market"]["values"]["close"] == 102
