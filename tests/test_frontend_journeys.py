@@ -1,3 +1,4 @@
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -20,7 +21,8 @@ def test_frontend_journeys_actual_asset_order():
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "frontend journeys ok: 17 scenarios" in result.stdout
+    match = re.search(r"frontend journeys ok: (\d+) scenarios", result.stdout)
+    assert match is not None and int(match.group(1)) >= 19, result.stdout
 
 
 def test_research_history_links_runtime():
