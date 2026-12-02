@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import re
+import time
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "v0.27.0"
+APP_VERSION = "v0.27.1"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CHANGELOG_PATH = ROOT_DIR / "CHANGELOG.md"
 DEPLOY_REVISION_PATH = ROOT_DIR / ".deploy-revision"
+PROCESS_STARTED_AT = int(time.time())
 
 _HEADING_RE = re.compile(r"^## \[(?P<version>[^\]]+)\](?: - (?P<date>\d{4}-\d{2}-\d{2}))?\s*$")
 _SECTION_RE = re.compile(r"^### (?P<title>.+?)\s*$")
@@ -22,6 +24,16 @@ def _read_deployed_revision() -> str:
         return DEPLOY_REVISION_PATH.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def active_release_since() -> int:
+    """Return Unix timestamp when the currently running release was deployed or started."""
+    if DEPLOY_REVISION_PATH.exists():
+        try:
+            return int(DEPLOY_REVISION_PATH.stat().st_mtime)
+        except OSError:
+            pass
+    return PROCESS_STARTED_AT
 
 
 def _append_section(release: dict[str, Any], title: str, lines: list[str]) -> None:

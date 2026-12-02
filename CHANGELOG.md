@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.27.1] - 2026-12-02
+
+### Fixed
+- **期货研究品种详情卡片 Stale-While-Revalidate 瞬时缓存、30 大主力品种后台预热与次级数据源超时收口（`server/futures_workspace.py`）**：将品种详情卡片内存保鲜窗口从 `60s` 提升至 `600s` 并引入 `12h` Stale-While-Revalidate（命中旧快照时 `< 15ms` 瞬时返回并异步后台无感续期），同时在每轮后台巡检中错峰预热 30 个六大交易所主力活跃品种及近期访问品种，并为现货历史、外盘联动、郑商所前 20 席位持仓等次级抓取统一施加 `3.5s` 超时兜底，消除冷缓存首次打开等待 `7–8s` 的卡顿。
+- **管理端行为遥测服务端 5xx 口径补全与当前运行版本交互读取 P95 分离（`server/database.py`、`server/release.py`）**：在 `admin_activity_overview` 的 `server_failed_events` 中补齐剔除历史 `action="radar-ops"`（`POST`）手动连通性探测请求（保留真实配置保存 `PUT` 等服务端 `5xx` 告警），并新增按当前运行版本起始时间（`active_release_since`）统计的非 AI 生成类交互读取分位耗时（`read_p95_duration_ms` / `active_read_p95_ms`），避免将主动触发的 AI 深度研判推理耗时或旧版本历史慢请求混入实时交互性能告警。
+
 ## [v0.27.0] - 2026-12-02
 
 ### Added
