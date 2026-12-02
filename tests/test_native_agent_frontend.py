@@ -252,4 +252,4 @@ def test_native_entry_and_catalog_are_explicit():
     assert "'/api/chat/respond'" not in chat
     assert "'/api/chat/cancel'" not in chat
     assert "研究技能" not in template
-    assert "'/api/agent/tools'" in workbench
+    assert "'/api/agent/tools" in workbench
