@@ -590,7 +590,7 @@
 
     renderWorkspace: async function () {
       renderWorkspaceView();
-      await this.fetchFeed({ bg: false });
+      await this.fetchFeed({ bg: true });
       renderWorkspaceView();
     },
 
@@ -661,6 +661,13 @@
       var isBg = !!(opts && opts.bg);
       try {
         var r = await api('/api/radar/feed?limit=50&tier=all' + (isBg ? '&bg=1' : ''));
+        var srvAsset = r.headers && typeof r.headers.get === 'function' ? r.headers.get('x-prism-asset-version') : '';
+        var curAsset = (window.App && window.App._clientAssetVersion) || '';
+        if (srvAsset && curAsset && srvAsset !== curAsset && document.hidden && !(window.App && window.App._activeReader) && !state.reloadingForUpgrade) {
+          state.reloadingForUpgrade = true;
+          window.location.reload();
+          return;
+        }
         if (!r.ok) return;
         state.lastFetchAt = Date.now();
         state.feed = await r.json();

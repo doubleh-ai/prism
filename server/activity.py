@@ -14,9 +14,50 @@ from dataclasses import dataclass, field
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from .database import record_activity, username_from_request_token
+from . import config
+from .database import get_db, record_activity, username_from_request_token
+from .release import client_asset_version
 
 log = logging.getLogger("prism.activity")
+
+_SLIDING_POLL_ACTIONS = frozenset(
+    {
+        ("radar", "feed"),
+        ("intel", "feed"),
+        ("watchlist", "list"),
+        ("market", "batch_quote"),
+        ("futures", "universe"),
+        ("futures", "global_quotes"),
+        ("private_agent", "open_hub"),
+        ("lhb", "ashare_summary"),
+        ("lhb", "futures_summary"),
+    }
+)
+_SLIDING_POLL_WINDOW_SECONDS = 300.0
+_recent_poll_hits: dict[tuple[str, str, str, str], float] = {}
+
+
+def _should_suppress_sliding_poll(username: str, feature: str, action: str) -> bool:
+    """Suppress repetitive sub-5-minute GET polling (including unrefreshed legacy tabs without ?bg=1)."""
+    if not username or (feature, action) not in _SLIDING_POLL_ACTIONS:
+        return False
+    now_ts = time.time()
+    key = (str(config.DATA_DIR), username, feature, action)
+    prev_ts = _recent_poll_hits.get(key)
+    if prev_ts is None:
+        try:
+            with get_db() as db:
+                row = db.execute(
+                    "SELECT MAX(created_at) AS ts FROM activity_events "
+                    "WHERE username=? AND feature=? AND action=?",
+                    [username, feature, action],
+                ).fetchone()
+            if row and row["ts"]:
+                prev_ts = float(row["ts"])
+        except Exception:
+            prev_ts = None
+    _recent_poll_hits[key] = now_ts
+    return prev_ts is not None and (now_ts - prev_ts) < _SLIDING_POLL_WINDOW_SECONDS
 
 
 @dataclass
@@ -422,11 +463,21 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                 )
             except Exception:
                 log.debug("HTTP diagnostic record failed", exc_info=True)
+        if request.url.path.startswith("/api/"):
+            asset_ver = client_asset_version()
+            if asset_ver:
+                response.headers["X-Prism-Asset-Version"] = asset_ver
         if not spec:
             return response
         try:
             username = _resolve_request_actor(request)
             if not username and response.status_code in (401, 403, 404, 405):
+                return response
+            if (
+                request.method.upper() == "GET"
+                and response.status_code < 400
+                and _should_suppress_sliding_poll(username, spec.feature, spec.action)
+            ):
                 return response
             status = "success" if response.status_code < 400 else "failed"
             meta = {**spec.meta, "method": request.method.upper(), "status_code": response.status_code}

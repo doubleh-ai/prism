@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import time
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "v0.27.1"
+APP_VERSION = "v0.27.2"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CHANGELOG_PATH = ROOT_DIR / "CHANGELOG.md"
 DEPLOY_REVISION_PATH = ROOT_DIR / ".deploy-revision"
+APP_CORE_JS_PATH = ROOT_DIR / "static" / "js" / "app.core.js"
 PROCESS_STARTED_AT = int(time.time())
 
 _HEADING_RE = re.compile(r"^## \[(?P<version>[^\]]+)\](?: - (?P<date>\d{4}-\d{2}-\d{2}))?\s*$")
 _SECTION_RE = re.compile(r"^### (?P<title>.+?)\s*$")
+_CLIENT_ASSET_RE = re.compile(r"_clientAssetVersion:\s*'([^']+)'")
+
+
+@functools.lru_cache(maxsize=1)
+def client_asset_version() -> str:
+    """Return current frontend asset generation from static/js/app.core.js."""
+    try:
+        m = _CLIENT_ASSET_RE.search(APP_CORE_JS_PATH.read_text(encoding="utf-8"))
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
 
 
 def _read_deployed_revision() -> str:
