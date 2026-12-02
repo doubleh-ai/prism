@@ -759,15 +759,6 @@ Object.assign(App, {
 
   _pickScanTicker: function(ticker) {
     if (this._selectStock) this._selectStock(ticker);
-  },
-
-  _toast: function(msg) {
-    var t = document.getElementById("appToast");
-    if (!t) return;
-    t.textContent = msg;
-    t.classList.add("show");
-    clearTimeout(this._toastT);
-    this._toastT = setTimeout(function() { t.classList.remove("show"); }, 2400);
   }
 
 });

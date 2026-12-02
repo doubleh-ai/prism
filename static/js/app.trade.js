@@ -156,6 +156,7 @@
       '</div>';
 
     renderActiveTabBody();
+    if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
   }
 
   async function renderActiveTabBody() {
@@ -605,6 +606,14 @@
   window.PrismTrade = {
     renderWorkspace: renderWorkspace,
     copyVal: copyVal,
+    getContextSummary: function () {
+      var labels = {
+        shadow: 'A股T+1影子模拟盘',
+        ticket: '以损定量条件单',
+        ocr: '持仓截图识别同步'
+      };
+      return labels[state.activeTab] ? '实盘与模拟 · ' + labels[state.activeTab] : '实盘与模拟交易中心';
+    },
     setTab: function (tab) {
       state.activeTab = tab;
       renderWorkspace(tab);

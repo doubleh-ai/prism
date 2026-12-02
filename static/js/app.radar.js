@@ -34,8 +34,11 @@
       el = document.createElement('div');
       el.id = 'radarMiniToast';
       el.className = 'app-toast';
-      document.body.appendChild(el);
     }
+    var openDialogs = document.querySelectorAll('dialog[open]');
+    var focusedDialog = document.activeElement && document.activeElement.closest('dialog:modal');
+    var targetParent = focusedDialog || openDialogs[openDialogs.length - 1] || document.body;
+    if (el.parentNode !== targetParent) targetParent.appendChild(el);
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(el._t);
@@ -521,6 +524,13 @@
     if (av) av.textContent = clean.slice(0, 1).toUpperCase();
   }
 
+  function setFuturesAccountMenuOpen(open) {
+    var btn = document.getElementById('futuresAccountBtn');
+    var menu = document.getElementById('futuresAccountMenu');
+    if (menu) menu.hidden = !open;
+    if (btn) btn.setAttribute('aria-expanded', String(open));
+  }
+
   function wireFuturesAccountMenu() {
     if ((window.location.pathname || '').indexOf('/futures') !== 0) return;
     var btn = document.getElementById('futuresAccountBtn');
@@ -538,14 +548,20 @@
       btn._radarWired = true;
       btn.addEventListener('click', function (ev) {
         ev.stopPropagation();
-        var open = menu.hidden;
-        menu.hidden = !open;
-        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        setFuturesAccountMenuOpen(menu.hidden);
+      });
+      menu.addEventListener('click', function (ev) {
+        if (ev.target.closest('[role="menuitem"]')) setFuturesAccountMenuOpen(false);
+      }, true);
+      document.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Escape' && !menu.hidden) {
+          setFuturesAccountMenuOpen(false);
+          btn.focus();
+        }
       });
       document.addEventListener('click', function (ev) {
         if (!menu.hidden && !ev.target.closest('#accountMenuWrap')) {
-          menu.hidden = true;
-          btn.setAttribute('aria-expanded', 'false');
+          setFuturesAccountMenuOpen(false);
         }
       });
     }
@@ -899,8 +915,7 @@
 
   window.PrismUserModel = {
     open: async function () {
-      var menu = document.getElementById('futuresAccountMenu');
-      if (menu) menu.hidden = true;
+      setFuturesAccountMenuOpen(false);
       var dlg = ensureUserModelDialog();
       if (!dlg.open) dlg.showModal();
       var body = document.getElementById('userModelDialogBody');
@@ -1165,6 +1180,9 @@
     if (!desc) return;
     var pop = ensurePrismTipPop();
     if (!pop) return;
+    var hostDlg = target.closest ? target.closest('dialog[open]') : null;
+    var mountTarget = hostDlg || document.body;
+    if (pop.parentNode !== mountTarget) mountTarget.appendChild(pop);
     _gAnchor = target;
     var title = target.getAttribute('data-prism-tip-t') || target.textContent || '';
     pop.innerHTML = '<div class="prism-tip-hd">' + esc(title) + '</div><div class="prism-tip-bd">' + esc(desc) + '</div>';

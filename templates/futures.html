@@ -14,15 +14,16 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=214">
-  <link rel="stylesheet" href="/static/css/portal.css?v=214">
-  <link rel="stylesheet" href="/static/css/futures.css?v=214">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=214">
-  <script src="/static/js/futures-brief.js?v=214" defer></script>
-  <script src="/static/js/futures.js?v=214" defer></script>
-  <script src="/static/js/futures-copilot.js?v=214" defer></script>
-  <script src="/static/js/app.radar.js?v=214" defer></script>
-  <script src="/static/js/app.intel.js?v=214" defer></script>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=220">
+  <link rel="stylesheet" href="/static/css/portal.css?v=220">
+  <link rel="stylesheet" href="/static/css/futures.css?v=220">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=220">
+  <script src="/static/js/futures-brief.js?v=220" defer></script>
+  <script src="/static/js/futures.js?v=220" defer></script>
+  <script src="/static/js/futures-copilot.js?v=220" defer></script>
+  <script src="/static/js/app.radar.js?v=220" defer></script>
+  <script src="/static/js/app.intel.js?v=220" defer></script>
+  <script src="/static/js/app.omnijump.js?v=220" defer></script>
 </head>
 <body class="futures-with-rail">
   <a class="skip-link" href="#main">跳至主要内容</a>
@@ -30,7 +31,7 @@
   <div class="futures-shell" id="futuresShell">
     <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
       <a class="icon-rail-brand" href="/prism" title="Prism">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=214#mark"/></svg>
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=220#mark"/></svg>
         <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
       </a>
 
@@ -89,6 +90,11 @@
           <a id="all-futures" class="futures-back-pill" href="/futures" hidden>全部品种</a>
         </div>
         <div class="futures-topbar-actions">
+          <button type="button" class="omni-topbar-pill" id="omniJumpBtn" onclick="window.PrismOmniJump && window.PrismOmniJump.open()" title="全域速查与秒跳 (/ 或 ⌘P)" aria-label="全域速查与秒跳" aria-haspopup="dialog">
+            <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7" cy="7" r="4.75" stroke="currentColor" stroke-width="1.45"/><path d="M10.6 10.6L13.8 13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <span class="omni-pill-text">速查</span>
+            <kbd class="omni-pill-kbd" aria-hidden="true">/</kbd>
+          </button>
           <button type="button" class="radar-topbar-pill" id="radarTopbarPill" onclick="window.PrismRadar && window.PrismRadar.openDrawer()" title="风向哨兵 · 点击速览或进入战情室">
             <span class="radar-dot" aria-hidden="true"></span>
             <span class="radar-pill-text" id="radarTopbarText">风向 · 巡检中</span>
@@ -100,7 +106,7 @@
           <span class="topbar-divider" aria-hidden="true"></span>
           <span class="topbar-ver-pill" id="versionTag" title="当前版本">__APP_VERSION__</span>
           <div class="topbar-account-wrap" id="accountMenuWrap">
-            <button type="button" class="topbar-account-btn" id="futuresAccountBtn" aria-haspopup="menu" aria-expanded="false" title="账号与偏好设置">
+            <button type="button" class="topbar-account-btn" id="futuresAccountBtn" aria-haspopup="menu" aria-controls="futuresAccountMenu" aria-expanded="false" title="账号与偏好设置">
               <span class="topbar-account-avatar" id="futuresAvatarLetter">P</span>
               <span class="topbar-account-name" id="futuresUserBadge">__FUTURES_ACCOUNT__</span>
               <span class="topbar-account-caret" aria-hidden="true">▾</span>
@@ -110,10 +116,10 @@
                 <strong id="futuresMenuAccountName">__FUTURES_ACCOUNT__</strong>
                 <span>__APP_VERSION__</span>
               </div>
-              <button type="button" role="menuitem" onclick="document.getElementById('futuresAccountMenu').hidden=true; window.PrismPrivateAgent && window.PrismPrivateAgent.open('position')">私人助理与盯盘守望</button>
+              <button type="button" role="menuitem" onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open('position')">私人助理与盯盘守望</button>
               <button type="button" role="menuitem" id="futuresMenuModelBtn" onclick="window.PrismUserModel && window.PrismUserModel.open()">模型偏好与配额</button>
               <button type="button" role="menuitem" id="futuresMenuPersonaBtn">投研画像</button>
-              <button type="button" role="menuitem" onclick="document.getElementById('futuresAccountMenu').hidden=true; window.PrismFeedback && window.PrismFeedback.open()">问题反馈与建议</button>
+              <button type="button" role="menuitem" onclick="window.PrismFeedback && window.PrismFeedback.open()">问题反馈与建议</button>
               <button type="button" role="menuitem" id="futuresMenuLogoutBtn" class="danger">退出登录</button>
             </div>
           </div>

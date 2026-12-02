@@ -11,11 +11,16 @@
     query: '',
     ashareData: null,
     futuresData: null,
+    ashareLoading: false,
+    ashareError: '',
     loading: false,
+    refreshing: false,
     error: '',
     activeTicker: '',
     seatMap: {} // key: ticker + '@' + date -> payload
   };
+
+  var _futuresReq = null;
 
   function esc(s) {
     return String(s == null ? '' : s)
@@ -43,8 +48,8 @@
   }
 
   async function loadAshare(forceDate) {
-    state.loading = true;
-    state.error = '';
+    state.ashareLoading = true;
+    state.ashareError = '';
     render();
     try {
       var q = forceDate ? ('?date=' + encodeURIComponent(forceDate)) : '';
@@ -53,7 +58,7 @@
       var data = await resp.json();
       state.ashareData = data;
       state.selectedDate = data.trade_date || forceDate || '';
-      state.loading = false;
+      state.ashareLoading = false;
       if (data.items && data.items.length && !state.activeTicker) {
         state.activeTicker = data.items[0].ticker;
         loadStockSeats(state.activeTicker, state.selectedDate);
@@ -61,9 +66,10 @@
         loadStockSeats(state.activeTicker, state.selectedDate);
       }
       render();
+      if (!state.futuresData && !_futuresReq) loadFutures({ bg: true });
     } catch (e) {
-      state.loading = false;
-      state.error = (e && e.message) ? e.message : '网络异常，请稍后重试';
+      state.ashareLoading = false;
+      state.ashareError = (e && e.message) ? e.message : '网络异常，请稍后重试';
       render();
     }
   }
@@ -87,21 +93,50 @@
     renderSeatInspector();
   }
 
-  async function loadFutures() {
-    state.loading = true;
-    state.error = '';
-    render();
-    try {
-      var resp = await App.api('/api/lhb/futures');
-      if (!resp.ok) throw new Error('读取期货持仓龙虎榜失败');
-      state.futuresData = await resp.json();
-      state.loading = false;
-      render();
-    } catch (e) {
-      state.loading = false;
-      state.error = (e && e.message) ? e.message : '网络异常，请稍后重试';
+  async function loadFutures(opts) {
+    opts = opts || {};
+    var isBg = !!opts.bg;
+    var isForce = !!opts.force;
+    if (_futuresReq && !isForce) {
+      if (!isBg) {
+        state.loading = !state.futuresData;
+        state.error = '';
+        render();
+      }
+      return _futuresReq;
+    }
+
+    var url = '/api/lhb/futures' + (isForce ? '?force=1' : (isBg ? '?bg=1' : ''));
+    if (!isBg) {
+      state.loading = !state.futuresData;
+      state.refreshing = true;
+      state.error = '';
       render();
     }
+
+    // Defer the request until its promise has been assigned, including synchronous failures.
+    var request = Promise.resolve().then(async function () {
+      try {
+        var resp = await App.api(url);
+        if (!resp.ok) throw new Error('读取期货持仓龙虎榜失败');
+        var data = await resp.json();
+        if (_futuresReq === request) state.futuresData = data;
+      } catch (e) {
+        if (_futuresReq === request && (!isBg || state.tab === 'futures')) {
+          state.error = (e && e.message) ? e.message : '网络异常，请稍后重试';
+        }
+      } finally {
+        // A forced refresh can supersede the silent prefetch.
+        if (_futuresReq === request) {
+          _futuresReq = null;
+          state.loading = false;
+          state.refreshing = false;
+          if (state.tab === 'futures') render();
+        }
+      }
+    });
+    _futuresReq = request;
+    return request;
   }
 
   function filteredAshareItems() {
@@ -221,11 +256,11 @@
 
   function renderAshareView() {
     var d = state.ashareData;
-    if (state.loading && !d) {
+    if (state.ashareLoading && !d) {
       return '<div class="lhb-empty">正在汇总沪深京盘后龙虎榜与机构席位数据…</div>';
     }
-    if (state.error && !d) {
-      return '<div class="lhb-empty">' + esc(state.error) + ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>';
+    if (state.ashareError && !d) {
+      return '<div class="lhb-empty">' + esc(state.ashareError) + ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>';
     }
     if (!d) return '';
     var sum = d.summary || {};
@@ -351,15 +386,28 @@
     );
   }
 
+  function renderFuturesTable(rows) {
+    return '<div class="lhb-table-card"><div class="lhb-table-scroll">' +
+      '<table class="lhb-table lhb-futures-table">' +
+        '<thead><tr><th>期货品种 / 合约</th><th class="num">前20持买合计 (日增减)</th><th class="num">前20持卖合计 (日增减)</th><th class="num">当日净多空变动</th><th>前三多头 / 空头主力席位（悬停看总持仓 · 点击进详情页）</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table></div></div>';
+  }
+
   function renderFuturesView() {
     var d = state.futuresData;
     if (state.loading && !d) {
-      return '<div class="lhb-empty">正在聚合上期所 / 上期能源 / 郑商所盘后会员持仓排名表…</div>';
+      var row = '<tr class="lhb-skel-row" aria-hidden="true">' +
+        '<td><span class="lhb-skel-bar"></span></td>'.repeat(4) +
+        '<td class="lhb-fseat-cell"><span class="lhb-skel-bar"></span></td></tr>';
+      return '<section class="lhb-hero" role="status">' +
+        '<h3>正在读取期货主力持仓榜…</h3><span class="lhb-skel-bar"></span></section>' +
+        renderFuturesTable(row.repeat(6));
     }
-    if (state.error && !d) {
-      return '<div class="lhb-empty">' + esc(state.error) + ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>';
-    }
-    if (!d) return '';
+    var error = state.error
+      ? '<div class="lhb-empty" role="status">' + esc(state.error) +
+        ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>'
+      : '';
+    if (!d) return error;
     var sum = d.summary || {};
     var bulletsHtml = (sum.bullets || []).map(function (b) { return '<li>' + esc(b) + '</li>'; }).join('');
     var cards = (d.items || []).map(function (it) {
@@ -385,14 +433,7 @@
         '<ul class="lhb-summary-bullets">' + bulletsHtml + '</ul>' +
         '<p class="lhb-muted" style="margin:6px 0 0;font-size:11.5px">' + esc(d.notice || '') + '</p>' +
       '</section>' +
-      '<div class="lhb-table-card">' +
-        '<div class="lhb-table-scroll">' +
-          '<table class="lhb-table lhb-futures-table">' +
-            '<thead><tr><th>期货品种 / 合约</th><th class="num">前20持买合计 (日增减)</th><th class="num">前20持卖合计 (日增减)</th><th class="num">当日净多空变动</th><th>前三多头 / 空头主力席位（悬停看总持仓 · 点击进详情页）</th></tr></thead>' +
-            '<tbody>' + cards + '</tbody>' +
-          '</table>' +
-        '</div>' +
-      '</div>'
+      error + renderFuturesTable(cards)
     );
   }
 
@@ -409,7 +450,9 @@
           '<div class="lhb-top-tabs">' +
             '<button type="button" data-lhb-tab="ashare" class="' + (state.tab === 'ashare' ? 'active' : '') + '">A 股盘后龙虎榜</button>' +
             '<button type="button" data-lhb-tab="futures" class="' + (state.tab === 'futures' ? 'active' : '') + '">期货主力持仓榜</button>' +
-            '<button type="button" class="lhb-refresh-btn" id="lhbRefreshBtn" title="刷新最新盘后榜单">↻ 刷新</button>' +
+            '<button type="button" class="lhb-refresh-btn" id="lhbRefreshBtn" title="刷新最新盘后榜单"' +
+              (state.tab === 'futures' && state.refreshing ? ' disabled>↻ 刷新中…' : '>↻ 刷新') +
+              '</button>' +
           '</div>' +
         '</header>' +
         (state.tab === 'ashare' ? renderAshareView() : renderFuturesView()) +
@@ -422,6 +465,7 @@
     if (window.PrismGlossary && typeof window.PrismGlossary.scan === 'function') {
       window.PrismGlossary.scan(root);
     }
+    if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
   }
 
   function bindEvents(root) {
@@ -438,7 +482,7 @@
     var refBtn = root.querySelector('#lhbRefreshBtn');
     if (refBtn) {
       refBtn.onclick = function () {
-        if (state.tab === 'futures') loadFutures();
+        if (state.tab === 'futures') loadFutures({ force: true });
         else loadAshare(state.selectedDate);
       };
     }
@@ -479,6 +523,7 @@
         root.querySelectorAll('[data-lhb-pick]').forEach(function (r) {
           r.classList.toggle('is-active', r.getAttribute('data-lhb-pick') === tk);
         });
+        if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
         loadStockSeats(tk, state.selectedDate);
       };
     });
@@ -534,17 +579,22 @@
     open: function (subTab) {
       if (subTab === 'futures' || subTab === 'ashare') state.tab = subTab;
       if (state.tab === 'futures' && !state.futuresData) loadFutures();
-      else if (!state.ashareData) loadAshare();
-      else render();
+      else if (state.tab === 'ashare' && !state.ashareData) loadAshare();
+      else {
+        render();
+        if (state.tab === 'ashare' && !state.futuresData && !_futuresReq) {
+          loadFutures({ bg: true });
+        }
+      }
     },
     getContextSummary: function () {
-      if (state.tab === 'futures' && state.futuresData) {
-        return '盘后龙虎榜 · 期货主力席位榜（' + (state.futuresData.data_as_of || '') + '）';
+      if (state.tab === 'futures') {
+        var futuresDate = state.futuresData && state.futuresData.data_as_of;
+        return '盘后龙虎榜 · 期货主力席位榜' + (futuresDate ? '（' + futuresDate + '）' : '');
       }
-      if (state.ashareData) {
-        return '盘后龙虎榜 · A股异动席位汇总（' + (state.ashareData.trade_date || '') + (state.activeTicker ? ' · 焦点 ' + state.activeTicker : '') + '）';
-      }
-      return '盘后龙虎榜中心';
+      var ashareDate = state.ashareData && state.ashareData.trade_date;
+      return '盘后龙虎榜 · A股异动席位汇总' + (ashareDate ? '（' + ashareDate + '）' : '') +
+        (state.activeTicker ? ' · 焦点 ' + state.activeTicker : '');
     }
   };
 })();

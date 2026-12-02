@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '214',
+  _clientAssetVersion: '220',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -537,6 +537,7 @@ var App = {
   },
 
   newConv: async function(skipWelcome) {
+    if (this._closeCopilotHistory) this._closeCopilotHistory();
     var requestId = this._convRequestId = (this._convRequestId || 0) + 1;
     var skillForNew = ['prism-research','bottleneck-hunter','serenity','futures-research'].indexOf(this.skill) >= 0 ? this.skill : 'prism-research';
     var r = await this.api('/api/convs', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({skill: skillForNew})});
@@ -554,6 +555,7 @@ var App = {
   },
 
   openConv: async function(id) {
+    if (this._closeCopilotHistory) this._closeCopilotHistory();
     var requestId = this._convRequestId = (this._convRequestId || 0) + 1;
     var prevId = this.convId, prevMsgs = this.msgs, prevSkill = this.skill;
     this.convId = id;
@@ -629,6 +631,7 @@ var App = {
 
   /* ═══ Trash ═══ */
   openTrash: async function() {
+    if (this._closeCopilotHistory) this._closeCopilotHistory();
     var r = await this.api('/api/trash'); if (!r.ok) return;
     var trash = await r.json();
     var body = document.getElementById('trashList');
@@ -642,6 +645,19 @@ var App = {
       }).join('');
     }
     document.getElementById('trashModal').style.display = 'flex';
+  },
+
+  _toast: function(msg) {
+    var t = document.getElementById('appToast');
+    if (!t) return;
+    var openDialogs = document.querySelectorAll('dialog[open]');
+    var focusedDialog = document.activeElement && document.activeElement.closest('dialog:modal');
+    var targetParent = focusedDialog || openDialogs[openDialogs.length - 1] || document.body;
+    if (t.parentNode !== targetParent) targetParent.appendChild(t);
+    t.textContent = msg;
+    t.classList.add('show');
+    clearTimeout(this._toastT);
+    this._toastT = setTimeout(function() { t.classList.remove('show'); }, 2400);
   },
   closeTrash: function() { document.getElementById('trashModal').style.display = 'none'; },
 

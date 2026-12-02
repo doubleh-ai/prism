@@ -251,7 +251,6 @@ html[data-theme="dark"] body.futures-with-rail {
 .futures-topbar {
   position: sticky;
   top: 0;
-  z-index: 60;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -353,7 +352,7 @@ html[data-theme="dark"] body.futures-with-rail {
     border-right: 0;
     border-top: 1px solid var(--border, #dfe5da);
     background: var(--bg, #f7f8f4);
-    z-index: 950;
+    z-index: 940;
   }
   .futures-shell .icon-rail-brand,
   .futures-shell .rail-section-label,
@@ -385,11 +384,12 @@ html[data-theme="dark"] body.futures-with-rail {
 }
 
 /* ── Floating Smart Launcher Pill ── */
-.copilot-launcher {
+.copilot-launcher,
+.futures-copilot-launcher {
   position: fixed;
   right: 22px;
   bottom: calc(22px + env(safe-area-inset-bottom, 0px));
-  z-index: 940;
+  z-index: 950;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -481,7 +481,7 @@ html[data-theme="dark"] body.futures-with-rail {
   bottom: 0;
   width: var(--copilot-w, 480px);
   max-width: 100vw;
-  z-index: 950;
+  z-index: 980;
   display: flex;
   flex-direction: column;
   background: var(--bg, #f7f8f4);
@@ -562,7 +562,6 @@ body.copilot-resizing .futures-shell-main {
   padding: 0 12px;
   border-bottom: 1px solid var(--border, #dfe5da);
   background: var(--bg2, #f0f3ed);
-  position: relative;
   flex-shrink: 0;
 }
 .dark .copilot-hd {
@@ -636,18 +635,20 @@ body.copilot-resizing .futures-shell-main {
   left: 10px;
   right: 10px;
   max-height: 380px;
-  z-index: 970;
+  z-index: 60;
   display: flex;
   flex-direction: column;
-  background: var(--bg, #f7f8f4);
+  background: var(--surface, #ffffff);
   border: 1px solid var(--border2, #c9d5c4);
   border-radius: 12px;
   box-shadow: 0 16px 40px rgba(15, 28, 22, 0.16);
   padding: 10px;
   gap: 8px;
 }
+html.dark .copilot-history-pop,
 .dark .copilot-history-pop {
-  background: #181a20;
+  background: #181b22;
+  border-color: #303440;
 }
 .copilot-history-pop[hidden] {
   display: none !important;
@@ -671,6 +672,8 @@ body.copilot-resizing .futures-shell-main {
 
 /* ── Compact Context Strip & Trigger Chips ── */
 .copilot-ctx-bar {
+  position: relative;
+  z-index: 12;
   padding: 7px 12px;
   border-bottom: 1px solid var(--border, #dfe5da);
   background: var(--accent-bg, #edf4e9);
@@ -744,6 +747,8 @@ body.copilot-resizing .futures-shell-main {
 
 /* ── Human-in-the-loop Persona Proposal Banner ── */
 .copilot-proposal-bar {
+  position: relative;
+  z-index: 11;
   padding: 8px 12px;
   background: var(--warn-bg, #fffbeb);
   border-bottom: 1px solid rgba(217, 119, 6, 0.28);
@@ -784,6 +789,7 @@ body.copilot-resizing .futures-shell-main {
   flex: 1;
   min-height: 0;
   position: relative;
+  z-index: 1;
 }
 .copilot-shell .scroll-track {
   display: none !important;
@@ -890,6 +896,8 @@ body.copilot-resizing .futures-shell-main {
   padding: 5px 9px !important;
 }
 .copilot-shell .input-zone {
+  position: relative;
+  z-index: 10;
   max-width: 100% !important;
   padding: 8px 10px 10px !important;
   border-top: 1px solid var(--border, #dfe5da);
@@ -3015,9 +3023,6 @@ button.radar-tape-pill {
     padding: 0 8px;
     font-size: 11px;
   }
-  .copilot-shell .input-zone {
-    padding: 8px 10px calc(12px + env(safe-area-inset-bottom, 0px)) !important;
-  }
   /* Screener, Indicator Library, Market & Journal mobile safety (zero horizontal overflow) */
   .market-detail-layout,
   .market-screener-layout,
@@ -3089,13 +3094,18 @@ button.radar-tape-pill {
     gap: 4px;
     height: 28px;
   }
-  .copilot-launcher {
+  .copilot-launcher,
+  .futures-copilot-launcher {
     right: 12px !important;
     bottom: calc(72px + env(safe-area-inset-bottom, 0px)) !important;
-    z-index: 960 !important;
     padding: 7px 13px !important;
     gap: 7px !important;
     font-size: 12px !important;
+  }
+  .app-shell.mobile-sidebar-open ~ .copilot-launcher {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
   .copilot-launcher__sub,
   .copilot-launcher kbd {
@@ -3125,6 +3135,27 @@ a.prism-tip-host {
 .prism-tip-host:focus-visible {
   text-decoration-color: var(--accent, #266350);
 }
+.app-toast {
+  position: fixed;
+  z-index: 2400;
+  bottom: 24px;
+  left: 50%;
+  transform: translate(-50%, 20px);
+  background: rgba(20, 20, 20, .95);
+  color: #eee;
+  padding: 10px 18px;
+  border-radius: var(--r, 6px);
+  font-size: 13px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .25s, transform .25s;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .4);
+}
+.app-toast.show {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
 #prismTipPop {
   position: fixed;
   z-index: 9999;
@@ -4029,6 +4060,11 @@ html.dark .radar-global-tag,
 .copilot-shell .input-zone {
   padding: 10px 12px 12px !important;
   background: var(--bg, #f7f8f4);
+}
+@media (max-width: 900px) {
+  .copilot-shell .input-zone {
+    padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)) !important;
+  }
 }
 .copilot-shell .composer {
   background: var(--surface, #ffffff) !important;
@@ -7135,7 +7171,7 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
 
 /* ── Radar live new-event fade toasts ── */
 .radar-live-toasts {
-  position: fixed; right: 20px; bottom: 88px; z-index: 1200;
+  position: fixed; right: 20px; bottom: 88px; z-index: 1250;
   display: flex; flex-direction: column; gap: 8px; width: min(360px, calc(100vw - 32px));
   pointer-events: none;
 }
@@ -7847,6 +7883,38 @@ html.dark .lhb-table-card::after,
   white-space: nowrap;
 }
 /* Futures Dragon-Tiger full-width breathable 3-seat grid (zero truncation) */
+.lhb-refresh-btn[disabled] {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.lhb-skel-row td {
+  height: 66px;
+}
+
+.lhb-skel-bar {
+  display: block;
+  width: 75%;
+  height: 0.85rem;
+  border-radius: 0.35rem;
+  background: linear-gradient(100deg, #e6e9e2 30%, #f5f6f3 50%, #e6e9e2 70%);
+  background-size: 220% 100%;
+  animation: lhb-skeleton-shimmer 1.5s ease-in-out infinite;
+}
+
+.dark .lhb-skel-bar {
+  background-image: linear-gradient(100deg, #293832 30%, #3a4942 50%, #293832 70%);
+}
+
+@keyframes lhb-skeleton-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lhb-skel-bar { animation: none; }
+}
+
 .lhb-futures-table th {
   padding: 10px 14px;
 }
@@ -8307,7 +8375,6 @@ body[data-theme-xfade="1"] *::after {
 .main,
 .futures-shell-main {
   position: relative;
-  isolation: isolate;
 }
 .main::before,
 .futures-shell-main::before {
@@ -8327,10 +8394,9 @@ html.dark .futures-shell-main::before,
 html[data-theme="dark"] .futures-shell-main::before {
   background: radial-gradient(ellipse 72% 230px at 50% -52px, rgba(138, 187, 158, 0.062), transparent 75%);
 }
-.main > *,
-.futures-shell-main > * {
+.main > :where(:not(.loading-bar):not(.topbar)),
+.futures-shell-main > :where(:not(.futures-topbar)) {
   position: relative;
-  z-index: 1;
 }
 
 .topbar,
@@ -8339,7 +8405,13 @@ html[data-theme="dark"] .futures-shell-main::before {
   -webkit-backdrop-filter: saturate(165%) blur(16px);
   backdrop-filter: saturate(165%) blur(16px);
   box-shadow: inset 0 -1px 0 rgba(38, 56, 46, 0.06), 0 4px 18px rgba(16, 34, 24, 0.025);
-  z-index: 65;
+  z-index: 80;
+}
+:is(.topbar, .futures-topbar):has(.topbar-account-menu:not([hidden])) {
+  z-index: 1200;
+}
+:is(.topbar, .futures-topbar, .icon-rail):has(:is(.tour-spot, .futures-tour-spot)) {
+  z-index: 1701 !important;
 }
 html.dark .topbar,
 .dark .topbar,
@@ -8844,7 +8916,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 14px rgba(138, 187, 158, 0.18);
 }
 
-/* 7. Staggered Workspace Choreography & Smooth Bar Fill Animations (Full Coverage) */
+/* 7. Staggered workspace animations. Keep their final styles unanimated so fixed overlays use the viewport. */
 @keyframes prismStageIn {
   from {
     opacity: 0;
@@ -8852,7 +8924,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
 @keyframes prismBarGrow {
@@ -8873,7 +8945,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
 #tradePanelInner,
 #journalVaultPanel,
 .market-workspace-view.active {
-  animation: prismStageIn 0.28s var(--prism-spring) both;
+  animation: prismStageIn 0.28s var(--prism-spring) backwards;
 }
 .lhb-hero,
 .futures-radar,
@@ -8885,7 +8957,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
 .futures-fund-research,
 .market-quote-card,
 .reports-lib-hero {
-  animation: prismStageIn 0.3s var(--prism-spring) both;
+  animation: prismStageIn 0.3s var(--prism-spring) backwards;
 }
 .lhb-filter-bar,
 .futures-archetype-bar,
@@ -8893,7 +8965,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
 .radar-filter-bar,
 .indicator-translate-bar,
 .market-screener-layout > aside {
-  animation: prismStageIn 0.32s var(--prism-spring) 0.035s both;
+  animation: prismStageIn 0.32s var(--prism-spring) 0.035s backwards;
 }
 .lhb-main-split,
 .lhb-table-card,
@@ -8907,23 +8979,23 @@ html[data-theme="dark"] .futures-fund-ai-btn {
 .indicator-library-layout > *,
 .reports-lib-grid,
 .journal-list {
-  animation: prismStageIn 0.34s var(--prism-spring) 0.065s both;
+  animation: prismStageIn 0.34s var(--prism-spring) 0.065s backwards;
 }
 .futures-group:nth-of-type(2) {
-  animation: prismStageIn 0.36s var(--prism-spring) 0.095s both;
+  animation: prismStageIn 0.36s var(--prism-spring) 0.095s backwards;
 }
 .lhb-kpi:nth-child(1),
 .trade-metric-cell:nth-child(1),
-.journal-kpi-card:nth-child(1) { animation: prismStageIn 0.28s var(--prism-spring) 0.02s both; }
+.journal-kpi-card:nth-child(1) { animation: prismStageIn 0.28s var(--prism-spring) 0.02s backwards; }
 .lhb-kpi:nth-child(2),
 .trade-metric-cell:nth-child(2),
-.journal-kpi-card:nth-child(2) { animation: prismStageIn 0.28s var(--prism-spring) 0.05s both; }
+.journal-kpi-card:nth-child(2) { animation: prismStageIn 0.28s var(--prism-spring) 0.05s backwards; }
 .lhb-kpi:nth-child(3),
 .trade-metric-cell:nth-child(3),
-.journal-kpi-card:nth-child(3) { animation: prismStageIn 0.28s var(--prism-spring) 0.08s both; }
+.journal-kpi-card:nth-child(3) { animation: prismStageIn 0.28s var(--prism-spring) 0.08s backwards; }
 .lhb-kpi:nth-child(4),
 .trade-metric-cell:nth-child(4),
-.journal-kpi-card:nth-child(4) { animation: prismStageIn 0.28s var(--prism-spring) 0.11s both; }
+.journal-kpi-card:nth-child(4) { animation: prismStageIn 0.28s var(--prism-spring) 0.11s backwards; }
 
 .lhb-seat-bar,
 .futures-tile-pct-track > *,
@@ -8981,6 +9053,8 @@ html[data-theme="dark"] .futures-copilot-launcher {
 
 .copilot-hd,
 .futures-copilot-hd {
+  position: relative;
+  z-index: 40;
   -webkit-backdrop-filter: saturate(165%) blur(14px);
   backdrop-filter: saturate(165%) blur(14px);
 }
@@ -9008,7 +9082,7 @@ html[data-theme="dark"] .futures-copilot-composer:focus-within {
 .workbench-dialog[open],
 .fb-dialog[open],
 .modal-card {
-  animation: prismPopIn 0.2s var(--prism-pop) both;
+  animation: prismPopIn 0.2s var(--prism-pop) backwards;
 }
 .persona-dialog,
 .workbench-dialog,
@@ -9036,11 +9110,9 @@ html[data-theme="dark"] .topbar-account-menu {
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
+    transform: none;
   }
 }
-.tour-overlay,
-.futures-tour-overlay,
 .pa-modal-mask,
 .modal-overlay,
 .persona-dialog::backdrop,
@@ -9059,5 +9131,174 @@ html[data-theme="dark"] .topbar-account-menu {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+/* Cross-market quick jump */
+.omni-topbar-pill,
+.omni-dialog {
+  --omni-glass: rgba(250, 250, 243, 0.94);
+  --omni-highlight: rgba(255, 255, 255, 0.8);
+  --omni-active: #e2ede3;
+}
+:is(html.dark, [data-theme="dark"]) :is(.omni-topbar-pill, .omni-dialog) {
+  --omni-glass: rgba(24, 36, 31, 0.94);
+  --omni-highlight: rgba(220, 250, 235, 0.15);
+  --omni-active: #30483c;
+}
+.omni-topbar-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border2);
+  border-radius: 999px;
+  background: var(--omni-glass);
+  backdrop-filter: blur(10px);
+  color: var(--text2);
+  box-shadow: inset 0 1px var(--omni-highlight);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  transition: box-shadow 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.omni-topbar-pill:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  box-shadow: inset 0 1px var(--omni-highlight), 0 2px 8px rgba(28, 62, 45, 0.14);
+}
+.omni-pill-kbd {
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.1;
+}
+dialog.omni-dialog {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  margin: min(11vh, 88px) auto auto;
+  width: min(560px, calc(100vw - 24px));
+  max-height: 85dvh;
+  overflow: auto;
+  padding: 0;
+  border: 1px solid var(--border2);
+  border-radius: 16px;
+  background: var(--omni-glass);
+  color: var(--text);
+  backdrop-filter: saturate(175%) blur(24px);
+  box-shadow: inset 0 1px var(--omni-highlight), 0 20px 60px rgba(12, 31, 21, 0.22);
+}
+.omni-dialog[open] {
+  animation: prismPopIn 200ms var(--prism-pop, ease-out) backwards;
+}
+.omni-dialog::backdrop {
+  background: rgba(12, 24, 18, 0.36);
+}
+.omni-header {
+  padding: 14px 14px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.omni-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border2);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 14.5px;
+}
+.omni-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.omni-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 10px;
+}
+.omni-filters button,
+.omni-result-badge {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--text2);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.omni-filters button {
+  cursor: pointer;
+}
+.omni-filters button:hover,
+.omni-filters button[aria-pressed="true"] {
+  background: var(--omni-active);
+  color: var(--text);
+  border-color: var(--accent);
+}
+.omni-results {
+  max-height: min(54vh, 420px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 8px;
+}
+.omni-results:empty {
+  padding: 0;
+}
+.omni-result {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.omni-result-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.omni-result:is(.is-active, :hover) {
+  background: var(--omni-active);
+}
+.omni-status,
+.omni-footer {
+  padding: 8px 15px;
+  color: var(--text2);
+  font-size: 11px;
+}
+.omni-footer {
+  border-top: 1px solid var(--border);
+  text-align: right;
+}
+@media (max-width: 640px) {
+  .omni-topbar-pill {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
+  .omni-pill-text,
+  .omni-pill-kbd {
+    display: none;
+  }
+  .futures-topbar-actions {
+    gap: 5px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .omni-dialog[open] {
+    animation: none;
   }
 }
