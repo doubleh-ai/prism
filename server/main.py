@@ -90,6 +90,7 @@ from .database import (
     user_exists,
 )
 from .diagnostics import router as diagnostics_router
+from .dragon_tiger import init_dragon_tiger_db
 from .dragon_tiger import router as dragon_tiger_router
 from .event_radar import init_event_radar_db, run_radar_collector_loop
 from .event_radar_router import admin_router as event_radar_admin_router
@@ -162,6 +163,7 @@ init_private_agent_db()
 init_model_routes_db()
 init_event_radar_db()
 init_ashare_trade_db()
+init_dragon_tiger_db()
 sync_ops_provider_credentials()
 if os.environ.get("PRISM_SINGLE_WORKER") == "1":
     from .capabilities import recover_interrupted_calls

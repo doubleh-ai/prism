@@ -57,13 +57,13 @@
 .futures-guide-start { border: 1px solid var(--accent); background: var(--accent); color: var(--on-accent); }
 .futures-guide-dismiss { border: 1px solid var(--line); background: transparent; color: var(--muted); font-weight: 500; }
 .futures-guide-dismiss:hover { border-color: var(--accent); color: var(--text); }
-.futures-tour-overlay { position: fixed; inset: 0; z-index: 1000; background: rgba(12, 18, 15, .62); }
+.futures-tour-overlay { position: fixed; inset: 0; z-index: 1700; background: rgba(12, 18, 15, .62); }
 .futures-tour-spot {
-  position: relative; z-index: 1001 !important; border-radius: 10px;
+  position: relative; z-index: 1701 !important; border-radius: 10px;
   box-shadow: 0 0 0 9999px rgba(12, 18, 15, .62), 0 0 0 2px var(--accent), 0 0 22px rgba(37, 100, 81, .35) !important;
 }
 .futures-tour-tip {
-  position: fixed; z-index: 1002; display: flex; flex-direction: column; gap: 10px;
+  position: fixed; z-index: 1702; display: flex; flex-direction: column; gap: 10px;
   width: min(360px, calc(100vw - 24px)); max-height: calc(100dvh - 24px); overflow: auto;
   padding: 16px 18px; border: 1px solid var(--accent); border-radius: 10px;
   background: var(--surface); color: var(--text); box-shadow: 0 12px 40px rgba(0, 0, 0, .42);

@@ -8,9 +8,14 @@ member holding rankings. Never fabricates missing data.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import logging
 import math
 import re
+import sqlite3
 import time
+from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -18,9 +23,9 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
-from . import czce_futures, exchange_futures, futures, futures_workspace, public_network
+from . import config, czce_futures, database, exchange_futures, futures, futures_workspace, public_network
 from .auth import require_auth
-from .database import check_rate_limit
+from .database import check_rate_limit, get_db
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 router = APIRouter(prefix="/api/lhb", tags=["dragon_tiger"])
@@ -37,6 +42,78 @@ _ASHARE_CACHE: dict[str, tuple[float, dict]] = {}
 _SEAT_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
 _FUTURES_LHB_CACHE: dict[str, tuple[float, dict]] = {}
 CACHE_TTL = 300.0
+FUTURES_LHB_SWR_TTL = 172800.0
+EXCHANGE_RAW_TTL = 3600.0
+_EXCHANGE_RAW_CACHE: dict[tuple[str, str], tuple[float, bytes, bytes]] = {}
+_MISSING_EXCHANGE_DAY_CACHE: dict[tuple[str, str], float] = {}
+_ACTIVE_DB_SCOPE: tuple[str, str] | None = None
+_FUTURES_LHB_LOCK = asyncio.Lock()
+_FUTURES_LHB_BG_TASK: asyncio.Task | None = None
+_ASHARE_BG_TASK: asyncio.Task | None = None
+_log = logging.getLogger(__name__)
+
+
+def _ensure_cache_scope() -> tuple[str, str]:
+    global _ACTIVE_DB_SCOPE, _FUTURES_LHB_BG_TASK, _ASHARE_BG_TASK, _FUTURES_LHB_LOCK
+    scope = (str(database.DB_PATH), str(getattr(config, "DB_PATH", config.DATA_DIR)))
+    if scope != _ACTIVE_DB_SCOPE:
+        if _ACTIVE_DB_SCOPE is not None:
+            _FUTURES_LHB_LOCK = asyncio.Lock()
+        _ACTIVE_DB_SCOPE = scope
+        for cache in (
+            _FUTURES_LHB_CACHE,
+            _ASHARE_CACHE,
+            _SEAT_CACHE,
+            _EXCHANGE_RAW_CACHE,
+            _MISSING_EXCHANGE_DAY_CACHE,
+        ):
+            cache.clear()
+        _FUTURES_LHB_BG_TASK = None
+        _ASHARE_BG_TASK = None
+    return scope
+
+
+def init_dragon_tiger_db() -> None:
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS lhb_cache_snapshots (
+                cache_key TEXT PRIMARY KEY,
+                data_as_of TEXT NOT NULL DEFAULT '',
+                updated_epoch REAL NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+        """)
+
+
+def _read_snapshot(cache_key: str) -> tuple[float, dict] | None:
+    try:
+        init_dragon_tiger_db()
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT updated_epoch, payload_json FROM lhb_cache_snapshots WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        if row:
+            payload = json.loads(row["payload_json"])
+            if isinstance(payload, dict) and payload.get("items"):
+                age = max(0.0, time.time() - row["updated_epoch"])
+                return time.monotonic() - age, payload
+    except (sqlite3.Error, ValueError):
+        _log.debug("Could not read LHB snapshot %s", cache_key, exc_info=True)
+    return None
+
+
+def _write_snapshot(cache_key: str, data_as_of: str, payload: dict) -> None:
+    try:
+        init_dragon_tiger_db()
+        with get_db() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO lhb_cache_snapshots VALUES (?, ?, ?, ?)",
+                (cache_key, data_as_of, time.time(), json.dumps(payload, ensure_ascii=False)),
+            )
+    except sqlite3.Error:
+        _log.debug("Could not write LHB snapshot %s", cache_key, exc_info=True)
+
 
 # Well-known hot-money / retail / quant seat pattern dictionary (public market common knowledge)
 _FAMOUS_HOT_MONEY_PATTERNS: tuple[tuple[str, str], ...] = (
@@ -294,6 +371,8 @@ def synthesize_ashare_lhb(
 
 
 async def fetch_ashare_lhb(target_date: str | None = None) -> dict:
+    global _ASHARE_BG_TASK
+    scope = _ensure_cache_scope()
     clean_date = ""
     if target_date:
         m = re.fullmatch(r"\d{4}-\d{2}-\d{2}", target_date.strip())
@@ -307,6 +386,20 @@ async def fetch_ashare_lhb(target_date: str | None = None) -> dict:
     if cached and (now_mono - cached[0]) < CACHE_TTL:
         return cached[1]
 
+    if cache_key == "latest":
+        cached = cached or _read_snapshot("ashare:latest")
+        if cached and now_mono - cached[0] < FUTURES_LHB_SWR_TTL:
+            _ASHARE_CACHE[cache_key] = cached
+            if now_mono - cached[0] >= CACHE_TTL and (_ASHARE_BG_TASK is None or _ASHARE_BG_TASK.done()):
+                _ASHARE_BG_TASK = asyncio.create_task(
+                    _warm_lhb("A-share refresh", _compute_ashare_lhb("", cache_key, scope))
+                )
+            return cached[1]
+
+    return await _compute_ashare_lhb(clean_date, cache_key, scope)
+
+
+async def _compute_ashare_lhb(clean_date: str, cache_key: str, scope: tuple[str, str]) -> dict:
     async with public_network.async_client(timeout=8.0) as client:
         # Discover recent trading dates first
         recent_probe = await _em_query(
@@ -357,13 +450,22 @@ async def fetch_ashare_lhb(target_date: str | None = None) -> dict:
         raw_rows, org_rows = await asyncio.gather(detail_task, org_task)
 
     result = synthesize_ashare_lhb(eff_date, raw_rows, org_rows, recent_dates or [eff_date])
-    _ASHARE_CACHE[cache_key] = (now_mono, result)
+    if scope != _ensure_cache_scope():
+        return result
+    if cache_key == "latest":
+        if not result["summary"]["total_stocks"]:
+            last_good = _ASHARE_CACHE.get(cache_key) or _read_snapshot("ashare:latest")
+            return last_good[1] if last_good else result
+        _write_snapshot("ashare:latest", eff_date, result)
+    cached = (time.monotonic(), result)
+    _ASHARE_CACHE[cache_key] = cached
     if eff_date:
-        _ASHARE_CACHE[eff_date] = (now_mono, result)
+        _ASHARE_CACHE[eff_date] = cached
     return result
 
 
 async def fetch_ashare_stock_seats(ticker: str, trade_date: str) -> dict:
+    scope = _ensure_cache_scope()
     code6 = re.sub(r"\D", "", str(ticker or ""))[-6:]
     if not re.fullmatch(r"\d{6}", code6):
         raise HTTPException(400, "请输入 6 位股票代码")
@@ -479,7 +581,8 @@ async def fetch_ashare_stock_seats(ticker: str, trade_date: str) -> dict:
             "url": f"https://data.eastmoney.com/stock/lhb,{trade_date},{code6}.html",
         },
     }
-    _SEAT_CACHE[cache_key] = (now_mono, payload)
+    if scope == _ensure_cache_scope():
+        _SEAT_CACHE[cache_key] = (now_mono, payload)
     return payload
 
 
@@ -527,77 +630,123 @@ FUTURES_LHB_UNIVERSE: tuple[str, ...] = (
 )
 
 
-async def fetch_futures_lhb() -> dict:
-    now_mono = time.monotonic()
-    cached = _FUTURES_LHB_CACHE.get("latest")
-    if cached and (now_mono - cached[0]) < CACHE_TTL:
-        return cached[1]
+def _candidate_trading_days(now_dt: datetime) -> list[date]:
+    today = now_dt.date()
+    days = [today - timedelta(days=delta) for delta in range(10)]
+    days = [day for day in days if day.weekday() < 5][:6]
+    if today.weekday() < 5 and (now_dt.hour, now_dt.minute) < (15, 12) and len(days) >= 2:
+        days[0], days[1] = days[1], days[0]
+    return days
 
-    today = datetime.now(SHANGHAI).date()
+
+async def _fetch_exchange_rankings(host: str, days: list[date], today: date):
     loop = asyncio.get_running_loop()
+    scope = _ensure_cache_scope()
+    is_czce = host == "czce"
+    raw_cache = czce_futures._HOLDING_CACHE if is_czce else _EXCHANGE_RAW_CACHE
+    async with public_network.async_client(timeout=5.5) as client:
+        for day in days:
+            key = (host, day.isoformat())
+            now = time.monotonic()
+            raw_key = day.isoformat() if is_czce else key
+            cached = raw_cache.get(raw_key)
+            if cached and now - cached[0] < EXCHANGE_RAW_TTL:
+                return (day, *cached[1:])
+            ttl = 180.0 if day == today else 21600.0
+            missed_at = _MISSING_EXCHANGE_DAY_CACHE.get(key)
+            if missed_at is not None and now - missed_at < ttl:
+                continue
+            try:
+                if is_czce:
+                    hold_raw = await exchange_futures._fetch(
+                        client, czce_futures.holding_url(day), loop.time() + 4.5
+                    )
+                    if day.isoformat().encode() not in hold_raw.split(b"\n", 1)[0]:
+                        raise ValueError("CZCE holding report date")
+                    report = (hold_raw,)
+                else:
+                    url = f"https://{host}/data/tradedata/future/dailydata"
+                    pm_raw = await exchange_futures._fetch(
+                        client, f"{url}/pm{day:%Y%m%d}.dat", loop.time() + 4.5
+                    )
+                    kx_raw = await exchange_futures._fetch(
+                        client, f"{url}/kx{day:%Y%m%d}.dat", loop.time() + 4.5
+                    )
+                    report = (kx_raw, pm_raw)
+            except Exception:
+                if scope == _ensure_cache_scope():
+                    _MISSING_EXCHANGE_DAY_CACHE[key] = time.monotonic()
+                continue
+            if scope == _ensure_cache_scope():
+                _MISSING_EXCHANGE_DAY_CACHE.pop(key, None)
+                raw_cache[raw_key] = (time.monotonic(), *report)
+            return (day, *report)
+    return None
+
+
+async def _compute_futures_lhb() -> dict:
+    now_dt = datetime.now(SHANGHAI)
+    today = now_dt.date()
+    days = _candidate_trading_days(now_dt)
+    now = time.monotonic()
+    for cache in (_EXCHANGE_RAW_CACHE, czce_futures._HOLDING_CACHE):
+        for key, cached in list(cache.items()):
+            if now - cached[0] >= EXCHANGE_RAW_TTL:
+                del cache[key]
+    for key, missed_at in list(_MISSING_EXCHANGE_DAY_CACHE.items()):
+        if now - missed_at >= (180.0 if key[1] == today.isoformat() else 21600.0):
+            del _MISSING_EXCHANGE_DAY_CACHE[key]
+    hosts = ("www.shfe.com.cn", "www.ine.cn", "czce")
+    results = await asyncio.gather(*(_fetch_exchange_rankings(host, days, today) for host in hosts))
+    host_pm = {
+        host: bundle for host, bundle in zip(hosts[:2], results[:2], strict=True) if bundle is not None
+    }
+    return await asyncio.to_thread(_parse_all_futures_lhb_sync, host_pm, results[2], today)
+
+
+def _parse_all_futures_lhb_sync(
+    host_pm: dict[str, tuple[date, bytes, bytes]], czce_day_raw: tuple[date, bytes] | None, today: date
+) -> dict:
+    host_index = {}
+    for host, (day, kx_raw, pm_raw) in host_pm.items():
+        kx_by_pid = defaultdict(list)
+        pm_by_inst = defaultdict(list)
+        try:
+            for row in exchange_futures._report(kx_raw, day, "o_curinstrument"):
+                kx_by_pid[str(row.get("PRODUCTID") or "")].append(row)
+            for row in exchange_futures._report(pm_raw, day, "o_cursor"):
+                pm_by_inst[str(row.get("INSTRUMENTID") or "")].append(row)
+        except (ValueError, RecursionError):
+            continue
+        host_index[host] = (day, kx_by_pid, pm_by_inst)
+
+    czce_blocks = {}
+    if czce_day_raw:
+        czce_day, hold_raw = czce_day_raw
+        with contextlib.suppress(ValueError):
+            czce_blocks = czce_futures._index_holding_blocks(hold_raw, czce_day)
+
     items: list[dict] = []
     broker_net_delta: dict[str, int] = {}
     observed_dates: list[str] = []
-
-    async with public_network.async_client(timeout=8.0) as client:
-        # 1. Fetch newest SHFE + INE pmYYYYMMDD.dat + kxYYYYMMDD.dat once per host
-        host_pm: dict[str, tuple[date, bytes, bytes]] = {}
-        for host in ("www.shfe.com.cn", "www.ine.cn"):
-            for delta in range(8):
-                d = today - timedelta(days=delta)
-                if d.weekday() >= 5:
-                    continue
-                kx_url = f"https://{host}/data/tradedata/future/dailydata/kx{d:%Y%m%d}.dat"
-                pm_url = f"https://{host}/data/tradedata/future/dailydata/pm{d:%Y%m%d}.dat"
-                try:
-                    kx_raw, pm_raw = await asyncio.gather(
-                        exchange_futures._fetch(client, kx_url, loop.time() + 6.0),
-                        exchange_futures._fetch(client, pm_url, loop.time() + 6.0),
-                    )
-                    host_pm[host] = (d, kx_raw, pm_raw)
-                    break
-                except Exception:
-                    continue
-
-        # 2. Fetch newest CZCE FutureDataHolding.txt once
-        czce_day_raw: tuple[date, bytes] | None = None
-        for delta in range(8):
-            d = today - timedelta(days=delta)
-            if d.weekday() >= 5:
-                continue
-            try:
-                raw_hold = await exchange_futures._fetch(
-                    client, czce_futures.holding_url(d), loop.time() + 6.0
-                )
-                if f"{d:%Y-%m-%d}" in raw_hold[:256].decode("utf-8", errors="ignore"):
-                    czce_day_raw = (d, raw_hold)
-                    break
-            except Exception:
-                continue
-
     for sym in FUTURES_LHB_UNIVERSE:
         if sym not in futures_workspace.UNIVERSE:
             continue
         exch = futures_workspace.UNIVERSE[sym]
         name = futures_workspace._product(sym)["name"]
         ranking: dict | None = None
-        if exch in {"SHFE", "INE"}:
-            host = exchange_futures.HOSTS.get(sym, "")
-            bundle = host_pm.get(host)
-            if bundle:
-                d, kx_raw, pm_raw = bundle
-                try:
-                    parsed_kx = exchange_futures.parse_contracts(kx_raw, sym, d)
-                    active_c = parsed_kx["active_contract"]
-                    ranking = exchange_futures.parse_rankings(pm_raw, sym, d, active_c)
-                except Exception:
-                    ranking = None
-        elif exch == "CZCE" and czce_day_raw:
-            d, hold_raw = czce_day_raw
-            try:
-                ranking = czce_futures.parse_holdings(hold_raw, sym, d)
-            except Exception:
-                ranking = None
+        bundle = host_index.get(exchange_futures.HOSTS.get(sym, ""))
+        try:
+            if bundle and exch in {"SHFE", "INE"}:
+                day, kx_by_pid, pm_by_inst = bundle
+                product_id, _ = exchange_futures.PRODUCTS[sym]
+                contracts = exchange_futures._parse_contract_rows(kx_by_pid[product_id], sym, day)
+                active = exchange_futures._contract_summary(contracts)["active_contract"]
+                ranking = exchange_futures._parse_ranking_rows(pm_by_inst[active], sym, day, active)
+            elif exch == "CZCE" and sym in czce_blocks:
+                ranking = czce_futures._parse_holding_blocks(czce_blocks[sym], sym, czce_day)
+        except (ValueError, TypeError, KeyError, ArithmeticError):
+            continue
 
         if not ranking or ranking.get("status") != "collected":
             continue
@@ -693,8 +842,67 @@ async def fetch_futures_lhb() -> dict:
         "items": items,
         "notice": "期货交易所盘后持仓排名统计前20名期货公司会员代客持仓（含产业套期保值与量化对冲头寸），席位净空并不等同于单边投机看空，请结合各品种详情页现货基差综合研判。",
     }
-    _FUTURES_LHB_CACHE["latest"] = (now_mono, payload)
     return payload
+
+
+def _futures_lhb_fresh_ttl(payload: dict, now_dt: datetime) -> float:
+    if payload.get("data_as_of") == now_dt.date().isoformat():
+        return 3600.0
+    if now_dt.weekday() < 5 and 15 <= now_dt.hour < 19:
+        return 300.0
+    return 1800.0
+
+
+async def _warm_lhb(label, request) -> None:
+    try:
+        await request
+    except Exception:
+        _log.debug("LHB warmup failed: %s", label, exc_info=True)
+
+
+def _schedule_futures_lhb_revalidate() -> None:
+    global _FUTURES_LHB_BG_TASK
+    if _FUTURES_LHB_BG_TASK is None or _FUTURES_LHB_BG_TASK.done():
+        _FUTURES_LHB_BG_TASK = asyncio.create_task(
+            _warm_lhb("Futures refresh", fetch_futures_lhb(force_refresh=True))
+        )
+
+
+async def fetch_futures_lhb(*, force_refresh: bool = False) -> dict:
+    scope = _ensure_cache_scope()
+    cached = _FUTURES_LHB_CACHE.get("latest")
+    if not force_refresh:
+        cached = cached or _read_snapshot("futures:latest")
+        if cached:
+            age = time.monotonic() - cached[0]
+            if age < FUTURES_LHB_SWR_TTL:
+                _FUTURES_LHB_CACHE["latest"] = cached
+                if age >= _futures_lhb_fresh_ttl(cached[1], datetime.now(SHANGHAI)):
+                    _schedule_futures_lhb_revalidate()
+                return cached[1]
+
+    async with _FUTURES_LHB_LOCK:
+        cached = _FUTURES_LHB_CACHE.get("latest")
+        if not force_refresh and cached:
+            age = time.monotonic() - cached[0]
+            if age < _futures_lhb_fresh_ttl(cached[1], datetime.now(SHANGHAI)):
+                return cached[1]
+        payload = await _compute_futures_lhb()
+        if scope != _ensure_cache_scope():
+            return payload
+        if payload.get("count", 0) > 0:
+            _FUTURES_LHB_CACHE["latest"] = (time.monotonic(), payload)
+            _write_snapshot("futures:latest", payload["data_as_of"], payload)
+            return payload
+        last_good = cached or _read_snapshot("futures:latest")
+        return last_good[1] if last_good else payload
+
+
+async def warm_lhb_caches() -> None:
+    await asyncio.gather(
+        _warm_lhb("Futures", fetch_futures_lhb()),
+        _warm_lhb("A-share", fetch_ashare_lhb()),
+    )
 
 
 @router.get("/ashare")
@@ -720,9 +928,9 @@ async def api_ashare_lhb_seats(
 
 
 @router.get("/futures")
-async def api_futures_lhb(request: Request):
+async def api_futures_lhb(request: Request, force: int = Query(default=0)):
     owner = require_auth(request)
     if not check_rate_limit("lhb_futures:" + owner, max_req=25, window=60):
         raise HTTPException(429, "查询过于频繁，请稍后再试")
-    data = await fetch_futures_lhb()
+    data = await (fetch_futures_lhb(force_refresh=True) if force == 1 else fetch_futures_lhb())
     return JSONResponse(data, headers={"Cache-Control": "no-store"})

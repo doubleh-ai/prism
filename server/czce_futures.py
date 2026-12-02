@@ -189,6 +189,7 @@ async def read_daily(client, symbol, day, deadline):
         return _unavailable_daily(day, url, source_failure(error))
 
 
+HOLDING_CACHE_TTL = 3600.0
 _HOLDING_CACHE: dict[str, tuple[float, bytes]] = {}
 
 
@@ -196,46 +197,55 @@ def holding_url(day: date) -> str:
     return f"{BASE}/cn/DFSStaticFiles/Future/{day:%Y}/{day:%Y%m%d}/FutureDataHolding.txt"
 
 
+def _index_holding_blocks(raw: bytes, day: date) -> dict[str, list[tuple[str, int, list[list[str]]]]]:
+    lines = _decode(raw).splitlines()
+    if not lines or f"{day:%Y-%m-%d}" not in lines[0]:
+        raise ValueError("CZCE holding report date")
+
+    blocks: dict[str, list[tuple[str, int, list[list[str]]]]] = {}
+    contract_header = re.compile(rf"^合约：([A-Z]{{1,2}})(\d{{3,4}})\s+日期：{day:%Y-%m-%d}")
+    product_header = re.compile(rf"^品种：.*?(?<![A-Z])([A-Z]{{1,2}})\s+日期：{day:%Y-%m-%d}")
+    symbol = ""
+    rows: list[list[str]] = []
+    reading_rows = False
+    for line in lines:
+        line = line.strip()
+        if line.startswith(("品种：", "合约：")):
+            contract = contract_header.match(line)
+            product = product_header.match(line)
+            header = contract or product
+            symbol = header[1] if header else ""
+            reading_rows = False
+            rows = []
+            if symbol:
+                label = (symbol + contract[2]).lower() if contract else f"{symbol}全合约"
+                blocks.setdefault(symbol, []).append((label, int(contract is not None), rows))
+        elif symbol and line.startswith("名次"):
+            reading_rows = True
+        elif reading_rows:
+            if not line or line.startswith("合计"):
+                symbol = ""
+                reading_rows = False
+                continue
+            cells = [cell.strip() for cell in line.split("|")]
+            if len(cells) >= 10 and cells[0].isdigit():
+                rows.append(cells[:10])
+    return blocks
+
+
 def parse_holdings(raw: bytes, symbol: str, day: date) -> dict:
     """Parse CZCE official FutureDataHolding.txt for one variety's member rankings."""
     import hashlib
 
-    text = _decode(raw)
-    lines = text.splitlines()
-    if not lines or f"{day:%Y-%m-%d}" not in lines[0]:
-        raise ValueError("CZCE holding report date")
+    symbol = symbol.strip().upper()
+    result = _parse_holding_blocks(_index_holding_blocks(raw, day).get(symbol, []), symbol, day)
+    if "sides" in result:
+        result["body_sha256"] = hashlib.sha256(raw).hexdigest()
+    return result
 
-    blocks: list[tuple[str, int, list[list[str]]]] = []
-    i = 0
-    sym_upper = symbol.strip().upper()
-    prod_header_re = re.compile(rf"^品种：.*?(?<![A-Z]){re.escape(sym_upper)}\s+日期：{day:%Y-%m-%d}")
-    contract_header_re = re.compile(rf"^合约：({re.escape(sym_upper)}\d{{3,4}})\s+日期：{day:%Y-%m-%d}")
 
-    while i < len(lines):
-        sline = lines[i].strip()
-        m_con = contract_header_re.match(sline)
-        m_prd = prod_header_re.match(sline) if m_con is None else None
-        if m_con or m_prd:
-            label = m_con.group(1).lower() if m_con else f"{sym_upper}全合约"
-            is_contract = 1 if m_con else 0
-            i += 1
-            while i < len(lines) and not lines[i].strip().startswith("名次"):
-                i += 1
-            i += 1  # skip header line
-            rows: list[list[str]] = []
-            while i < len(lines):
-                rline = lines[i].strip()
-                if not rline or rline.startswith(("合计", "品种：", "合约：")):
-                    break
-                cells = [c.strip() for c in lines[i].split("|")]
-                if len(cells) >= 10 and cells[0].isdigit():
-                    rows.append(cells[:10])
-                i += 1
-            if rows:
-                blocks.append((label, is_contract, rows))
-            continue
-        i += 1
-
+def _parse_holding_blocks(blocks, sym_upper: str, day: date) -> dict:
+    blocks = [block for block in blocks if block[2]]
     if not blocks:
         return {
             "status": "not_reported",
@@ -281,7 +291,6 @@ def parse_holdings(raw: bytes, symbol: str, day: date) -> dict:
         "data_as_of": day.isoformat(),
         "source_url": holding_url(day),
         "contract": chosen_label,
-        "body_sha256": hashlib.sha256(raw).hexdigest(),
         "sides": sides,
         "notice": "郑州商品交易所公开期货持仓排名表快照；三列分别统计当日成交、持买、持卖前20名会员手数及增减，三列会员集合不同，不代表单一投资者净资金方向。",
     }
@@ -306,7 +315,7 @@ async def read_holdings(symbol: str, today: date) -> dict:
                 continue
             key = day.isoformat()
             cached = _HOLDING_CACHE.get(key)
-            raw = cached[1] if cached and (now_mono - cached[0]) < 600 else None
+            raw = cached[1] if cached and (now_mono - cached[0]) < HOLDING_CACHE_TTL else None
             if raw is None:
                 url = holding_url(day)
                 try:

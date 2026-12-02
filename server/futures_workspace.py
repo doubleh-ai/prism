@@ -574,11 +574,14 @@ async def _refresh_overview():
 
 
 async def refresh_overview_periodically(manager):
+    from . import dragon_tiger
+
     while True:
         try:
             await _refresh_overview()
         except Exception:
             _log.exception("Futures overview refresh failed")
+        await dragon_tiger.warm_lhb_caches()
         try:
             await futures_global.refresh_global_quotes(force=True)
             for gcode in ("CL", "OIL", "GC", "SI", "CAD", "S"):

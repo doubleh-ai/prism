@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import time
 from datetime import date
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -309,3 +313,147 @@ async def test_dragon_tiger_synthesis_routes_and_native_agent_tool(
         assert res_f["data"]["items"][0]["symbol"] == "CF"
     finally:
         agent_lease.release()
+
+
+def test_futures_lhb_batch_parses_shfe_and_czce_once(monkeypatch):
+    day = date(2026, 11, 30)
+    kx_row = {"PRODUCTID": "cu_f", "PRODUCTNAME": "铜", "VOLUME": 100, "OPENINTEREST": 500}
+    kx = json.dumps(
+        {
+            "o_code": "0000",
+            "report_date": "20261130",
+            "o_curinstrument": [
+                {**kx_row, "DELIVERYMONTH": "2612"},
+                {**kx_row, "DELIVERYMONTH": "2701"},
+            ],
+        }
+    ).encode()
+    pm_row = {"INSTRUMENTID": "cu2701", "RANK": 1}
+    for col, name, qty, change in [
+        (1, "成交席位", 100, 5),
+        (2, "多方席位", 200, 12),
+        (3, "空方席位", 100, 3),
+    ]:
+        pm_row.update(
+            {
+                f"PARTICIPANTABBR{col}": name,
+                f"PARTICIPANTID{col}": "001",
+                f"CJ{col}": qty,
+                f"CJ{col}_CHG": change,
+            }
+        )
+    pm = json.dumps(
+        {
+            "o_code": "0000",
+            "report_date": "20261130",
+            "o_cursor": [{**pm_row, "RANK": 999}, pm_row],
+        }
+    ).encode()
+
+    report = Mock(wraps=dragon_tiger.exchange_futures._report)
+    decode = Mock(wraps=czce_futures._decode)
+    monkeypatch.setattr(dragon_tiger.exchange_futures, "_report", report)
+    monkeypatch.setattr(czce_futures, "_decode", decode)
+    result = dragon_tiger._parse_all_futures_lhb_sync(
+        {"www.shfe.com.cn": (day, kx, pm)}, (day, CZCE_HOLDING_SAMPLE), day
+    )
+    assert [call.args[2] for call in report.call_args_list] == ["o_curinstrument", "o_cursor"]
+    decode.assert_called_once_with(CZCE_HOLDING_SAMPLE)
+    assert result["count"] == 2
+    assert result["data_as_of"] == day.isoformat()
+    cf, cu = result["items"]
+    assert (cf["symbol"], cf["long_sum"], cf["short_sum"], cf["net_chg"], cf["ls_ratio"]) == (
+        "CF",
+        132800,
+        160800,
+        -220,
+        0.83,
+    )
+    assert cf["top_long"] == [
+        {"rank": 1, "member": "中信期货（代客）", "quantity": 58200, "change": 2450},
+        {"rank": 2, "member": "国泰君安（代客）", "quantity": 41500, "change": 1120},
+        {"rank": 3, "member": "银河期货（代客）", "quantity": 33100, "change": -620},
+    ]
+    assert cf["top_short"] == [
+        {"rank": 1, "member": "中粮期货（代客）", "quantity": 72600, "change": 3100},
+        {"rank": 2, "member": "永安期货（代客）", "quantity": 49800, "change": -850},
+        {"rank": 3, "member": "银河期货（代客）", "quantity": 38400, "change": 920},
+    ]
+    assert (cu["contract"], cu["long_sum"], cu["short_sum"], cu["net_chg"], cu["ls_ratio"]) == (
+        "CU2701",
+        200,
+        100,
+        9,
+        2.0,
+    )
+    assert cu["top_long"] == [{"rank": 1, "member": "多方席位", "quantity": 200, "change": 12}]
+    assert cu["top_short"] == [{"rank": 1, "member": "空方席位", "quantity": 100, "change": 3}]
+    assert result["summary"]["bull_leader"] == cu
+    assert result["summary"]["bear_leader"] == cf
+    assert "CU 净变动 +9手 · 多空比 2.0" in result["summary"]["bullets"][0]
+    assert "CF 净变动 -220手 · 多空比 0.83" in result["summary"]["bullets"][1]
+    assert "中粮期货(-3,100手)" in result["summary"]["bullets"][2]
+
+
+@pytest.mark.asyncio
+async def test_futures_lhb_recovers_sqlite_snapshot_and_revalidates_once(monkeypatch):
+    payload = {"count": 1, "data_as_of": "2026-11-30", "items": [{"symbol": "CF"}]}
+    release = asyncio.Event()
+
+    async def cold_load():
+        await release.wait()
+        return payload
+
+    compute = AsyncMock(side_effect=cold_load)
+    monkeypatch.setattr(dragon_tiger, "_compute_futures_lhb", compute)
+    first = asyncio.create_task(dragon_tiger.fetch_futures_lhb())
+    second = asyncio.create_task(dragon_tiger.fetch_futures_lhb())
+    await asyncio.sleep(0)
+    compute.assert_awaited_once()
+    release.set()
+    assert await asyncio.gather(first, second) == [payload, payload]
+    compute.assert_awaited_once()
+
+    with get_db() as conn:
+        assert (
+            conn.execute(
+                "SELECT data_as_of FROM lhb_cache_snapshots WHERE cache_key = 'futures:latest'"
+            ).fetchone()["data_as_of"]
+            == payload["data_as_of"]
+        )
+    dragon_tiger._FUTURES_LHB_CACHE.clear()
+    compute.reset_mock()
+    assert await dragon_tiger.fetch_futures_lhb() == payload
+    compute.assert_not_awaited()
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE lhb_cache_snapshots SET updated_epoch = ? WHERE cache_key = 'futures:latest'",
+            (time.time() - 7200,),
+        )
+    dragon_tiger._FUTURES_LHB_CACHE.clear()
+    compute.side_effect = None
+    compute.return_value = {"count": 0, "items": []}
+    assert await dragon_tiger.fetch_futures_lhb() == payload
+    task = dragon_tiger._FUTURES_LHB_BG_TASK
+    assert task is not None
+    assert await dragon_tiger.fetch_futures_lhb() == payload
+    assert dragon_tiger._FUTURES_LHB_BG_TASK is task
+    compute.assert_not_awaited()
+    await task
+    compute.assert_awaited_once()
+    assert dragon_tiger._read_snapshot("futures:latest")[1] == payload
+
+
+@pytest.mark.asyncio
+async def test_futures_lhb_route_passes_force_only_when_requested(client, auth_cookies, monkeypatch):
+    fetch = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(dragon_tiger, "fetch_futures_lhb", fetch)
+    response = await client.get("/api/lhb/futures", cookies=auth_cookies)
+    assert response.status_code == 200
+    fetch.assert_awaited_once_with()
+    fetch.reset_mock()
+    response = await client.get("/api/lhb/futures?force=1", cookies=auth_cookies)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    fetch.assert_awaited_once_with(force_refresh=True)

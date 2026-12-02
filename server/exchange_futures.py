@@ -151,10 +151,10 @@ def _report(raw: bytes, day: date, key: str):
     return value[key]
 
 
-def parse_contracts(raw: bytes, symbol: str, day: date):
+def _parse_contract_rows(rows, symbol: str, day: date):
     product_id, product_name = PRODUCTS[symbol]
     contracts, seen = [], set()
-    for row in _report(raw, day, "o_curinstrument"):
+    for row in rows:
         if row.get("PRODUCTID") != product_id:
             continue
         # Summary and TAS rows are separate products, never delivery contracts.
@@ -192,6 +192,11 @@ def parse_contracts(raw: bytes, symbol: str, day: date):
         )
     if not contracts or len(contracts) > 60:
         raise ValueError("missing exchange contracts")
+    return contracts
+
+
+def parse_contracts(raw: bytes, symbol: str, day: date):
+    contracts = _parse_contract_rows(_report(raw, day, "o_curinstrument"), symbol, day)
     summary = _contract_summary(contracts)
     return {
         **summary,
@@ -283,6 +288,13 @@ def parse_rankings(raw: bytes, symbol: str, day: date, contract: str):
     if not re.fullmatch(re.escape(symbol.lower()) + r"\d{4}", contract):
         raise ValueError("invalid ranking contract")
     rows = [row for row in _report(raw, day, "o_cursor") if row.get("INSTRUMENTID") == contract]
+    result = _parse_ranking_rows(rows, symbol, day, contract)
+    if "sides" in result:
+        result["body_sha256"] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def _parse_ranking_rows(rows, symbol: str, day: date, contract: str):
     base = {
         "data_as_of": day.isoformat(),
         "source_url": report_url(symbol, day, rankings=True),
@@ -340,7 +352,6 @@ def parse_rankings(raw: bytes, symbol: str, day: date, contract: str):
     return {
         **base,
         "status": "collected" if any(side["ranked_members"] for side in sides.values()) else "not_reported",
-        "body_sha256": hashlib.sha256(raw).hexdigest(),
         "sides": sides,
         "notice": "分别为成交、持买、持卖排名各列所披露会员的手数合计；三列会员集合不同，未披露会员不视为零。排名变化含样本进出，不等于同一会员持仓变化或资金净流向；不据此推断全市场方向。",
     }

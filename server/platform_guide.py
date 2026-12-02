@@ -41,6 +41,8 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "有什么用",
             "模块",
             "导航",
+            "速查",
+            "秒跳",
             "平台",
             "prism",
             "介绍",
@@ -56,6 +58,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "由八大核心工作区、顶栏『?』分场景交互导览、全站专业术语白话悬浮词典与右侧随行 Agent（快捷键 ⌘K / Ctrl+K）组成。"
         ),
         "sections": [
+            f"全域速查：在行情或期货工作区点击顶栏『速查 /』，或按 /、⌘P（Ctrl+P），可直达 A 股、自选、{DOMESTIC_FUTURES_COUNT} 个国内期货品种、{GLOBAL_FUTURES_COUNT} 个全球外盘基准及工作区。",
             "1. 行情工作区 (/prism?mode=market)：A股实时盘口、前复权/不复权多周期K线、筹码分布峰/BOLL、换手×量比四象限诊断、四层产业链传导与单股历史胜率回测。",
             "2. 盘后龙虎榜 (/prism?mode=lhb)：每日收盘汇总沪深北交易所公开龙虎榜与上期/上期能源/郑商所期货主力持仓龙虎榜，提炼机构专用席位净买入榜、知名游资动向、拉萨散户集中营风险预警及个股买五/卖五席位拆解。",
             f"3. 期货研究 V2.5 (/futures)：全覆盖国内六大期货交易所 {DOMESTIC_FUTURES_COUNT} 个活跃品种 + {GLOBAL_FUTURES_COUNT} 个全球外盘基准（共 {TOTAL_FUTURES_COUNT} 品种）、内外盘进口比价、深度现货基差成因与仓单折算吨位解读、五大技术指标（MA/MACD/KDJ/BOLL/RSI&ATR）矩阵诊断、交易所前20多空会员席位对决及买卖方基本面博弈研究。",

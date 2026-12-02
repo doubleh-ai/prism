@@ -9,7 +9,7 @@ function element() {
   const classes=new Set(),children=new Map(),attributes={};
   return {innerHTML:'',textContent:'',value:'',dataset:{},style:{},open:false,hidden:false,disabled:false,
     classList:{add(...n){n.forEach(x=>classes.add(x));},remove(...n){n.forEach(x=>classes.delete(x));},contains(n){return classes.has(n);},toggle(n,on){if(on===undefined)on=!classes.has(n);on?classes.add(n):classes.delete(n);return on;}},
-    addEventListener(){},setAttribute(k,v){attributes[k]=v;},getAttribute(k){return attributes[k]||'';},removeAttribute(k){delete attributes[k];},querySelectorAll(){return [];},querySelector(s){if(!children.has(s))children.set(s,element());return children.get(s);},appendChild(){},remove(){},focus(){},scrollTo(){},scrollIntoView(){},showModal(){this.open=true;},close(){this.open=false;}};
+    addEventListener(){},setAttribute(k,v){attributes[k]=v;},getAttribute(k){return attributes[k]||'';},removeAttribute(k){delete attributes[k];},querySelectorAll(){return [];},querySelector(s){if(!children.has(s))children.set(s,element());return children.get(s);},appendChild(){},contains(el){return el===this;},remove(){},focus(){},scrollTo(){},scrollIntoView(){},showModal(){this.open=true;},close(){this.open=false;}};
 }
 function env() {
   const elements=new Map(),timers=new Map(),listeners={},storageReads=[],charts=[];let timer=0;
@@ -137,6 +137,102 @@ async function copilotThreeStatesAndContextPerception() {
   app.closeCopilot();
   assert.equal(app._copilotState,'closed');assert(!doc.getElementById('appShell').classList.contains('copilot-split'));
 }
+
+async function copilotHistoryClosesAndSyncsTrigger() {
+  const {app, doc, listeners} = env();
+  const pop = doc.getElementById('copilotHistoryPopover');
+  const btn = doc.getElementById('copilotHistoryBtn');
+  let loads = 0;
+  app.loadConvs = () => { loads++; };
+  app.loadPersona = () => {};
+  app._loadConversationCalls = () => {};
+  app._restoreNativeStream = () => {};
+  app.api = async url => url === '/api/convs/history-conversation'
+    ? response({id: 'history-conversation', messages: []})
+    : {ok: false};
+  pop.hidden = true;
+  app._initCopilot();
+
+  const assertOpen = open => {
+    assert.equal(pop.hidden, !open);
+    assert.equal(btn.getAttribute('aria-expanded'), String(open));
+    assert.equal(btn.classList.contains('active'), open);
+  };
+  app.toggleCopilotHistory();
+  assertOpen(true);
+  assert.equal(loads, 1);
+  app.toggleCopilotHistory();
+  assertOpen(false);
+  assert.equal(loads, 1);
+
+  app.toggleCopilotHistory();
+  doc.activeElement = pop;
+  btn.focus = () => { doc.activeElement = btn; };
+  listeners.keydown.forEach(fn => fn({key: 'Escape'}));
+  assert.equal(doc.activeElement, btn);
+  assertOpen(false);
+
+  for (const close of [
+    () => listeners.click.forEach(fn => fn({target: {closest: () => null}})),
+    () => app.closeCopilot(),
+    () => app.openPersonaDialog(),
+    () => app.openTrash(),
+    () => app.newConv(),
+    () => app.openConv('history-conversation')
+  ]) {
+    app.toggleCopilotHistory();
+    const pending = close();
+    assertOpen(false);
+    await pending;
+  }
+}
+
+async function tradingAndDragonTigerTabsRefreshCopilot() {
+  const {app, ctx, doc} = env();
+  const summary = () => doc.getElementById('copilotLauncherSub').textContent;
+  app.msgs = [{role: 'user', content: '复盘'}];
+  app.hasFeature = () => true;
+  app.api = async () => ({ok: false});
+  app._mode = 'trade';
+  ctx.PrismTrade.renderWorkspace();
+  assert.match(summary(), /A股T\+1影子模拟盘/);
+  ctx.PrismTrade.setTab('ticket');
+  assert.match(summary(), /以损定量条件单/);
+  ctx.PrismTrade.setTab('ocr');
+  assert.match(summary(), /持仓截图识别同步/);
+  assert.equal(app._currentPageContext().surface, 'ashare_trade');
+  assert.equal(app._buildContextualStarters(app._currentPageContext()).length, 2);
+  assert.match(doc.getElementById('copilotCtxLabel').textContent, /持仓截图识别同步/);
+
+  app._mode = 'lhb';
+  const futures = element(), ashare = element(), row = element();
+  futures.setAttribute('data-lhb-tab', 'futures');
+  ashare.setAttribute('data-lhb-tab', 'ashare');
+  row.setAttribute('data-lhb-pick', '600519');
+  const root = doc.getElementById('lhbPanelInner');
+  root.querySelectorAll = selector => {
+    if (selector === '[data-lhb-tab]') return [futures, ashare];
+    if (selector === '[data-lhb-pick]') return [row];
+    return [];
+  };
+  const requests = delayed(app);
+  ctx.PrismLhb.open();
+  assert.match(summary(), /A股异动席位汇总/);
+  requests[0].resolve(response({trade_date: '2026-12-01', items: []}));
+  await tick();
+  assert.match(summary(), /2026-12-01/);
+  row.onclick();
+  assert.match(summary(), /焦点 600519/);
+  futures.onclick();
+  assert.match(summary(), /期货主力席位榜/);
+  assert.doesNotMatch(summary(), /2026-12-01|600519/);
+  requests.find(r => r.url.startsWith('/api/lhb/futures')).resolve(response({data_as_of: '2026-12-02'}));
+  await tick();
+  assert.match(summary(), /期货主力席位榜.*2026-12-02/);
+  ashare.onclick();
+  assert.match(summary(), /A股异动席位汇总.*2026-12-01.*600519/);
+}
+
 async function personaProposalHumanDecisionAndEscaping() {
   const {app,doc}=env();const calls=[];
   app.api=async(url,opts)=>{
@@ -206,4 +302,4 @@ async function switchedConversationCoalescesFragmentedTableChunks() {
   assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

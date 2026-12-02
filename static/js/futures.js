@@ -1384,6 +1384,12 @@ const OVERVIEW_TOUR_STEPS = [
     note: '运转机制：后台每 30 分钟自动巡检国内 80 个活跃品种与 16 个全球外盘基准并重算雷达，无需手动刷新触发。',
   },
   {
+    sel: '#omniJumpBtn',
+    title: '全域速查与秒跳 (/ 或 ⌘P)',
+    text: '在任意页面点击顶栏『速查 /』或直接按 / 与 ⌘P，即可跨市场秒搜沪深北 A 股、个人自选、80 个国内期货主力、16 个全球外盘基准与八大工作区一键直达。',
+    note: null,
+  },
+  {
     sel: '.futures-global-group, .futures-archetype-bar',
     title: '全球外盘基准与产业定价筛选',
     text: '24 小时实时同步 NYMEX 原油、ICE 布伦特、COMEX 金银、LME 有色与 CBOT 农产品 16 个外盘基准及人民币折算价；也可按六大产业原型一键筛选国内 80 个活跃品种。',
