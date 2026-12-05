@@ -78,18 +78,28 @@ conversation-scoped capability service.
 
 ### Market research tools
 
-The catalog has 15 tools. `tools/list` provides the full input schemas and
+The catalog has 18 tools. `tools/list` provides the full input schemas and
 advertises every tool as read-only and non-destructive.
 
 | Tool | Arguments | Result |
 |---|---|---|
 | `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, adjustment, units, Shanghai observation date, and provider provenance with freshness. The provider chain can use another source or return stale cached observations. If no source can supply bars, `status` is `unavailable`. |
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs and available tier, score, theme, echo count, window tag, direction, and tape verdict. Tier filtering and enrichment require the corresponding stored fields. |
-| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Available valuation and financial metrics, reporting period, currency, source, timestamp, and freshness in `items`. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. Missing metrics remain `null`. |
-| `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and futures `symbol`. Omit both for all chains. | Chain metadata, upstream and downstream futures, computed margins or previews, and linked equities with available quotes. `lead_lag.status` compares average futures and equity percentage changes from fresh observations. A gap of at least 1.5 percentage points signals `futures_leading` or `equity_leading`. A smaller gap is `aligned`. Missing inputs yield `awaiting_quotes`. No matching chain returns `not_found`. |
+| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Valuation, financial metrics, currency, source, timestamp, and freshness in `items`. A genuine financial `reporting_period` is preserved when available. `unavailable_fields` lists fields with `null` values, while observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
+| `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
+| `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
+| `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, and optional `as_of`. | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
+| `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and futures `symbol`. Omit both for all chains. | Chain metadata, upstream and downstream futures, computed margins or previews, and linked equities with available quotes. Includes shipping logistics, polyester and aromatics, glass and building materials, pulp and paper, and livestock and agricultural sidelines. `lead_lag.status` compares fresh mean changes. A gap of at least 1.5 percentage points signals `futures_leading` or `equity_leading`. A smaller gap is `aligned`. Missing inputs yield `awaiting_quotes`; an unknown chain returns `not_found`. |
 | `dragon_tiger_overview` | `kind` (`ashare`, `futures`, `both`, default `both`), optional A-share `date` (`YYYY-MM-DD`), and `limit` (1–40 per list, default 15). | The requested `ashare` and/or `futures` sections include observation dates and public sources. `ashare` preserves disclosure summaries and flags for institutional buying and retail concentration. `futures` preserves member positioning changes. |
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
-| `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Most recent observed spot prices within the requested range, with unit, availability, observation date, and public source URL. |
+| `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices, public source, and units, plus `aligned_basis` and `missing_dates`. Each array is bounded by `limit`. |
+| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 18 tools. Per-tool data includes state, call count, most recent successful timestamp, latency and a bounded error code. |
+
+Health states are `idle`, `healthy`, `cache_hit`, `degraded`, `no_data`,
+`timeout`, `error` and `recovered`. Fresh partial batches with observations count
+as successful reads. Stale results are `degraded` with `stale_data`, and uncached
+partial batches with no observations are `no_data` with `partial_unavailable`.
+Telemetry resets with the server process.
 
 ## Feedback (candidate)
 
@@ -697,6 +707,47 @@ Fundamental metrics (PE/PB/ROE/market cap, etc.).
 - 404: ticker not found.
 - 503: no provider available.
 
+### `GET /api/market/calendar`
+
+Pass 1–30 comma-separated A-share or ETF codes as `symbols`. `start_date`,
+`end_date` and `as_of` use `YYYY-MM-DD`. The default window runs from seven
+calendar days before through 90 days after `as_of` or today's Shanghai date.
+At an explicit `as_of`, events with unknown or later announcement dates are
+excluded and an earnings revision is used only when its disclosure was known.
+Actual dates after the anchor are suppressed. Sources without disclosure dates
+have limited historical coverage. `items` identifies the event
+type, scheduled and actual dates, available revision history, status and
+source. `checked_symbols` includes successful reads with zero events.
+`pit_filtered_count` and `unavailable_reasons` describe excluded rows and
+missing coverage, including ETF data gaps. A reversed window is invalid.
+
+### `GET /api/market/etf-flows`
+
+Pass up to 30 comma-separated ETF codes as optional `symbols`. Omit it to
+check the curated ETF pool. Optional `start_date` and `end_date` use
+`YYYY-MM-DD`; `limit` bounds all returned `items` (1–250, default 30), with the
+latest row per ETF prioritized before older rows. `net_creation_shares` is
+the change in disclosed shares, and `net_creation_cny` values it at the
+same-day unit NAV. `flow_status` distinguishes `available`, `zero_change`,
+`update_lag` and `unavailable`. Lagged rows include both the disclosure date
+and latest known quote date. `summary_signals` highlights bullish share
+divergence. `unavailable_reasons` identifies unsupported codes and missing
+source inputs. A reversed window is invalid.
+
+### `GET /api/valuation-percentiles/{ticker}` and `GET /api/valuation-percentiles`
+
+Pass one six-digit code in the path or 1–30 comma-separated codes as batch
+`symbols`. Both variants accept `as_of=YYYY-MM-DD` and return `items` and
+`unavailable_symbols`. Percentiles rank a metric from the latest observation
+in a trailing 1,825-day window ending on the anchor. A missing latest metric
+stays `null`. History needs at least 250 trading
+observations across a span of at least 365 days. PE ranks use at least 250
+positive PE observations. Non-positive current PE yields a metric-level
+reason while another supported metric can still return its percentile.
+Equity ETF constituent valuations and non-equity ETF valuation scope have
+separate unavailable reasons. Cash distributions and prices may support a
+trailing yield where constituent-level PE or PB is unavailable.
+
 ### `GET /api/search?q={query}&limit={n}`
 
 Search tickers by code or name. `q` is required (≤ 32 chars);
@@ -853,7 +904,13 @@ first-to-last span under 365 days returns `backtest_ready: false` with
 `range_before_source_history`; a dated contract such as `CU2701` returns
 `contract_not_supported`; uncovered products return `symbol_not_covered`; a
 failed day aborts the whole read as `spot_history_unavailable` with no partial
-series. Collected series are rendered into owned pages and recorded as an
+series. `aligned_basis` reports the verified same-day `spot_price`,
+`futures_close`, `basis` (`spot_price - futures_close`), `basis_rate_pct`
+and `unit` for each observation. `missing_dates` lists weekdays skipped
+because a source did not publish the report, did not list the product,
+returned invalid data, or encountered a challenge, timeout or error. Each
+entry includes a status, Chinese explanation and an available error code.
+Collected series are rendered into owned pages and recorded as an
 original market-data document with access method `futures_spot_history`, so a
 reported spot figure goes through the existing claim locator.
 

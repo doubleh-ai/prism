@@ -458,7 +458,7 @@ class TencentProvider:
             timestamp=data_timestamp or retrieved_at,
             data_timestamp=data_timestamp,
             retrieved_at=retrieved_at,
-            reporting_period="实时滚动估值",
+            reporting_period=None,
             currency=currency,
             monetary_unit="元",
             accounting_scope="腾讯实时行情估值快照",

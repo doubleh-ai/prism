@@ -36,7 +36,7 @@ Object.assign(App, {
       d = document.createElement('div');
       d.id = 'skillDrawer';
       d.className = 'skill-drawer';
-      // 锚定到 composer（.composer{position:relative}），抽屉就近贴在 🛠 按钮上方
+      // 锚定到 composer（.composer{position:relative}），抽屉就近贴在 工具按钮上方
       var host = document.getElementById('composer') || document.body;
       host.appendChild(d);
     }

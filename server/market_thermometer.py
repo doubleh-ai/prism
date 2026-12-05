@@ -264,10 +264,26 @@ def market_regime_tag(above_ma20_count, volume_ratio):
     return "结构轮动"
 
 
+def _cached_etf_flows():
+    from .etf_flows import peek_cached_flow_summary
+
+    return peek_cached_flow_summary()
+
+
+def _with_etf_divergences(thermometer):
+    previews = _cached_etf_flows()
+    signals = [
+        previews[code]
+        for code, _, _ in ETF_POOL
+        if code in previews and previews[code]["divergence_code"] == "bullish_share_divergence"
+    ]
+    return {**thermometer, "smart_money_divergences": signals}
+
+
 async def fetch_market_thermometer():
     cached = _CACHE.get("thermometer")
     if cached and time.monotonic() - cached[0] < 120:
-        return cached[1]
+        return _with_etf_divergences(cached[1])
     indexes, wind_vane = await asyncio.gather(
         _observations(list(INDEXES.items())),
         get_manager().run_blocking("market", extract_futures_wind_vane),
@@ -305,7 +321,7 @@ async def fetch_market_thermometer():
         "futures_wind_vane": wind_vane,
     }
     _CACHE["thermometer"] = (time.monotonic(), result)
-    return result
+    return _with_etf_divergences(result)
 
 
 def _linked_futures():
@@ -357,26 +373,30 @@ def extract_futures_wind_vane(linked: dict | None = None, limit: int = 8) -> lis
 async def fetch_curated_etf_pool():
     cached = _CACHE.get("etf")
     if cached and time.monotonic() - cached[0] < 180:
-        return cached[1]
-    rows, linked = await asyncio.gather(
-        _observations([(code, name) for code, name, _ in ETF_POOL], history_limit=1260),
-        get_manager().run_blocking("market", _linked_futures),
-    )
-    result = []
-    for row, (code, _, future) in zip(rows, ETF_POOL, strict=True):
-        contract = linked.get(future, {})
-        preview = contract.get("quote_preview") or {}
-        basis = contract.get("basis_preview") or {"status": "unavailable"}
-        result.append(
-            {
-                **row,
-                "t0_eligible": classify_ashare_instrument(code)["t0"],
-                "zero_stamp_duty": True,
-                "linked_future": future,
-                "futures_pct_5y": preview.get("pct_5y"),
-                "futures_data_as_of": preview.get("data_as_of"),
-                "futures_basis": basis,
-            }
+        result = cached[1]
+    else:
+        rows, linked = await asyncio.gather(
+            _observations([(code, name) for code, name, _ in ETF_POOL], history_limit=1260),
+            get_manager().run_blocking("market", _linked_futures),
         )
-    _CACHE["etf"] = (time.monotonic(), result)
-    return result
+        result = []
+        for row, (code, _, future) in zip(rows, ETF_POOL, strict=True):
+            contract = linked.get(future, {})
+            preview = contract.get("quote_preview") or {}
+            basis = contract.get("basis_preview") or {"status": "unavailable"}
+            result.append(
+                {
+                    **row,
+                    "t0_eligible": classify_ashare_instrument(code)["t0"],
+                    "zero_stamp_duty": True,
+                    "linked_future": future,
+                    "futures_pct_5y": preview.get("pct_5y"),
+                    "futures_data_as_of": preview.get("data_as_of"),
+                    "futures_basis": basis,
+                }
+            )
+        _CACHE["etf"] = (time.monotonic(), result)
+    previews = _cached_etf_flows()
+    return [
+        {**row, "share_flow": previews[row["symbol"]]} if row["symbol"] in previews else row for row in result
+    ]

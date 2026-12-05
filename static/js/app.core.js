@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '220',
+  _clientAssetVersion: '221',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -708,7 +708,7 @@ document.getElementById('msgList').addEventListener('scroll', function() { App._
 window.addEventListener('resize', function() { App._buildTOC(); });
 document.addEventListener('click', function(e) {
   if (!e.target.closest('#acDropdown')&&!e.target.closest('#input')) App.hideAC();
-  // 技能抽屉：点击外部（非抽屉、非 🛠 按钮）关闭
+  // 技能抽屉：点击外部（非抽屉、非 工具按钮）关闭
   var sd = document.getElementById('skillDrawer');
   if (sd && sd.style.display==='block' && !e.target.closest('#skillDrawer') && !e.target.closest('#cmpTools')) sd.style.display='none';
 });

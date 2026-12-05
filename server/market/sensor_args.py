@@ -1,0 +1,73 @@
+"""Shared input contracts for the read-only A-share sensors."""
+
+from datetime import date, datetime, timedelta
+from typing import Annotated, Self
+
+from pydantic import AfterValidator, Field, model_validator
+
+from ..request_validation import ClosedModel
+from .clock import MARKET_TZ
+
+
+def ashare_code(symbol: str) -> str:
+    from ..market_thermometer import classify_ashare_instrument
+
+    return classify_ashare_instrument(symbol)["symbol"]
+
+
+def calendar_date(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+AShareCode = Annotated[str, Field(pattern=r"^[0-9]{6}$"), AfterValidator(ashare_code)]
+CalendarDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), AfterValidator(calendar_date)]
+AShareSymbols = Annotated[list[AShareCode], Field(min_length=1, max_length=30)]
+
+
+class SensorDateRange(ClosedModel):
+    start_date: CalendarDate | None = None
+    end_date: CalendarDate | None = None
+
+    @model_validator(mode="after")
+    def chronological_range(self) -> Self:
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must not follow end_date")
+        return self
+
+
+class AShareCalendarArgs(SensorDateRange):
+    symbols: AShareSymbols
+    as_of: CalendarDate | None = None
+
+    @model_validator(mode="after")
+    def effective_range(self) -> Self:
+        anchor = date.fromisoformat(self.as_of) if self.as_of else datetime.now(MARKET_TZ).date()
+        try:
+            start = self.start_date or (anchor - timedelta(days=7)).isoformat()
+            end = self.end_date or (anchor + timedelta(days=90)).isoformat()
+        except OverflowError as exc:
+            raise ValueError("calendar window exceeds date bounds") from exc
+        if start > end:
+            raise ValueError("start_date must not follow end_date")
+        return self
+
+
+class EtfShareFlowArgs(SensorDateRange):
+    symbols: AShareSymbols | None = None
+    limit: int = Field(default=30, ge=1, le=250)
+
+    @model_validator(mode="after")
+    def effective_range(self) -> Self:
+        if (
+            self.end_date is None
+            and self.start_date
+            and self.start_date > datetime.now(MARKET_TZ).date().isoformat()
+        ):
+            raise ValueError("start_date must not follow end_date")
+        return self
+
+
+class EquityValuationArgs(ClosedModel):
+    symbols: AShareSymbols
+    as_of: CalendarDate | None = None

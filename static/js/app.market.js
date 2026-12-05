@@ -116,6 +116,7 @@ Object.assign(App, {
   },
 
   _backToMarketCockpit: function() {
+    this._marketSelectionSeq = (this._marketSelectionSeq || 0) + 1;
     this._currentTicker = null;
     this._currentName = '';
     this._currentLatestPrice = null;
@@ -128,6 +129,9 @@ Object.assign(App, {
   _showMarketEmpty: function() {
     var inner = document.getElementById('marketPanelInner');
     if (!inner || this._currentTicker) return;
+    var flowsHtml = '<section id="marketEtfFlowsBox" class="market-etf-flows" aria-labelledby="marketEtfFlowsTitle">' +
+      '<h3 id="marketEtfFlowsTitle">核心 ETF <span tabindex="0" data-prism-tip-term="份额净申赎">份额申赎流向</span> · <span tabindex="0">聪明钱底背离</span>观测</h3>' +
+      '<div class="market-etf-flows__body" aria-live="polite"><p class="market-sensor-note">份额披露同步中…</p></div></section>';
     var watch = this._watchlist || [];
     var starters = [
       ['600519', '贵州茅台'],
@@ -149,8 +153,9 @@ Object.assign(App, {
                 return '<button type="button" class="qa-chip" onclick="App._selectStock(\'' + s[0] + '\',\'' + s[1] + '\')">' + s[1] + ' <small style="opacity:.65;font-family:var(--mono);">' + s[0] + '</small></button>';
               }).join('') +
             '</div>' +
-          '</div>' +
+          '</div>' + flowsHtml +
         '</div>';
+      this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
       return;
     }
 
@@ -174,8 +179,87 @@ Object.assign(App, {
             '<a href="/futures" class="market-futures-jump">期货全品种极值 ↗</a>' +
           '</div>' +
         '</div>' +
-        watchHtml +
+        watchHtml + flowsHtml +
       '</div>';
+    this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
+  },
+
+  _readMarketSensor: async function(url) {
+    try {
+      var response = await this.api(url);
+      return response.ok ? await response.json() : null;
+    } catch (error) {
+      return null;
+    }
+  },
+
+  _scanMarketGlossary: function(root) {
+    if (window.PrismGlossary && typeof window.PrismGlossary.scan === 'function') {
+      window.PrismGlossary.scan(root);
+    }
+  },
+
+  _marketSensorSource: function(row) {
+    var url = publicSourceUrl(row.source_url);
+    var label = esc(row.source || '公开来源');
+    return url ? '<a href="' + escAttr(url) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>' : esc(row.source);
+  },
+
+  _loadMarketEtfFlows: async function(box) {
+    var body = box && box.querySelector('.market-etf-flows__body');
+    if (!body) return;
+    this._scanMarketGlossary(box);
+    var owner = this.user;
+    var read = this._marketEtfFlowsRead;
+    if (!read || read.owner !== owner || Date.now() >= read.expires) {
+      read = {owner: owner, expires: Date.now() + 60000, result: this._readMarketSensor('/api/market/etf-flows?limit=8&bg=1')};
+      this._marketEtfFlowsRead = read;
+    }
+    var data = await read.result;
+    if (box.isConnected === false || this._currentTicker || this.user !== owner) return;
+    var latest = new Map();
+    var observations = data && Array.isArray(data.items) ? data.items : [];
+    var signals = data && Array.isArray(data.summary_signals) ? data.summary_signals : [];
+    var gaps = new Set(data && Array.isArray(data.unavailable_symbols) ? data.unavailable_symbols : []);
+    observations.concat(signals).forEach(function(row) {
+      if (!row || typeof row.symbol !== 'string' || !/^\d{6}$/.test(row.symbol) || row.flow_status === 'unavailable') return;
+      if (!latest.has(row.symbol) || row.date >= latest.get(row.symbol).date) latest.set(row.symbol, row);
+    });
+    if (!latest.size) {
+      body.innerHTML = '<p class="market-sensor-note">ETF 份额或净值披露暂不可用</p>';
+      return;
+    }
+    var rows = Array.from(latest.values());
+    rows.sort(function(left, right) {
+      return Number(right.divergence_code === 'bullish_share_divergence') - Number(left.divergence_code === 'bullish_share_divergence');
+    });
+    body.innerHTML = '<ul class="market-etf-flows__grid">' + rows.map(function(row) {
+      var amount = row.net_creation_cny;
+      var amountClass = Number.isFinite(amount) && amount !== 0 ? (amount > 0 ? 'market-etf-flows__inflow' : 'market-etf-flows__outflow') : '';
+      var amountText = Number.isFinite(amount) ? (amount > 0 ? '+' : '') + (amount / 1e8).toFixed(2) + '亿' : '金额暂不可用';
+      var incomplete = gaps.has(row.symbol);
+      var lag = row.flow_status === 'update_lag';
+      var oneDayLag = Date.parse(row.latest_quote_date) - Date.parse(row.date) === 86400000;
+      var status = row.flow_status === 'zero_change' ? '份额持平' : amountText;
+      if (lag) status = oneDayLag ? '披露T-1滞后' : '披露滞后';
+      if (incomplete) status = '最新披露暂不完整';
+      var nav = Number.isFinite(row.nav_per_share) ? '单位净值 ' + row.nav_per_share.toFixed(4) : '单位净值暂不可用';
+      var timing = esc(row.date) + (lag && row.latest_quote_date ? ' · 行情 ' + esc(row.latest_quote_date) : '') + ((lag || incomplete) && Number.isFinite(amount) ? ' · ' + amountText : '');
+      var divergence = !incomplete && row.divergence_code === 'bullish_share_divergence' ? row.divergence_tag : '';
+      return '<li><button type="button" class="market-etf-flows__quote" data-flow-symbol="' + row.symbol + '">' +
+        '<span class="market-etf-flows__line"><strong>' + esc(row.name || row.symbol) + '</strong><small>' + row.symbol + '</small></span>' +
+        '<span class="market-etf-flows__line"><b class="' + (lag || incomplete ? '' : amountClass) + '">' + status + '</b><small>' + nav + '</small></span>' +
+        '<span class="market-etf-flows__date">' + timing + '</span>' +
+        (divergence ? '<span class="market-etf-flows__signal">' + esc(divergence) + '</span>' : '') + '</button></li>';
+    }).join('') + '</ul>' + (gaps.size ? '<p class="market-sensor-note">' + gaps.size + ' 只 ETF 暂缺份额或净值披露</p>' : '');
+    var self = this;
+    body.querySelectorAll('[data-flow-symbol]').forEach(function(button) {
+      button.addEventListener('click', function() {
+        var symbol = button.getAttribute('data-flow-symbol');
+        self._selectStock(symbol, latest.get(symbol).name);
+      });
+    });
+    this._scanMarketGlossary(box);
   },
 
   _ensureIndustryOverview: async function() {
@@ -501,6 +585,10 @@ Object.assign(App, {
       '<div class="market-detail-layout"><div class="market-detail-primary">' +
         '<div class="market-quote-card"><div class="market-loading-state">加载 ' + esc(ticker) + ' 行情中…</div></div>' +
         '<div class="market-fundamentals market-fund-strip"></div>' +
+        '<section id="marketRiskCalendar" class="market-risk-calendar" aria-labelledby="marketRiskCalendarTitle">' +
+          '<div class="market-risk-calendar__head"><h4 id="marketRiskCalendarTitle">防雷日历</h4>' +
+          '<span>财报预约 · <span tabindex="0">限售解禁</span> · 分红除权</span></div>' +
+          '<div class="market-risk-calendar__body" aria-live="polite"><p class="market-sensor-note">披露同步中…</p></div></section>' +
         '<div class="market-kline-wrap"></div>' +
       '</div><aside class="market-detail-aside">' +
         '<div class="market-aside-tabs" role="tablist">' +
@@ -510,6 +598,7 @@ Object.assign(App, {
         '<div class="market-chain-anchor' + (curAside !== 'chain' ? ' aside-tab-hidden' : '') + '" id="marketChainAnchor"><h4>产业链与商品锚</h4><div class="market-fund-unavailable">同步中…</div></div>' +
         '<div class="market-indicator-dock' + (curAside !== 'quant' ? ' aside-tab-hidden' : '') + '" id="marketIndicatorDock"></div>' +
       '</aside></div>';
+    this._loadMarketRiskCalendar(ticker, inner.querySelector('#marketRiskCalendar'), sequence);
     if (this._renderIndicatorDock) this._renderIndicatorDock();
     if (this._loadPrivateStockAnnotations) this._loadPrivateStockAnnotations(ticker);
     var r;
@@ -1080,19 +1169,53 @@ Object.assign(App, {
       window.addEventListener('resize', function() { if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} } });
     }
   },
+  _loadMarketRiskCalendar: async function(ticker, box, sequence) {
+    var body = box && box.querySelector('.market-risk-calendar__body');
+    if (!body) return;
+    this._scanMarketGlossary(box);
+    var code = this._normalizeTicker(ticker);
+    var data = /^\d{6}$/.test(code) ? await this._readMarketSensor('/api/market/calendar?symbols=' + code) : null;
+    if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker || box.isConnected === false) return;
+    var rows = data && Array.isArray(data.items) ? data.items : [];
+    if (!rows.length) {
+      var unavailable = !data || data.status === 'unavailable' || (Array.isArray(data.unavailable_symbols) && data.unavailable_symbols.includes(code));
+      body.innerHTML = '<p class="market-sensor-note">' + (unavailable ? '日历源暂不可用' : '近期窗口未见预约财报/解禁/除权披露') + '</p>';
+      return;
+    }
+    var self = this;
+    function renderEvents(events) {
+      return '<ul class="market-risk-calendar__list">' + events.map(function(row) {
+        var typeLabel = {earnings_disclosure: '财报预约', lockup_expiration: '限售解禁', dividend_ex_date: '除权除息'}[row.event_type] || '公开披露';
+        if (row.event_type === 'earnings_disclosure' && (row.status === 'revised' || row.revision_count > 0)) typeLabel = '预约改期';
+        var previous = row.previous_scheduled_date ? ' · 原定 ' + esc(row.previous_scheduled_date) : '';
+        var actual = row.actual_date ? ' · 实际披露 ' + esc(row.actual_date) : '';
+        var source = self._marketSensorSource(row);
+        return '<li><span class="market-risk-calendar__badge"' + (typeLabel === '限售解禁' ? ' tabindex="0"' : '') + '>' + typeLabel + '</span>' +
+          '<time>' + esc(row.scheduled_date) + '</time><span>' + esc(row.detail) + previous + actual + '</span>' +
+          (source ? '<span class="market-sensor-source">' + source + '</span>' : '') + '</li>';
+      }).join('') + '</ul>';
+    }
+    body.innerHTML = renderEvents(rows.slice(0, 3)) +
+      (rows.length > 3 ? '<details><summary>其余 ' + (rows.length - 3) + ' 项披露</summary>' + renderEvents(rows.slice(3)) + '</details>' : '') +
+      (data.status === 'partial' ? '<p class="market-sensor-note">部分日历源暂不可用</p>' : '');
+    this._scanMarketGlossary(box);
+  },
+
   _renderFundamentals: async function(ticker) {
     var sequence = this._marketSelectionSeq;
     var inner = document.getElementById('marketPanelInner');
     var wrap = inner ? inner.querySelector('.market-fundamentals') : null;
     if (!wrap) return;
-    wrap.innerHTML = '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">同步中…</span>';
-    var r;
-    try { r = await this.api('/api/fundamentals/' + encodeURIComponent(ticker)); }
-    catch (error) { r = {ok:false}; }
-    if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
-    if (!r.ok) { wrap.innerHTML = '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">估值数据暂不可用</span>'; return; }
-    var f = await r.json();
-    if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker) return;
+    wrap.innerHTML = '<div class="market-fund-core"><span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">同步中…</span></div>' +
+      '<div id="marketValuationPercentiles" class="market-valuation-percentiles" aria-live="polite"><span class="market-sensor-note">五年估值同步中…</span></div>';
+    var core = wrap.querySelector('.market-fund-core');
+    this._loadMarketValuationPercentiles(ticker, wrap.querySelector('#marketValuationPercentiles'), sequence);
+    var f = await this._readMarketSensor('/api/fundamentals/' + encodeURIComponent(ticker));
+    if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker || !core || wrap.isConnected === false) return;
+    if (!f) {
+      core.innerHTML = '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">估值数据暂不可用</span>';
+      return;
+    }
     function chip(label, val, suffix) {
       var v = (val == null || val === '') ? '—' : esc(Number(val).toFixed(2) + (suffix || ''));
       return '<span class="mfs-item"><i>' + label + '</i><b>' + v + '</b></span>';
@@ -1101,9 +1224,54 @@ Object.assign(App, {
     var hasAny = (f.pe_ttm != null || f.pb != null || f.pe_static != null || f.ps_ttm != null || mcapYi != null);
     var fourthChip = f.ps_ttm != null ? chip('PS(TTM)', f.ps_ttm) : chip('总市值', mcapYi, '亿');
     var srcTip = '来源: ' + (f.source || '—') + ' · 期间: ' + (f.reporting_period || '未知') + ' · 币种: ' + (f.currency || 'CNY') + ' · 口径: ' + (f.accounting_scope || '未知');
-    wrap.innerHTML = hasAny
+    core.innerHTML = hasAny
       ? '<span class="mfs-kicker">核心估值</span><div class="mfs-items">' + chip('PE(TTM)', f.pe_ttm) + chip('PE(静)', f.pe_static) + chip('PB', f.pb) + fourthChip + '</div><span class="mfs-meta" title="' + escAttr(srcTip) + '">口径 · ' + esc(f.source || '—') + '</span>'
       : '<span class="mfs-kicker">核心估值</span><span class="market-fund-unavailable">估值数据暂不可用</span>';
+    this._scanMarketGlossary(wrap);
+  },
+
+  _loadMarketValuationPercentiles: async function(ticker, box, sequence) {
+    if (!box) return;
+    var code = this._normalizeTicker(ticker);
+    if (!/^\d{6}$/.test(code)) {
+      box.innerHTML = '<span class="market-sensor-note">五年估值分位覆盖 A 股与境内 ETF</span>';
+      return;
+    }
+    var data = await this._readMarketSensor('/api/valuation-percentiles/' + code);
+    if (sequence !== this._marketSelectionSeq || ticker !== this._currentTicker || box.isConnected === false) return;
+    var row = data && Array.isArray(data.items) && data.items.find(function(item) { return item && item.symbol === code; });
+    if (!row) {
+      box.innerHTML = '<span class="market-sensor-note">五年估值数据暂不可用</span>';
+      return;
+    }
+    function chip(label, text, term) {
+      return '<span class="market-valuation-percentiles__chip"><span tabindex="0" data-prism-tip-term="' + term + '">' + label + '</span> <b>' + text + '</b></span>';
+    }
+    var chips = [];
+    if (Number.isFinite(row.pe_pct_5y)) chips.push(chip('PE五年分位', row.pe_pct_5y.toFixed(1) + '%', '五年估值分位'));
+    if (Number.isFinite(row.pb_pct_5y)) chips.push(chip('PB五年分位', row.pb_pct_5y.toFixed(1) + '%', '五年估值分位'));
+    if (Number.isFinite(row.dividend_yield)) {
+      var yld = row.dividend_yield.toFixed(2) + '%';
+      if (Number.isFinite(row.dividend_yield_pct_5y)) yld += '（分位 ' + row.dividend_yield_pct_5y.toFixed(1) + '%）';
+      chips.push(chip('股息率', yld, '股息率TTM'));
+    }
+    var reasonLabels = {
+      negative_or_zero_pe_loss_making: '亏损股PE分位不适用',
+      insufficient_positive_pe_samples: '有效PE样本不足',
+      insufficient_history_samples: '历史样本不足5年口径',
+      etf_non_equity_underlying: '非权益ETF，股票估值口径不适用',
+      etf_constituent_valuation_unavailable: 'ETF成分估值未穿透'
+    };
+    var reasons = new Set([row.invalid_reason].concat(Object.values(row.metric_reasons || {})).map(function(reason) {
+      return Object.hasOwn(reasonLabels, reason) ? reasonLabels[reason] : '';
+    }).filter(Boolean));
+    if (!chips.length && !reasons.size) reasons.add('五年估值数据暂不可用');
+    if (row.stale) reasons.add('估值观测待更新');
+    var source = this._marketSensorSource(row);
+    box.innerHTML = chips.join('') +
+      (reasons.size ? '<span class="market-sensor-note">' + Array.from(reasons).join(' · ') + '</span>' : '') +
+      (source ? '<span class="market-sensor-source">' + esc(row.date) + ' ' + source + '</span>' : '');
+    this._scanMarketGlossary(box);
   },
   _renderDeepChainDom: function(cleanCode, stockTitle, deepData, loading) {
     var slot = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketDeepChainBox') : null;

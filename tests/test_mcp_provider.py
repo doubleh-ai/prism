@@ -44,6 +44,9 @@ TOOL_NAMES = {
     "ashare_quotes",
     "ashare_kline",
     "ashare_fundamentals",
+    "ashare_calendar",
+    "etf_share_flows",
+    "equity_valuation_percentiles",
     "futures_wind_vane",
     "futures_snapshot",
     "supply_chain_bridge",
@@ -61,6 +64,13 @@ def mcp_headers(monkeypatch):
     monkeypatch.delenv(internal_tokens.DIRECTORY_ENV, raising=False)
     monkeypatch.setenv("PRISM_MCP_READ_TOKEN", TOKEN)
     return {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def clean_tool_telemetry():
+    mcp_provider.reset_tool_telemetry_for_tests()
+    yield
+    mcp_provider.reset_tool_telemetry_for_tests()
 
 
 @pytest.fixture
@@ -373,6 +383,7 @@ async def test_fundamentals_preserve_order_nulls_and_partial_availability(client
         "net_profit": None,
         "market_cap": 1_500_000,
         "reporting_period": "2026-09-30",
+        "unavailable_fields": ["pe_static", "ps_ttm", "roe", "net_profit"],
         "currency": "CNY",
         "source": "fixture",
         "source_url": source_url,
@@ -742,7 +753,10 @@ async def test_global_macro_parity_for_domestic_symbol_preserves_linkage(client,
     assert "token=synthetic" not in json.dumps(data)
 
 
-@pytest.mark.parametrize(("series_key", "limit"), [("observations", 600), ("points", 5), ("rows", 5)])
+@pytest.mark.parametrize(
+    ("series_key", "limit"),
+    [("observations", 600), ("points", 5), ("rows", 5), ("aligned_basis", 5), ("missing_dates", 5)],
+)
 async def test_futures_spot_history_returns_latest_bounded_observations(
     client, mcp_headers, monkeypatch, series_key, limit
 ):
@@ -805,6 +819,18 @@ async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_heade
         "deployed_revision": revision,
         "diagnostics_24h_errors": 1,
         "timestamp": probe["timestamp"],
+        "tools": [
+            {
+                "name": name,
+                "status": "idle",
+                "calls": 0,
+                "last_success_at": None,
+                "avg_latency_ms": None,
+                "last_latency_ms": None,
+                "error_code": None,
+            }
+            for name in mcp_provider._TOOLS
+        ],
     }
     assert isinstance(probe["timestamp"], int) and now <= probe["timestamp"] <= int(time.time())
 

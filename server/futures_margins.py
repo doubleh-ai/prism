@@ -1,4 +1,4 @@
-"""Deterministic cross-commodity industrial margins and price ratios across the 46-product universe.
+"""Deterministic cross-commodity industrial margins and price ratios.
 
 Every formula combines validated daily closes on the exact same trading date (`data_as_of` inner join).
 If any leg is missing or carries a different observation date, the margin explicitly degrades to
@@ -104,6 +104,18 @@ def _px_ta_margin(p: dict[str, float]) -> float:
 
 def _tl_ts_spread(p: dict[str, float]) -> float:
     return p["TL"] - p["TS"]
+
+
+def _ta_pf_spread(p: dict[str, float]) -> float:
+    return p["PF"] - p["TA"]
+
+
+def _sa_fg_spread(p: dict[str, float]) -> float:
+    return p["FG"] - p["SA"]
+
+
+def _corn_hog_ratio(p: dict[str, float]) -> float | None:
+    return p["LH"] / p["C"] if p["C"] > 0 else None
 
 
 SPECS: tuple[MarginSpec, ...] = (
@@ -293,6 +305,39 @@ SPECS: tuple[MarginSpec, ...] = (
         compute=_au_ag,
         interpretation_low="金银比偏低（白银工业与投机弹性显著强于黄金）",
         interpretation_high="金银比偏高（避险与央行购金逻辑主导，白银受工业预期拖累）",
+    ),
+    MarginSpec(
+        id="ta_pf_spread",
+        name="短纤—PTA盘面价差",
+        chain_id="polyester_aromatics",
+        unit="元/吨",
+        legs=("PF", "TA"),
+        formula_label="PF − TA",
+        compute=_ta_pf_spread,
+        interpretation_low="短纤相对PTA偏弱，对照乙二醇、短纤库存与织造订单",
+        interpretation_high="短纤相对PTA偏强，对照开工、终端提价与库存变化",
+    ),
+    MarginSpec(
+        id="sa_fg_spread",
+        name="玻璃—纯碱盘面价差",
+        chain_id="glass_building_materials",
+        unit="元/吨",
+        legs=("FG", "SA"),
+        formula_label="FG − SA",
+        compute=_sa_fg_spread,
+        interpretation_low="玻璃相对纯碱偏弱，对照产销、库存和天然碱供给",
+        interpretation_high="玻璃相对纯碱偏强，对照竣工采购与玻璃生产节奏",
+    ),
+    MarginSpec(
+        id="corn_hog_ratio",
+        name="盘面猪粮比",
+        chain_id="agri_livestock_sideline",
+        unit="倍",
+        legs=("LH", "C"),
+        formula_label="LH / C",
+        compute=_corn_hog_ratio,
+        interpretation_low="生猪相对玉米偏弱，对照豆粕成本与养殖端出栏节奏",
+        interpretation_high="生猪相对玉米偏强，对照补栏、冻品库存与终端消费",
     ),
 )
 

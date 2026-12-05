@@ -1,5 +1,4 @@
-"""FastAPI routes for market data — /api/quote, /api/quote/kline,
-/api/fundamentals, /api/search, /api/data-providers.
+"""Authenticated FastAPI routes for quotes, fundamentals and public market sensors.
 
 Every endpoint requires a session before any provider call. The endpoints
 are GET-only, so no CSRF header is required.
@@ -8,14 +7,18 @@ are GET-only, so no CSRF header is required.
 import asyncio
 import logging
 import re
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import require_auth
+from ..source_urls import source_display_payload
 from .factory import get_chain
 from .models import PriceAdjustment, SearchHit
 from .provider import NoProviderAvailable, ProviderNotFound
+from .sensor_args import AShareCalendarArgs, AShareCode, CalendarDate, EquityValuationArgs, EtfShareFlowArgs
 
 log = logging.getLogger("stock-app")
 
@@ -135,6 +138,76 @@ async def api_fundamentals(ticker: str, request: Request):
     except ProviderNotFound:
         raise HTTPException(404, "ticker not found")
     return fund.model_dump()
+
+
+_CsvCodes = Annotated[str, Field(pattern=r"^[0-9]{6}(,[0-9]{6}){0,29}$", max_length=209)]
+
+
+class _ValuationDateQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    as_of: CalendarDate | None = None
+
+
+class _ValuationBatchQuery(_ValuationDateQuery):
+    symbols: _CsvCodes
+
+
+class _CalendarQuery(_ValuationBatchQuery):
+    start_date: CalendarDate | None = None
+    end_date: CalendarDate | None = None
+
+
+class _EtfFlowQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    symbols: _CsvCodes | None = None
+    start_date: CalendarDate | None = None
+    end_date: CalendarDate | None = None
+    limit: int = Field(default=30, ge=1, le=250)
+    bg: Literal["1", "true"] | None = Field(default=None, exclude=True)
+
+
+async def _read_sensor(read, contract, query, ticker=None):
+    values = query.model_dump()
+    symbols = values.pop("symbols", None)
+    values["symbols"] = [ticker] if ticker is not None else symbols.split(",") if symbols else None
+    try:
+        arguments = contract.model_validate(values)
+        result = await read(**arguments.model_dump())
+    except ValueError:
+        raise HTTPException(422, "市场数据参数无效") from None
+    return source_display_payload(result)
+
+
+@router.get("/market/calendar")
+async def api_ashare_calendar(query: Annotated[_CalendarQuery, Query()]):
+    from ..ashare_calendar import fetch_ashare_calendar
+
+    return await _read_sensor(fetch_ashare_calendar, AShareCalendarArgs, query)
+
+
+@router.get("/market/etf-flows")
+async def api_etf_share_flows(query: Annotated[_EtfFlowQuery, Query()]):
+    from ..etf_flows import fetch_etf_share_flows
+
+    return await _read_sensor(fetch_etf_share_flows, EtfShareFlowArgs, query)
+
+
+@router.get("/valuation-percentiles")
+async def api_valuation_percentiles(query: Annotated[_ValuationBatchQuery, Query()]):
+    from .valuation_percentiles import fetch_equity_valuation_percentiles
+
+    return await _read_sensor(fetch_equity_valuation_percentiles, EquityValuationArgs, query)
+
+
+@router.get("/valuation-percentiles/{ticker}")
+async def api_single_valuation_percentiles(
+    ticker: AShareCode, query: Annotated[_ValuationDateQuery, Query()]
+):
+    from .valuation_percentiles import fetch_equity_valuation_percentiles
+
+    return await _read_sensor(fetch_equity_valuation_percentiles, EquityValuationArgs, query, ticker)
 
 
 @router.get("/search")

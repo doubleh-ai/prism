@@ -27,6 +27,8 @@ from .analysis_engine import ANALYSIS_EXECUTION_NOTICE, require_analysis_executi
 from .auth import require_auth
 from .config import CAPABILITY_TOKEN_TTL
 from .database import check_rate_limit, get_db
+from .market.sensor_args import AShareCalendarArgs, EquityValuationArgs, EtfShareFlowArgs
+from .source_urls import source_display_payload
 from .work_lifecycle import Lease, LifecycleError, current_lease, get_manager
 
 router = APIRouter(prefix="/api")
@@ -491,7 +493,7 @@ class Capability:
     id: str
     label: str
     description: str
-    schema: type[Arguments]
+    schema: type[BaseModel]
     source_kind: str
     view: str
     read_only: bool = True
@@ -552,6 +554,30 @@ _TOOLS = (
         "查询基本面",
         "查询可用财务指标；空值代表未知。",
         QuoteArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "ashare_calendar",
+        "A 股防雷日历",
+        "读取财报预约及改期、限售解禁、除权除息披露。传入 as_of 按当时已知公告重建日历。",
+        AShareCalendarArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "etf_share_flows",
+        "ETF 份额净申赎",
+        "读取已披露份额、单位净值和净申赎金额，区分份额持平、披露滞后和缺数，并列出份额背离。",
+        EtfShareFlowArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "equity_valuation_percentiles",
+        "股票及 ETF 五年估值分位",
+        "读取 PE(TTM)、PB 和过去十二个月股息率的五年历史分位，可指定 as_of，附样本及不可用原因。",
+        EquityValuationArgs,
         "platform_market",
         "market",
     ),
@@ -1042,7 +1068,7 @@ def list_calls(
     return [_public_call(row) for row in reversed(rows)]
 
 
-async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dict, str]:
+async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dict, str]:
     """Dispatch only explicitly named application functions, in this server process."""
     if name == "analysis_start":
         require_analysis_execution()
@@ -1205,6 +1231,21 @@ async def _execute(name: str, args: Arguments, context: dict) -> tuple[dict, dic
         else:
             summary = "该品种或区间没有可用的生意社现货历史价格，未估算、未补零"
         return value, target, summary
+    if name == "ashare_calendar":
+        from .ashare_calendar import fetch_ashare_calendar
+
+        value = source_display_payload(await fetch_ashare_calendar(**data))
+        return value, target, f"防雷日历返回 {len(value['items'])} 条已知披露"
+    if name == "etf_share_flows":
+        from .etf_flows import fetch_etf_share_flows
+
+        value = source_display_payload(await fetch_etf_share_flows(**data))
+        return value, target, f"ETF 份额申赎返回 {len(value['items'])} 条观测"
+    if name == "equity_valuation_percentiles":
+        from .market.valuation_percentiles import fetch_equity_valuation_percentiles
+
+        value = source_display_payload(await fetch_equity_valuation_percentiles(**data))
+        return value, target, f"已查询 {len(data['symbols'])} 个标的的五年估值分位"
     if name.startswith("market_"):
         from .market.factory import get_chain
 

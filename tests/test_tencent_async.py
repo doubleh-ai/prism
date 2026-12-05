@@ -185,6 +185,8 @@ async def test_tencent_fundamentals_parses_live_valuation_fields(network):
     assert fund.market_cap == pytest.approx(8878.25 * 1e8)
     assert fund.currency == "CNY"
     assert fund.source == "tencent"
+    assert fund.reporting_period is None
+    assert fund.accounting_scope == "腾讯实时行情估值快照"
 
 
 async def test_tencent_fundamentals_unavailable_when_valuation_fields_blank(network):

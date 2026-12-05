@@ -37,6 +37,14 @@ from .market.clock import MARKET_TZ
 from .market.factory import get_chain
 from .market.models import KLine, PriceAdjustment, describe_kline
 from .market.provider import NoProviderAvailable, ProviderError
+from .market.sensor_args import (
+    AShareCalendarArgs,
+    AShareCode,
+    CalendarDate,
+    EquityValuationArgs,
+    EtfShareFlowArgs,
+    ashare_code,
+)
 from .private_agent import _has_table, _jload
 from .release import APP_VERSION, _read_deployed_revision
 from .request_validation import ClosedModel, read_model_body
@@ -81,25 +89,14 @@ def _authorize(request: Request) -> None:
 router = APIRouter(prefix="/api/internal/mcp", dependencies=[Depends(_authorize)])
 
 
-def _ashare_code(symbol: str) -> str:
-    return market_thermometer.classify_ashare_instrument(symbol)["symbol"]
-
-
 def _quote_code(symbol: str) -> str:
     lowered = symbol.lower()
     if lowered in market_thermometer.INDEXES:
         return lowered
-    return _ashare_code(lowered)
+    return ashare_code(lowered)
 
 
-def _calendar_date(value: str) -> str:
-    date.fromisoformat(value)
-    return value
-
-
-AShareCode = Annotated[str, Field(pattern=r"^[0-9]{6}$"), AfterValidator(_ashare_code)]
 QuoteCode = Annotated[str, Field(pattern=r"^(?:sh|sz|bj)?[0-9]{6}$"), AfterValidator(_quote_code)]
-CalendarDate = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_calendar_date)]
 
 
 class ObservationArgs(ClosedModel):
@@ -218,13 +215,11 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
     async def read(code: str) -> dict | None:
         async with slots:
             try:
-                fund, _ = await chain.get_fundamentals(code)
+                fund, chain_stale = await chain.get_fundamentals(code)
             except (NoProviderAvailable, ProviderError):
                 return None
-        return {
-            "symbol": code,
-            "status": "available",
-            "name": fund.name,
+        period = (fund.reporting_period or "").strip()
+        fields = {
             "pe_ttm": fund.pe_ttm,
             "pe_static": fund.pe_static,
             "pb": fund.pb,
@@ -233,11 +228,18 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "revenue": fund.revenue,
             "net_profit": fund.net_profit,
             "market_cap": fund.market_cap,
-            "reporting_period": fund.reporting_period,
+            "reporting_period": period if period and period != "实时滚动估值" else None,
+        }
+        return {
+            "symbol": code,
+            "status": "available",
+            "name": fund.name,
+            **fields,
+            "unavailable_fields": [name for name, value in fields.items() if value is None],
             "currency": fund.currency,
             "source": fund.source,
             "source_url": public_source_url(fund.original_source_url),
-            "stale": fund.stale,
+            "stale": bool(fund.stale or chain_stale),
             "data_timestamp": fund.data_timestamp or fund.timestamp,
         }
 
@@ -246,6 +248,24 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
         "items": [row for row in rows if row is not None],
         "unavailable_symbols": [code for code, row in zip(codes, rows, strict=True) if row is None],
     }
+
+
+async def ashare_calendar_read(**arguments) -> dict:
+    from .ashare_calendar import fetch_ashare_calendar
+
+    return await fetch_ashare_calendar(**arguments)
+
+
+async def etf_share_flows_read(**arguments) -> dict:
+    from .etf_flows import fetch_etf_share_flows
+
+    return await fetch_etf_share_flows(**arguments)
+
+
+async def equity_valuation_percentiles_read(**arguments) -> dict:
+    from .market.valuation_percentiles import fetch_equity_valuation_percentiles
+
+    return await fetch_equity_valuation_percentiles(**arguments)
 
 
 def _public_urls(value):
@@ -312,7 +332,7 @@ async def futures_spot_history_read(
 ) -> dict:
     series = await futures_spot_history.history(symbol, start_date, end_date)
     result = dict(series)
-    for key in ("observations", "points", "rows"):
+    for key in ("observations", "points", "rows", "aligned_basis", "missing_dates"):
         if isinstance(result.get(key), list):
             result[key] = result[key][-limit:]
     source = series.get("source") or {}
@@ -503,6 +523,7 @@ def _supply_chain_summaries(chains, symbols: list[str], overview: dict, live: di
 
 
 async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
+    from . import futures_ontology
     from .futures_equity_bridge import SUPPLY_CHAINS
 
     chains = [
@@ -513,6 +534,8 @@ async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = 
     ]
     if not chains:
         return {"status": "not_found", "chains": []}
+    if symbol and (product := futures_ontology.get(symbol)):
+        chains.sort(key=lambda chain: chain.id != product.chain_id)
 
     symbols = list(dict.fromkeys(eq.ticker for chain in chains for eq in chain.equities))
     manager = get_manager()
@@ -585,6 +608,98 @@ def circle_public_intel(limit: int) -> list[dict]:
     return items
 
 
+_RECOVERABLE_STATES = frozenset({"timeout", "error", "no_data", "degraded"})
+_SAFE_NO_DATA_CODES = frozenset(
+    {
+        "access_denied",
+        "challenge_unsolved",
+        "contract_not_supported",
+        "http_error",
+        "invalid_range",
+        "invalid_source_data",
+        "network_error",
+        "no_data",
+        "not_found",
+        "product_not_listed",
+        "range_before_source_history",
+        "range_too_large",
+        "report_not_found",
+        "source_timeout",
+        "symbol_not_covered",
+        "unavailable",
+        "unit_incompatible",
+        "unit_unverified",
+    }
+)
+
+
+@dataclass
+class _ToolTelemetry:
+    status: str = "idle"
+    calls: int = 0
+    last_success_at: int | None = None
+    total_latency_ms: float = 0.0
+    last_latency_ms: float | None = None
+    error_code: str | None = None
+
+    def snapshot(self, name: str) -> dict:
+        return {
+            "name": name,
+            "status": self.status,
+            "calls": self.calls,
+            "last_success_at": self.last_success_at,
+            "avg_latency_ms": round(self.total_latency_ms / self.calls, 3) if self.calls else None,
+            "last_latency_ms": self.last_latency_ms,
+            "error_code": self.error_code,
+        }
+
+
+_telemetry: dict[str, _ToolTelemetry] = {}
+_telemetry_lock = Lock()
+
+
+def reset_tool_telemetry_for_tests() -> None:
+    with _telemetry_lock:
+        _telemetry.clear()
+
+
+def _observe_result(data) -> tuple[str, str | None]:
+    if isinstance(data, dict):
+        status = data.get("status")
+        if status == "stale" or data.get("stale") is True:
+            return "degraded", "stale_data"
+        if status == "partial":
+            if data.get("cached") is True:
+                return "cache_hit", None
+            items = data.get("items")
+            if isinstance(items, list) and items:
+                return "healthy", None
+            return "no_data", "partial_unavailable"
+        if status in ("unavailable", "spot_history_unavailable", "not_found") or (
+            data.get("items") == [] and data.get("unavailable_symbols")
+        ):
+            code = data.get("error_code")
+            return "no_data", code if isinstance(code, str) and code in _SAFE_NO_DATA_CODES else "no_data"
+        if data.get("cached") is True:
+            return "cache_hit", None
+    return "healthy", None
+
+
+def _record_telemetry(name: str, started: float, status: str, error_code: str | None) -> None:
+    latency = (time.monotonic() - started) * 1000
+    with _telemetry_lock:
+        record = _telemetry.setdefault(name, _ToolTelemetry())
+        if status == "healthy" and record.status in _RECOVERABLE_STATES:
+            status = "recovered"
+        if status in {"healthy", "recovered", "cache_hit", "degraded"}:
+            record.last_success_at = int(time.time())
+        record.calls += 1
+        record.total_latency_ms += latency
+        record.last_latency_ms = round(latency, 3)
+        record.status = status
+        record.error_code = error_code
+
+
 def platform_health_probe() -> dict:
     now = int(time.time())
     with get_db() as db:
@@ -598,12 +713,15 @@ def platform_health_probe() -> dict:
             else 0
         )
     revision = _read_deployed_revision()
+    with _telemetry_lock:
+        tools = [_telemetry.get(name, _ToolTelemetry()).snapshot(name) for name in _TOOLS]
     return {
         "status": "ready",
         "version": APP_VERSION,
         "deployed_revision": revision if re.fullmatch(r"[0-9a-fA-F]{40}", revision) else "",
         "diagnostics_24h_errors": errors,
         "timestamp": now,
+        "tools": tools,
     }
 
 
@@ -637,6 +755,15 @@ _TOOLS = {
     ),
     "ashare_kline": Tool("读取 A 股及 ETF 的 OHLCV、复权方式和数据来源。", KlineArgs, ashare_kline),
     "ashare_fundamentals": Tool("批量读取 A 股估值及财务指标。", FundamentalsArgs, ashare_fundamentals),
+    "ashare_calendar": Tool(
+        "读取财报预约、限售解禁及除权除息披露。", AShareCalendarArgs, ashare_calendar_read
+    ),
+    "etf_share_flows": Tool(
+        "读取 ETF 份额净申赎、单位净值与背离信号。", EtfShareFlowArgs, etf_share_flows_read
+    ),
+    "equity_valuation_percentiles": Tool(
+        "读取 A 股与 ETF 的五年估值和股息率分位。", EquityValuationArgs, equity_valuation_percentiles_read
+    ),
     "futures_wind_vane": Tool("读取代表性期货行情和现货基差预览。", WindVaneArgs, futures_wind_vane),
     "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures.snapshot),
     "supply_chain_bridge": Tool("读取期股产业链、利润和联动预览。", SupplyChainArgs, supply_chain_bridge),
@@ -658,7 +785,9 @@ _TOOLS = {
         "读取尚未过期的圈内公开情报。", CircleArgs, partial(_read_database, circle_public_intel)
     ),
     "platform_health_probe": Tool(
-        "读取服务版本和过去 24 小时的错误摘要。", ClosedModel, partial(_read_database, platform_health_probe)
+        "读取服务版本、过去 24 小时错误数量和各只读工具的运行状态。",
+        ClosedModel,
+        partial(_read_database, platform_health_probe),
     ),
 }
 
@@ -713,6 +842,7 @@ async def _execute(call: ToolCall) -> dict:
         return _tool_error("invalid_arguments", "MCP 工具参数无效")
     if not _admit_call():
         return _tool_error("rate_limited", "MCP 工具请求过于频繁")
+    started = time.monotonic()
     try:
         async with asyncio.timeout(tool.timeout if tool.timeout is not None else _CALL_TIMEOUT):
             result = await tool.read(**arguments)
@@ -723,9 +853,13 @@ async def _execute(call: ToolCall) -> dict:
         )
         data = source_display_payload(safe_data)
     except TimeoutError:
+        _record_telemetry(call.name, started, "timeout", "timeout")
         return _tool_error("timeout", "MCP 工具调用超时")
     except Exception:
+        _record_telemetry(call.name, started, "error", "unavailable")
         return _tool_error("unavailable", "MCP 工具数据暂不可用")
+    status, error_code = _observe_result(data)
+    _record_telemetry(call.name, started, status, error_code)
     return {"ok": True, "tool": call.name, "data": data}
 
 
