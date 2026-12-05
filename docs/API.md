@@ -51,6 +51,46 @@ Authentication is via a session
 cookie (`token`) issued by `/api/login`. The cookie is `HttpOnly`
 and `Secure` when configured; `SameSite=strict` by default.
 
+## Standalone read-only MCP
+
+Configure a dedicated `PRISM_MCP_READ_TOKEN` of 32–512 printable non-space
+ASCII characters. In `PRISM_INTERNAL_TOKEN_DIRECTORY` mode the server reads
+the private `mcp-read-token` file. Clients send `Authorization: Bearer` with
+that credential. A chat session and `conv_id` are unnecessary.
+
+- `GET /api/internal/mcp/tools` lists the allowed tools and argument schemas.
+- `POST /api/internal/mcp/call` accepts `name`, optional `arguments` and
+  optional `request_id`. The response contains `ok` and either `tool` and
+  `data`, or `error` with `code` and `message`.
+- `POST /api/internal/mcp/rpc` accepts MCP JSON-RPC over HTTP. Initialize with
+  `2024-11-05`, `2025-03-26` or `2025-06-18`, then invoke `tools/list` and
+  `tools/call`.
+
+Tool calls time out after 30 seconds. `futures_spot_history` allows up to 50
+seconds for historical source reads. The bearer identity shares a limit of 120
+tool calls per minute per server process.
+
+For stdio clients, run `python -m server.capabilities_mcp` with
+`PRISM_CAPABILITY_URL` set to the loopback service URL, such as
+`http://127.0.0.1:8088`, and supply `PRISM_MCP_READ_TOKEN` in the bridge process
+environment. When `PRISM_CAPABILITY_TOKEN` is set, the bridge uses the existing
+conversation-scoped capability service.
+
+### Market research tools
+
+The catalog has 15 tools. `tools/list` provides the full input schemas and
+advertises every tool as read-only and non-destructive.
+
+| Tool | Arguments | Result |
+|---|---|---|
+| `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, adjustment, units, Shanghai observation date, and provider provenance with freshness. The provider chain can use another source or return stale cached observations. If no source can supply bars, `status` is `unavailable`. |
+| `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs and available tier, score, theme, echo count, window tag, direction, and tape verdict. Tier filtering and enrichment require the corresponding stored fields. |
+| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Available valuation and financial metrics, reporting period, currency, source, timestamp, and freshness in `items`. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. Missing metrics remain `null`. |
+| `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and futures `symbol`. Omit both for all chains. | Chain metadata, upstream and downstream futures, computed margins or previews, and linked equities with available quotes. `lead_lag.status` compares average futures and equity percentage changes from fresh observations. A gap of at least 1.5 percentage points signals `futures_leading` or `equity_leading`. A smaller gap is `aligned`. Missing inputs yield `awaiting_quotes`. No matching chain returns `not_found`. |
+| `dragon_tiger_overview` | `kind` (`ashare`, `futures`, `both`, default `both`), optional A-share `date` (`YYYY-MM-DD`), and `limit` (1–40 per list, default 15). | The requested `ashare` and/or `futures` sections include observation dates and public sources. `ashare` preserves disclosure summaries and flags for institutional buying and retail concentration. `futures` preserves member positioning changes. |
+| `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
+| `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Most recent observed spot prices within the requested range, with unit, availability, observation date, and public source URL. |
+
 ## Feedback (candidate)
 
 Private user feedback and administrator review, not an execution/deployment API.

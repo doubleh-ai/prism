@@ -14,8 +14,14 @@ HEADERS = {
     "review": "X-Prism-Review-Token",
     "progress": "X-Prism-Progress-Token",
     "worker": "X-Prism-Feedback-Token",
+    "mcp_read": "Authorization",
 }
 REVISION = "a" * 40
+
+
+def _identity_headers(role, value):
+    credential = f"Bearer {value}" if role == "mcp_read" else value
+    return {HEADERS[role]: credential, "X-Prism-Expected-Revision": REVISION}
 
 
 @pytest.fixture
@@ -154,22 +160,22 @@ def routes(credentials, monkeypatch):
         "review": "/api/internal/feedback-review/queue?batch_date=2026-11-03&limit=1",
         "progress": "/api/internal/feedback-progress/receipts/" + str(uuid4()),
         "worker": "/api/internal/feedback?limit=1",
+        "mcp_read": "/api/internal/mcp/tools",
     }
 
 
 @pytest.mark.parametrize("role", list(t.SLOTS))
 async def test_actual_role_routes_accept_only_their_own_private_file(client, credentials, routes, role):
-    headers = {HEADERS[role]: VALUES[role], "X-Prism-Expected-Revision": REVISION}
-    response = await client.get(routes[role], headers=headers)
+    response = await client.get(routes[role], headers=_identity_headers(role, VALUES[role]))
     assert response.status_code == (404 if role == "progress" else 200), response.text
     assert not any(value in response.text for value in VALUES.values())
     for other in t.SLOTS:
         if other == role:
             continue
-        wrong = await client.get(routes[role], headers={**headers, HEADERS[role]: VALUES[other]})
+        wrong = await client.get(routes[role], headers=_identity_headers(role, VALUES[other]))
         assert wrong.status_code == 401
     legacy = "legacy-" + role + "-" + "x" * 40
-    denied = await client.get(routes[role], headers={**headers, HEADERS[role]: legacy})
+    denied = await client.get(routes[role], headers=_identity_headers(role, legacy))
     assert denied.status_code == 401
 
 
@@ -180,10 +186,9 @@ async def test_shared_file_identity_cannot_gain_another_role(client, credentials
     path.chmod(0o600)
     path.write_bytes(VALUES[role].encode())
     path.chmod(0o400)
-    response = await client.get(
-        routes[role], headers={HEADERS[role]: VALUES[role], "X-Prism-Expected-Revision": REVISION}
-    )
-    assert response.status_code == 401
+    for duplicate in (role, other):
+        response = await client.get(routes[duplicate], headers=_identity_headers(duplicate, VALUES[role]))
+        assert response.status_code == 401
 
 
 async def test_file_rotation_while_reading_a_write_body_rejects_before_commit(

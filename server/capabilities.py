@@ -957,18 +957,18 @@ _SECRET_ASSIGNMENT = re.compile(
 _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)")
 
 
-def safe_result(value: Any, depth: int = 0) -> Any:
+def safe_result(value: Any, depth: int = 0, *, list_limit: int = 500) -> Any:
     """Bound output and remove credential-shaped fields; never serialize engine objects."""
     if depth > 8:
         return None
     if isinstance(value, dict):
         return {
-            str(k): safe_result(v, depth + 1)
+            str(k): safe_result(v, depth + 1, list_limit=list_limit)
             for k, v in list(value.items())[:100]
             if not _SECRET_KEYS.search(str(k)) and not str(k).startswith("_")
         }
     if isinstance(value, (list, tuple)):
-        return [safe_result(v, depth + 1) for v in value[:500]]
+        return [safe_result(v, depth + 1, list_limit=list_limit) for v in value[:list_limit]]
     if isinstance(value, str):
         value = _PRIVATE_KEY.sub("[redacted]", value)
         value = _URL_AUTH.sub(r"\1[redacted]@", value)

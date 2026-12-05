@@ -424,7 +424,31 @@ def _pick_tile_signal(
     return (None, None)
 
 
-def universe():
+def _basis_preview(symbol, observed, today):
+    basis = (observed or {}).get("basis") or {}
+    if basis.get("status") != "collected":
+        signals = _overview_fund_signals.get(symbol, {})
+        rate = signals.get("basis_rate_pct")
+        if rate is None:
+            return {"status": "unavailable"}
+        basis = {
+            "status": "collected",
+            "data_as_of": _overview_basis_dates.get(symbol),
+            "source": signals.get("basis_source"),
+            "values": {"basis_rate_pct": rate},
+        }
+    day = futures._evidence_day(basis.get("data_as_of"))
+    if day is None:
+        return {"status": "unavailable"}
+    age = (today - date.fromisoformat(day)).days
+    if age < 0:
+        return {"status": "unavailable"}
+    if age > FRESH_DAYS:
+        return {"status": "stale", "data_as_of": day, "source": basis.get("source")}
+    return basis
+
+
+def universe(*, include_basis: bool = False):
     now = _now()
     products = []
     histories = {symbol: futures.series_history(symbol) for symbol in UNIVERSE}
@@ -456,7 +480,10 @@ def universe():
                 "signal_tone": sig_tone,
                 "data_as_of": bars[-1]["date"],
             }
-        products.append({**prod, "dimensions": _dimensions(symbol, now, observed), "quote_preview": preview})
+        row = {**prod, "dimensions": _dimensions(symbol, now, observed), "quote_preview": preview}
+        if include_basis:
+            row["basis_preview"] = _basis_preview(symbol, observed, now.date())
+        products.append(row)
     return {
         "count": len(products),
         "dimensions": [{"key": key, "label": label} for key, label in DIMENSIONS.items()],
@@ -551,7 +578,14 @@ async def _refresh_overview():
                 inv_qty = _l1_number(w_row.get("quantity")) if w_row.get("status") == "collected" else None
                 inv_chg = _l1_number(w_row.get("change")) if w_row.get("status") == "collected" else None
                 if b_rate is not None or inv_chg is not None:
-                    sig_map[symbol] = {"basis_rate_pct": b_rate, "inv_qty": inv_qty, "inv_chg": inv_chg}
+                    sig_map[symbol] = {
+                        "basis_rate_pct": b_rate,
+                        "basis_source": futures_panel._source(
+                            {"name": b_row.get("source_name"), "url": b_row.get("source_url")}
+                        ),
+                        "inv_qty": inv_qty,
+                        "inv_chg": inv_chg,
+                    }
             _overview_basis_dates = {
                 sym: str(row["data_as_of"])
                 for sym, row in basis_map.items()

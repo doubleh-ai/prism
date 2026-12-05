@@ -1,0 +1,864 @@
+"""Bearer-authenticated MCP access to Prism's standalone read-only sensors."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import math
+import re
+import sqlite3
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import date, datetime
+from functools import partial
+from threading import Lock
+from typing import Annotated, Literal, Self
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import AfterValidator, Field, ValidationError, model_validator
+
+from . import (
+    config,
+    dragon_tiger,
+    futures,
+    futures_global,
+    futures_spot_history,
+    futures_workspace,
+    market_thermometer,
+)
+from .capabilities import FuturesSymbol, safe_result
+from .database import get_db
+from .internal_tokens import load_tokens
+from .market.clock import MARKET_TZ
+from .market.factory import get_chain
+from .market.models import KLine, PriceAdjustment, describe_kline
+from .market.provider import NoProviderAvailable, ProviderError
+from .private_agent import _has_table, _jload
+from .release import APP_VERSION, _read_deployed_revision
+from .request_validation import ClosedModel, read_model_body
+from .source_urls import public_source_url, source_display_payload
+from .work_adapters import async_work
+from .work_lifecycle import get_manager
+
+_HEADERS = {"Cache-Control": "no-store", "Vary": "Authorization"}
+_PRISM_MCP_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
+_LATEST_PROTOCOL_VERSION = "2025-06-18"
+_CALL_TIMEOUT = 30
+_MAX_RPC_BODY = 32768
+_CALLS_PER_MINUTE = 120
+_SPOT_HISTORY_MAX = 600
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_recent_calls: deque[float] = deque()
+_rate_lock = Lock()
+
+
+def _authorize(request: Request) -> None:
+    expected = load_tokens()["mcp_read"]
+    values = request.headers.getlist("authorization")
+    scheme, _, token = values[0].partition(" ") if len(values) == 1 else ("", "", "")
+    if (
+        not expected
+        or scheme.lower() != "bearer"
+        or not 32 <= len(token) <= 512
+        or not hmac.compare_digest(token.encode(), expected.encode())
+    ):
+        raise HTTPException(401, "MCP 授权不可用", headers={**_HEADERS, "WWW-Authenticate": "Bearer"})
+
+    origins = request.headers.getlist("origin")
+    if origins:
+        allowed = {origin.rstrip("/") for origin in config.ALLOWED_ORIGINS}
+        url = request.url
+        if url.hostname in {"localhost", "127.0.0.1", "::1"}:
+            allowed.add(f"{url.scheme}://{url.netloc}")
+        if len(origins) != 1 or origins[0] not in allowed:
+            raise HTTPException(403, "MCP 来源不可用", headers=_HEADERS)
+
+
+router = APIRouter(prefix="/api/internal/mcp", dependencies=[Depends(_authorize)])
+
+
+def _ashare_code(symbol: str) -> str:
+    return market_thermometer.classify_ashare_instrument(symbol)["symbol"]
+
+
+def _quote_code(symbol: str) -> str:
+    lowered = symbol.lower()
+    if lowered in market_thermometer.INDEXES:
+        return lowered
+    return _ashare_code(lowered)
+
+
+def _calendar_date(value: str) -> str:
+    date.fromisoformat(value)
+    return value
+
+
+AShareCode = Annotated[str, Field(pattern=r"^[0-9]{6}$"), AfterValidator(_ashare_code)]
+QuoteCode = Annotated[str, Field(pattern=r"^(?:sh|sz|bj)?[0-9]{6}$"), AfterValidator(_quote_code)]
+CalendarDate = Annotated[str, Field(pattern=r"^\d{4}-\d{2}-\d{2}$"), AfterValidator(_calendar_date)]
+
+
+class ObservationArgs(ClosedModel):
+    symbols: list[AShareCode] = Field(min_length=1, max_length=30)
+
+
+class QuoteArgs(ClosedModel):
+    symbols: list[QuoteCode] = Field(min_length=1, max_length=50)
+
+
+class KlineArgs(ClosedModel):
+    symbol: QuoteCode
+    period: Literal["daily", "weekly", "monthly"] = "daily"
+    limit: int = Field(default=60, ge=5, le=500)
+    adjustment: PriceAdjustment = "none"
+
+
+class FundamentalsArgs(ClosedModel):
+    symbols: list[AShareCode] = Field(min_length=1, max_length=20)
+
+
+class DragonTigerArgs(ClosedModel):
+    kind: Literal["ashare", "futures", "both"] = "both"
+    date: CalendarDate | None = None
+    limit: int = Field(default=15, ge=1, le=40)
+
+
+class GlobalMacroArgs(ClosedModel):
+    symbol: FuturesSymbol | None = None
+
+
+class SpotHistoryMcpArgs(ClosedModel):
+    symbol: FuturesSymbol
+    start_date: CalendarDate | None = None
+    end_date: CalendarDate | None = None
+    limit: int = Field(default=260, ge=5, le=_SPOT_HISTORY_MAX)
+
+    @model_validator(mode="after")
+    def chronological_range(self) -> Self:
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must not follow end_date")
+        return self
+
+
+class WindVaneArgs(ClosedModel):
+    limit: int = Field(default=12, ge=1, le=96)
+
+
+class SnapshotArgs(ClosedModel):
+    symbol: FuturesSymbol
+
+
+class SupplyChainArgs(ClosedModel):
+    chain_id: str | None = Field(default=None, max_length=32)
+    symbol: FuturesSymbol | None = None
+
+
+class RadarArgs(ClosedModel):
+    limit: int = Field(default=25, ge=1, le=50)
+    min_tier: Literal["T0", "T1", "T2"] | None = None
+
+
+class CircleArgs(ClosedModel):
+    limit: int = Field(default=20, ge=1, le=50)
+
+
+class ToolCall(ClosedModel):
+    name: str = Field(min_length=1, max_length=128)
+    arguments: dict = Field(default_factory=dict)
+
+
+class CallRequest(ToolCall):
+    request_id: str = Field(default="", max_length=128)
+
+
+def _valid_bar(bar: KLine) -> bool:
+    return (
+        all(math.isfinite(value) for value in (bar.low, bar.open, bar.close, bar.high, bar.volume))
+        and 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+        and bar.volume >= 0
+    )
+
+
+async def ashare_kline(symbol: str, period: str, limit: int, adjustment: PriceAdjustment = "none") -> dict:
+    provider_period = {"daily": "1d", "weekly": "1w", "monthly": "1m"}[period]
+    try:
+        raw, stale = await get_chain().get_kline(
+            symbol, period=provider_period, limit=limit, adjustment=adjustment
+        )
+    except NoProviderAvailable:
+        raw, stale = [], False
+    bars = sorted((bar for bar in raw if _valid_bar(bar)), key=lambda bar: bar.timestamp)[-limit:]
+    provenance = describe_kline(bars, stale=stale)
+    timestamp = provenance["data_timestamp"]
+    data_as_of = datetime.fromtimestamp(timestamp, MARKET_TZ).date().isoformat() if timestamp else None
+    return _public_urls(
+        {
+            "status": "available" if bars else "unavailable",
+            "symbol": symbol,
+            "period": period,
+            "adjustment": adjustment,
+            "data_as_of": data_as_of,
+            "timezone": "Asia/Shanghai",
+            "units": {"price": "CNY", "volume": "shares", "turnover": "CNY"},
+            "bars": [bar.model_dump(mode="json") for bar in bars],
+            "provenance": provenance,
+        }
+    )
+
+
+async def ashare_fundamentals(symbols: list[str]) -> dict:
+    chain = get_chain()
+    slots = asyncio.Semaphore(6)
+    codes = list(dict.fromkeys(symbols))
+
+    async def read(code: str) -> dict | None:
+        async with slots:
+            try:
+                fund, _ = await chain.get_fundamentals(code)
+            except (NoProviderAvailable, ProviderError):
+                return None
+        return {
+            "symbol": code,
+            "status": "available",
+            "name": fund.name,
+            "pe_ttm": fund.pe_ttm,
+            "pe_static": fund.pe_static,
+            "pb": fund.pb,
+            "ps_ttm": fund.ps_ttm,
+            "roe": fund.roe,
+            "revenue": fund.revenue,
+            "net_profit": fund.net_profit,
+            "market_cap": fund.market_cap,
+            "reporting_period": fund.reporting_period,
+            "currency": fund.currency,
+            "source": fund.source,
+            "source_url": public_source_url(fund.original_source_url),
+            "stale": fund.stale,
+            "data_timestamp": fund.data_timestamp or fund.timestamp,
+        }
+
+    rows = await asyncio.gather(*(read(code) for code in codes))
+    return {
+        "items": [row for row in rows if row is not None],
+        "unavailable_symbols": [code for code, row in zip(codes, rows, strict=True) if row is None],
+    }
+
+
+def _public_urls(value):
+    if isinstance(value, dict):
+        return {
+            key: public_source_url(item) if key == "url" or key.endswith("_url") else _public_urls(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_public_urls(item) for item in value]
+    return value
+
+
+async def dragon_tiger_overview(kind: str, date: str | None, limit: int) -> dict:
+    tasks = {}
+    async with asyncio.TaskGroup() as group:
+        if kind in {"ashare", "both"}:
+            tasks["ashare"] = group.create_task(dragon_tiger.fetch_ashare_lhb(date))
+        if kind in {"futures", "both"}:
+            tasks["futures"] = group.create_task(dragon_tiger.fetch_futures_lhb())
+    result = {}
+    for key, task in tasks.items():
+        section = task.result()
+        result[key] = {**section, "items": section.get("items", [])[:limit]}
+    return _public_urls(result)
+
+
+async def global_macro_parity(symbol: str | None) -> dict:
+    if symbol is not None:
+        return _public_urls(await futures_global.read_global_linkage(symbol))
+
+    quotes, usdcnh = await futures_global.refresh_global_quotes()
+    items = []
+    for code, spec in futures_global.GLOBAL_BENCHMARKS.items():
+        quote = quotes.get(code, {})
+        items.append(
+            {
+                "code": code,
+                "name": spec.name,
+                "exchange": spec.exchange,
+                "quote_unit": spec.quote_unit,
+                "domestic_symbols": list(spec.domestic_symbols),
+                "role_note": spec.role_note,
+                "status": "collected" if quote.get("price") is not None else "unavailable",
+                "price": quote.get("price"),
+                "change_pct": quote.get("change_pct"),
+                "data_as_of": quote.get("data_as_of"),
+                "source": quote.get("source"),
+            }
+        )
+    return _public_urls(
+        {
+            "status": "collected" if quotes else "unavailable",
+            "items": items,
+            "usdcnh": usdcnh,
+            "cross_spreads": futures_global.cross_market_spreads(quotes),
+        }
+    )
+
+
+@async_work("market")
+async def futures_spot_history_read(
+    symbol: str, start_date: str | None, end_date: str | None, limit: int
+) -> dict:
+    series = await futures_spot_history.history(symbol, start_date, end_date)
+    result = dict(series)
+    for key in ("observations", "points", "rows"):
+        if isinstance(result.get(key), list):
+            result[key] = result[key][-limit:]
+    source = series.get("source") or {}
+    result["data_as_of"] = series.get("data_as_of") or series.get("last_date")
+    result["source_url"] = series.get("source_url") or (
+        source.get("url") if isinstance(source, dict) else None
+    )
+    return _public_urls(result)
+
+
+async def futures_wind_vane(limit: int) -> list[dict]:
+    overview = await get_manager().run_blocking("market", futures_workspace.universe, include_basis=True)
+    linked = {row["symbol"]: row for row in overview["products"]}
+    return market_thermometer.extract_futures_wind_vane(linked, limit=limit)
+
+
+async def _supply_live_quotes(symbols: list[str]) -> dict:
+    try:
+        async with asyncio.timeout(1.5):
+            return await market_thermometer.fetch_autopilot_quotes(symbols)
+    except TimeoutError:
+        return {}
+
+
+def _supply_cached_quote(chain, symbol: str, now: datetime) -> dict:
+    retained = {}
+    for provider in chain.providers:
+        key = chain._cache_key("quote", provider.name, symbol)
+        try:
+            quote, _ = chain.cache.get(key)
+            expired = not quote
+            if expired and not retained:
+                quote, _ = chain.cache.get_stale(key)
+            if not isinstance(quote, dict) or not quote:
+                continue
+            timestamp = quote.get("data_timestamp")
+            if not timestamp and quote.get("timestamp_kind") == "trade":
+                timestamp = quote.get("timestamp")
+            observed = datetime.fromtimestamp(timestamp, MARKET_TZ) if type(timestamp) is int else None
+        except (sqlite3.Error, ValueError, OverflowError, OSError):
+            continue
+        price = futures_workspace._l1_number(quote.get("price"))
+        previous = futures_workspace._l1_number(quote.get("prev_close"))
+        status = "unavailable"
+        if observed is not None and price is not None and price > 0:
+            stale = expired or market_thermometer._quote_is_stale(timestamp, now)
+            status = "stale" if stale else "available"
+        item = {
+            **quote,
+            "status": status,
+            "data_timestamp": timestamp if observed is not None else None,
+            "data_as_of": observed.isoformat(timespec="seconds") if observed is not None else None,
+            "change_pct": (price / previous - 1) * 100
+            if price is not None and price > 0 and previous is not None and previous > 0
+            else None,
+        }
+        if status == "available":
+            return item
+        if not retained or retained["status"] == "unavailable":
+            retained = item
+    return retained
+
+
+def _supply_lead_lag(futures_quotes: list[dict], equities: list[dict]) -> dict:
+    def changes(quotes):
+        return [
+            quote["change_pct"]
+            for quote in quotes
+            if quote["status"] == "available" and quote["change_pct"] is not None
+        ]
+
+    futures_changes, equity_changes = changes(futures_quotes), changes(equities)
+    futures_avg = round(sum(futures_changes) / len(futures_changes), 2) if futures_changes else None
+    equity_avg = round(sum(equity_changes) / len(equity_changes), 2) if equity_changes else None
+    spread = (
+        round(futures_avg - equity_avg, 2) if futures_avg is not None and equity_avg is not None else None
+    )
+    if spread is None:
+        status, label = "awaiting_quotes", "等待期股行情"
+    elif spread >= 1.5:
+        status, label = "futures_leading", "期强股弱"
+    elif spread <= -1.5:
+        status, label = "equity_leading", "股强期弱"
+    else:
+        status, label = "aligned", "期股同频"
+    return {
+        "status": status,
+        "label": label,
+        "futures_avg_change_pct": futures_avg,
+        "equity_avg_change_pct": equity_avg,
+        "spread_pct_points": spread,
+        "futures_quote_count": len(futures_changes),
+        "equity_quote_count": len(equity_changes),
+        "futures_data_as_of": sorted(
+            {
+                quote["data_as_of"]
+                for quote in futures_quotes
+                if quote["status"] == "available" and quote["change_pct"] is not None and quote["data_as_of"]
+            }
+        ),
+    }
+
+
+def _supply_chain_summaries(chains, symbols: list[str], overview: dict, live: dict) -> list[dict]:
+    from . import futures_margins
+
+    market = None
+    now = datetime.now(MARKET_TZ)
+    today = now.date()
+
+    def equity_quote(code):
+        nonlocal market
+        quote = live.get(code) or {}
+        if not quote or quote.get("status") in {"stale", "unavailable"}:
+            if market is None:
+                market = get_chain()
+            cached = _supply_cached_quote(market, code, now)
+            if cached and (quote.get("status") != "stale" or cached["status"] == "available"):
+                quote = cached
+        return {
+            "status": quote.get("status", "available" if quote else "unavailable"),
+            "price": futures_workspace._l1_number(quote.get("price")),
+            "change_pct": futures_workspace._l1_number(quote.get("change_pct")),
+            "data_timestamp": quote.get("data_timestamp"),
+            "data_as_of": quote.get("data_as_of"),
+            "source": quote.get("source"),
+            "source_url": public_source_url(quote.get("source_url")),
+        }
+
+    equity_quotes = {code: equity_quote(code) for code in symbols}
+    previews = {}
+    for row in overview["products"]:
+        preview = row.get("quote_preview") or {}
+        day = futures._evidence_day(preview.get("data_as_of"))
+        age = (today - date.fromisoformat(day)).days if day else None
+        status = "unavailable"
+        if age is not None and age >= 0:
+            status = "stale" if age > futures_workspace.FRESH_DAYS else "available"
+        previews[row["symbol"]] = {
+            "status": status,
+            "price": futures_workspace._l1_number(preview.get("close")),
+            "change_pct": futures_workspace._l1_number(preview.get("change_pct")),
+            "data_as_of": day,
+        }
+    specs = futures_margins.SPECS_BY_ID
+    legs = {leg for chain in chains for margin in chain.midstream_margins for leg in specs[margin].legs}
+    histories = {leg: futures.series_history(leg) for leg in legs}
+    unavailable = {"status": "unavailable", "price": None, "change_pct": None, "data_as_of": None}
+
+    items = []
+    for chain in chains:
+        margins = []
+        for margin in chain.midstream_margins:
+            spec = specs[margin]
+            item = futures_margins.compute_margin(
+                spec, histories, today=today, fresh_days=futures_workspace.FRESH_DAYS
+            )
+            if item["status"] == "unavailable":
+                item = {**item, "leg_previews": {leg: previews.get(leg, unavailable) for leg in spec.legs}}
+            margins.append(item)
+        equities = [
+            {
+                "symbol": eq.ticker,
+                "name": eq.name,
+                "role": eq.role,
+                "stage": eq.stage,
+                **equity_quotes[eq.ticker],
+            }
+            for eq in chain.equities
+        ]
+        quotes = [
+            previews.get(code, unavailable) for code in (*chain.upstream_futures, *chain.downstream_futures)
+        ]
+        items.append(
+            {
+                "chain_id": chain.id,
+                "chain_name": chain.name,
+                "industry_category": chain.industry_category,
+                "transmission_note": chain.transmission_note,
+                "upstream_futures": list(chain.upstream_futures),
+                "downstream_futures": list(chain.downstream_futures),
+                "margins": margins,
+                "equities": equities,
+                "lead_lag": _supply_lead_lag(quotes, equities),
+            }
+        )
+    return items
+
+
+async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
+    from .futures_equity_bridge import SUPPLY_CHAINS
+
+    chains = [
+        chain
+        for chain in SUPPLY_CHAINS.values()
+        if (chain_id is None or chain.id == chain_id)
+        and (symbol is None or symbol in (*chain.upstream_futures, *chain.downstream_futures))
+    ]
+    if not chains:
+        return {"status": "not_found", "chains": []}
+
+    symbols = list(dict.fromkeys(eq.ticker for chain in chains for eq in chain.equities))
+    manager = get_manager()
+    overview, live = await asyncio.gather(
+        manager.run_blocking("market", futures_workspace.universe, include_basis=True),
+        _supply_live_quotes(symbols),
+    )
+    summaries = await manager.run_blocking("market", _supply_chain_summaries, chains, symbols, overview, live)
+    return {"status": "available", "chains": summaries}
+
+
+def _stored_labels(raw: str) -> list[str]:
+    return [value for value in _jload(raw, []) if isinstance(value, str) and not _SURROGATE.search(value)]
+
+
+def radar_recent_events(limit: int, min_tier: str | None = None) -> list[dict]:
+    with get_db() as db:
+        if not _has_table(db, "radar_events"):
+            return []
+        columns = {row[1] for row in db.execute("PRAGMA table_info(radar_events)")}
+        fields = ["title", "tickers_json", "futures_json", "url", "source", "created_at"]
+        extra = [
+            field for field in ("tier", "score", "theme", "echo_count", "window_tag") if field in columns
+        ]
+        fields.extend(extra)
+        if "playbook_json" in columns:
+            fields.append("playbook_json")
+        tiers = {"T0": ("T0",), "T1": ("T0", "T1")}.get(min_tier, ()) if "tier" in columns else ()
+        where = f"WHERE tier IN ({', '.join('?' for _ in tiers)})" if tiers else ""
+        rows = db.execute(
+            f"SELECT {', '.join(fields)} FROM radar_events {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            (*tiers, limit),
+        ).fetchall()
+    events = []
+    for row in rows:
+        event = dict(row)
+        event["tickers"] = _stored_labels(event.pop("tickers_json"))
+        event["futures"] = _stored_labels(event.pop("futures_json"))
+        event["url"] = public_source_url(event["url"])
+        playbook = _jload(event.pop("playbook_json", None), {})
+        for key in ("direction", "tape_verdict"):
+            value = playbook.get(key)
+            if isinstance(value, str) and not _SURROGATE.search(value):
+                event[key] = value
+        events.append(event)
+    return events
+
+
+def circle_public_intel(limit: int) -> list[dict]:
+    with get_db() as db:
+        if not _has_table(db, "circle_intel_items"):
+            return []
+        rows = db.execute(
+            """SELECT id, CASE WHEN anonymous=0 THEN author END AS author, visibility, anonymous,
+                      category, raw_text, headline, scope_type, tickers_json, sectors_json,
+                      direction, created_at, expires_at
+               FROM circle_intel_items WHERE visibility='circle' AND expires_at>?
+               ORDER BY created_at DESC, id DESC LIMIT ?""",
+            [int(time.time()), limit],
+        ).fetchall()
+    items = []
+    for row in rows:
+        item = dict(row)
+        item["anonymous"] = bool(item["anonymous"])
+        if item["anonymous"]:
+            item.pop("author")
+        item["tickers"] = _stored_labels(item.pop("tickers_json"))
+        item["sectors"] = _stored_labels(item.pop("sectors_json"))
+        items.append(item)
+    return items
+
+
+def platform_health_probe() -> dict:
+    now = int(time.time())
+    with get_db() as db:
+        errors = (
+            db.execute(
+                """SELECT COUNT(*) FROM diagnostic_events
+                   WHERE severity IN ('error', 'critical') AND last_seen BETWEEN ? AND ?""",
+                [now - 86400, now],
+            ).fetchone()[0]
+            if _has_table(db, "diagnostic_events")
+            else 0
+        )
+    revision = _read_deployed_revision()
+    return {
+        "status": "ready",
+        "version": APP_VERSION,
+        "deployed_revision": revision if re.fullmatch(r"[0-9a-fA-F]{40}", revision) else "",
+        "diagnostics_24h_errors": errors,
+        "timestamp": now,
+    }
+
+
+async def _read_database(reader, **kwargs):
+    return await get_manager().run_blocking("request", reader, **kwargs)
+
+
+@dataclass(frozen=True)
+class Tool:
+    description: str
+    arguments: type[ClosedModel]
+    read: Callable[..., Awaitable]
+    timeout: int | None = None
+    list_limit: int | None = None
+
+
+_TOOLS = {
+    "market_thermometer": Tool(
+        "读取公开市场温度和期货风向标。", ClosedModel, market_thermometer.fetch_market_thermometer
+    ),
+    "etf_opportunity_pool": Tool(
+        "读取精选 ETF 的公开行情和统计。", ClosedModel, market_thermometer.fetch_curated_etf_pool
+    ),
+    "ashare_observations": Tool(
+        "读取 A 股及 ETF 的报价和近期观察指标。",
+        ObservationArgs,
+        market_thermometer.fetch_symbol_observations,
+    ),
+    "ashare_quotes": Tool(
+        "读取 A 股及 ETF 的公开报价。", QuoteArgs, market_thermometer.fetch_autopilot_quotes
+    ),
+    "ashare_kline": Tool("读取 A 股及 ETF 的 OHLCV、复权方式和数据来源。", KlineArgs, ashare_kline),
+    "ashare_fundamentals": Tool("批量读取 A 股估值及财务指标。", FundamentalsArgs, ashare_fundamentals),
+    "futures_wind_vane": Tool("读取代表性期货行情和现货基差预览。", WindVaneArgs, futures_wind_vane),
+    "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures.snapshot),
+    "supply_chain_bridge": Tool("读取期股产业链、利润和联动预览。", SupplyChainArgs, supply_chain_bridge),
+    "dragon_tiger_overview": Tool(
+        "读取 A 股龙虎榜和期货会员持仓排名。", DragonTigerArgs, dragon_tiger_overview
+    ),
+    "global_macro_parity": Tool("读取海外基准、汇率和跨市场价差。", GlobalMacroArgs, global_macro_parity),
+    "futures_spot_history": Tool(
+        "读取期货品种对应的现货历史观测。",
+        SpotHistoryMcpArgs,
+        futures_spot_history_read,
+        timeout=futures_spot_history.TOTAL_SECONDS + 5,
+        list_limit=_SPOT_HISTORY_MAX,
+    ),
+    "radar_recent_events": Tool(
+        "按重要性分级读取最近的公开雷达事件。", RadarArgs, partial(_read_database, radar_recent_events)
+    ),
+    "circle_public_intel": Tool(
+        "读取尚未过期的圈内公开情报。", CircleArgs, partial(_read_database, circle_public_intel)
+    ),
+    "platform_health_probe": Tool(
+        "读取服务版本和过去 24 小时的错误摘要。", ClosedModel, partial(_read_database, platform_health_probe)
+    ),
+}
+
+
+def _tool_list() -> dict:
+    return {
+        "tools": [
+            {
+                "name": name,
+                "description": tool.description,
+                "inputSchema": tool.arguments.model_json_schema(),
+                "annotations": {"readOnlyHint": True, "destructiveHint": False},
+            }
+            for name, tool in _TOOLS.items()
+        ]
+    }
+
+
+def _admit_call() -> bool:
+    # All consumers share the one read token. Keep the budget in memory so no
+    # request writes a row to the site's rate-limit or user tables.
+    with _rate_lock:
+        now = time.monotonic()
+        while _recent_calls and _recent_calls[0] <= now - 60:
+            _recent_calls.popleft()
+        if len(_recent_calls) >= _CALLS_PER_MINUTE:
+            return False
+        _recent_calls.append(now)
+        return True
+
+
+def _tool_error(code: str, message: str) -> dict:
+    return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _tool_json(result: dict) -> tuple[dict, bytes]:
+    try:
+        content = json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        result = _tool_error("unavailable", "MCP 工具数据暂不可用")
+        content = json.dumps(result, ensure_ascii=False).encode("utf-8")
+    return result, content
+
+
+async def _execute(call: ToolCall) -> dict:
+    tool = _TOOLS.get(call.name)
+    if tool is None:
+        return _tool_error("unknown_tool", "MCP 工具不存在")
+    try:
+        arguments = tool.arguments.model_validate(call.arguments).model_dump()
+    except ValidationError:
+        return _tool_error("invalid_arguments", "MCP 工具参数无效")
+    if not _admit_call():
+        return _tool_error("rate_limited", "MCP 工具请求过于频繁")
+    try:
+        async with asyncio.timeout(tool.timeout if tool.timeout is not None else _CALL_TIMEOUT):
+            result = await tool.read(**arguments)
+        safe_data = (
+            safe_result(result, list_limit=tool.list_limit)
+            if tool.list_limit is not None
+            else safe_result(result)
+        )
+        data = source_display_payload(safe_data)
+    except TimeoutError:
+        return _tool_error("timeout", "MCP 工具调用超时")
+    except Exception:
+        return _tool_error("unavailable", "MCP 工具数据暂不可用")
+    return {"ok": True, "tool": call.name, "data": data}
+
+
+@router.get("/tools")
+async def list_tools():
+    return JSONResponse(_tool_list(), headers=_HEADERS)
+
+
+@router.post("/call")
+async def call_tool(request: Request):
+    try:
+        call = await read_model_body(request, CallRequest)
+    except HTTPException as exc:
+        return JSONResponse(
+            _tool_error("invalid_request", "MCP 请求格式无效"), status_code=exc.status_code, headers=_HEADERS
+        )
+    _, content = _tool_json(await _execute(call))
+    return Response(content, media_type="application/json", headers=_HEADERS)
+
+
+class RPCMessage(ClosedModel):
+    jsonrpc: Literal["2.0"]
+    id: str | int | None = None
+    method: str = Field(min_length=1, max_length=128)
+    params: object = Field(default_factory=dict)
+
+
+class RPCParams(ClosedModel):
+    meta: dict = Field(default_factory=dict, alias="_meta")
+
+
+class RPCInitialize(RPCParams):
+    protocolVersion: str
+    capabilities: dict = Field(default_factory=dict)
+    clientInfo: dict = Field(default_factory=dict)
+
+
+class RPCToolList(RPCParams):
+    cursor: str | None = None
+
+
+class RPCToolCall(ToolCall, RPCParams):
+    pass
+
+
+def _rpc_error(request_id, code: int, message: str, *, status: int = 200) -> JSONResponse:
+    return JSONResponse(
+        {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}},
+        status_code=status,
+        headers=_HEADERS,
+    )
+
+
+def _unique_fields(pairs) -> dict:
+    fields = dict(pairs)
+    if len(pairs) != len(fields):
+        raise ValueError("duplicate JSON key")
+    return fields
+
+
+def _invalid_constant(_value):
+    raise ValueError("non-finite JSON number")
+
+
+@router.get("/rpc", include_in_schema=False)
+async def rpc_stream():
+    # Streamable HTTP permits a server that only answers POST with JSON.
+    return Response(status_code=405, headers={**_HEADERS, "Allow": "POST"})
+
+
+@router.post("/rpc")
+async def rpc(request: Request):
+    protocol_version = request.headers.get("mcp-protocol-version")
+    if protocol_version is not None and protocol_version not in _PRISM_MCP_VERSIONS:
+        return _rpc_error(None, -32600, "Unsupported MCP protocol version", status=400)
+
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > _MAX_RPC_BODY:
+            return _rpc_error(None, -32600, "Request too large", status=413)
+        body.extend(chunk)
+
+    try:
+        payload = json.loads(
+            body.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_invalid_constant
+        )
+    except (ValueError, RecursionError):
+        return _rpc_error(None, -32700, "Parse error", status=400)
+    try:
+        message = RPCMessage.model_validate(payload)
+        request_id = message.id
+        if isinstance(request_id, str):
+            request_id.encode("utf-8")
+    except (ValidationError, UnicodeError):
+        return _rpc_error(None, -32600, "Invalid request", status=400)
+
+    if "id" not in message.model_fields_set:
+        # Notifications cannot trigger reads and never receive a JSON-RPC reply.
+        return Response(status_code=202, headers=_HEADERS)
+    if request_id is None:
+        return _rpc_error(None, -32600, "Invalid request", status=400)
+
+    try:
+        match message.method:
+            case "initialize":
+                requested = RPCInitialize.model_validate(message.params).protocolVersion
+                result = {
+                    "protocolVersion": requested
+                    if requested in _PRISM_MCP_VERSIONS
+                    else _LATEST_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "prism-data", "version": APP_VERSION},
+                }
+            case "ping":
+                RPCParams.model_validate(message.params)
+                result = {}
+            case "tools/list":
+                if RPCToolList.model_validate(message.params).cursor is not None:
+                    return _rpc_error(request_id, -32602, "Invalid cursor")
+                result = _tool_list()
+            case "tools/call":
+                call = RPCToolCall.model_validate(message.params)
+                response, content = _tool_json(await _execute(call))
+                if response.get("error", {}).get("code") in {"unknown_tool", "invalid_arguments"}:
+                    return _rpc_error(request_id, -32602, response["error"]["message"])
+                result = {
+                    "content": [{"type": "text", "text": content.decode("utf-8")}],
+                    "structuredContent": response,
+                    "isError": not response["ok"],
+                }
+            case _:
+                return _rpc_error(request_id, -32601, "Method not found")
+    except ValidationError:
+        return _rpc_error(request_id, -32602, "Invalid params")
+
+    return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result}, headers=_HEADERS)
