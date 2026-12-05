@@ -78,6 +78,7 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     # whereas explicit user opens and all state-mutating methods remain audited.
     assert classify_activity(_req("GET", "/api/radar/feed", "limit=50&tier=all&bg=1")) is None
     assert classify_activity(_req("GET", "/api/quotes", "tickers=600519&bg=1")) is None
+    assert classify_activity(_req("GET", "/api/market/etf-flows", "limit=8&bg=1")) is None
     assert classify_activity(_req("GET", "/api/indicators/scan-jobs/j1", "bg=1")) is None
     assert classify_activity(_req("GET", "/api/radar/feed", "", [(b"x-prism-background", b"1")])) is None
     assert classify_activity(_req("POST", "/api/radar/refresh", "bg=1")).action == "refresh"

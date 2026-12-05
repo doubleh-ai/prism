@@ -978,6 +978,36 @@
     '市盈率': { t: '市盈率（PE）', d: '股价 ÷ 每股收益，常用来衡量股票“贵不贵”。一般同行业横向对比最有意义。' },
     'PB': { t: 'PB · 市净率', d: '总市值 ÷ 净资产（公司账面家底）。银行、地产、周期股常看 PB；PB < 1 俗称“破净”。' },
     '市净率': { t: '市净率（PB）', d: '股价 ÷ 每股净资产，衡量买入公司账面净资产的溢价倍数。' },
+    '限售解禁': {
+      t: '限售解禁',
+      what: '原来受限制的股份从解禁日开始可按规则交易。',
+      why: '可流通股份增加，股东是否实际卖出仍取决于其安排。',
+      act: '查公告中的解禁日期、规模和股东类型，再对照减持披露。',
+    },
+    '份额净申赎': {
+      t: '份额净申赎',
+      what: '同一只 ETF 两个连续披露日的总份额之差，增加叫净申购，减少叫净赎回。',
+      why: '份额变化反映基金一级市场的申赎，乘当日单位净值可估算人民币金额。',
+      act: '对照份额披露日与行情日期，留意滞后和缺失。',
+    },
+    '聪明钱底背离': {
+      t: '聪明钱底背离',
+      what: 'ETF 价格回落、成交量未明显放大时，公开份额出现持续净申购。',
+      why: '价格与份额方向不同，可以作为进一步核查的线索。',
+      act: '用最新披露复核份额、成交量和行情，判断背离是否延续。',
+    },
+    '五年估值分位': {
+      t: '五年估值分位',
+      what: '当前 PE、PB 或股息率在本标的近五年有效历史样本中的相对位置。',
+      why: '分位越高，说明当前指标相对自身历史越高。',
+      act: '结合样本覆盖、报告口径和行业变化核查，再作估值比较。',
+    },
+    '股息率TTM': {
+      t: '股息率 TTM',
+      what: '每股过去 12 个月现金分红除以股价，ETF 用每份分配和相同口径价格计算。',
+      why: '比例同时受现金分红与价格变化影响。',
+      act: '对照分红来源与除权日期，了解是否存在一次性分红。',
+    },
     '总市值': { t: '总市值', d: '当前股价 × 公司全部股份总数，代表按现价买下整家公司的总价格，用来区分大盘股/中小盘股。' },
     '流通市值': { t: '流通市值', d: '当前股价 × 可在二级市场自由买卖的股份数（剔除限售股），反映真实筹码盘子大小。' },
     '换手率': { t: '换手率', d: '当日成交股数 ÷ 流通总股数。越高说明资金买卖越活跃、筹码交换越剧烈；极高换手往往意味着分歧加大。' },
@@ -1213,12 +1243,13 @@
         continue;
       }
       if (el.closest && el.closest('.msg-body,.reports-lib-md,#prismTipPop')) continue;
-      var hit = matchPrismGlossary(el.textContent);
+      var glossaryTerm = el.getAttribute('data-prism-tip-term') || el.textContent;
+      var hit = matchPrismGlossary(glossaryTerm);
       if (hit) {
         if (!el.classList.contains('prism-tip-host')) el.classList.add('prism-tip-host');
         if (el.getAttribute('data-prism-tip-t') !== hit.t) {
           el.setAttribute('data-prism-tip-t', hit.t);
-          el.setAttribute('data-prism-tip-d', hit.d);
+          el.setAttribute('data-prism-tip-d', hit.d || [hit.what, hit.why, hit.act].join(' '));
         }
       } else if (el.classList.contains('prism-tip-host')) {
         el.classList.remove('prism-tip-host');

@@ -111,6 +111,7 @@ from .industry_router import router as industry_router
 from .journal_hub import init_journal_hub_db
 from .journal_hub import router as journal_hub_router
 from .market.router import router as market_router
+from .mcp_provider import router as mcp_router
 from .middleware import configure_logging, install_error_handlers, install_request_id_middleware
 from .model_routes import init_model_routes_db
 from .model_routes import router as model_routes_router
@@ -324,9 +325,8 @@ class CSRFMiddleware(BaseHTTPMiddleware):
        session cookie on cross-site requests.
     """
 
-    # Endpoints that must remain accessible without CSRF (e.g. login).
-    # These have no session cookie yet, so the requirement doesn't apply.
-    _EXEMPT_PATHS = frozenset(["/api/login"])
+    # Login creates a session. MCP POSTs perform bearer-authenticated reads.
+    _EXEMPT_PATHS = frozenset({"/api/login", "/api/internal/mcp/call", "/api/internal/mcp/rpc"})
 
     async def dispatch(self, request: Request, call_next):
         if (
@@ -995,6 +995,7 @@ app.include_router(private_router)
 app.include_router(private_admin_router)
 app.include_router(native_agent_router)
 app.include_router(capabilities_router)
+app.include_router(mcp_router)
 app.include_router(feedback_monitor.router)
 app.include_router(feedback_review.router)
 app.include_router(feedback_progress.router)

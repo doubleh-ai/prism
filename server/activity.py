@@ -8,6 +8,7 @@ in the activity table.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 
@@ -26,6 +27,7 @@ _SLIDING_POLL_ACTIONS = frozenset(
         ("intel", "feed"),
         ("watchlist", "list"),
         ("market", "batch_quote"),
+        ("market", "etf_flows"),
         ("futures", "universe"),
         ("futures", "global_quotes"),
         ("private_agent", "open_hub"),
@@ -49,7 +51,7 @@ def _should_suppress_sliding_poll(username: str, feature: str, action: str) -> b
             with get_db() as db:
                 row = db.execute(
                     "SELECT MAX(created_at) AS ts FROM activity_events "
-                    "WHERE username=? AND feature=? AND action=?",
+                    "WHERE username=? AND feature=? AND action=? AND status='success'",
                     [username, feature, action],
                 ).fetchone()
             if row and row["ts"]:
@@ -178,6 +180,15 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path.startswith("/api/fundamentals/"):
         ticker = _part(path, 2)
         return ActivityEventSpec("market", "fundamentals", "ticker", ticker)
+    if path in {"/api/market/calendar", "/api/valuation-percentiles"} or path.startswith(
+        "/api/valuation-percentiles/"
+    ):
+        ticker = _part(path, 2) if path.startswith("/api/valuation-percentiles/") else q.get("symbols", "")
+        tickers = ticker if re.fullmatch(r"[0-9]{6}(,[0-9]{6}){0,29}", ticker) else ""
+        action = "calendar" if path == "/api/market/calendar" else "valuation_percentiles"
+        return ActivityEventSpec("market", action, "ticker", tickers)
+    if path == "/api/market/etf-flows":
+        return ActivityEventSpec("market", "etf_flows")
     if path == "/api/data-providers":
         return ActivityEventSpec("market", "provider_health")
 

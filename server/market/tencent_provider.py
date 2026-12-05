@@ -82,10 +82,12 @@ def _fetch_public(req, timeout, max_bytes: int | None = None):
 
 
 def _sina_symbol(ticker: str) -> str:
-    """'600519' → 'sh600519', '002050' → 'sz002050'."""
+    """Use an explicit exchange prefix or infer it from the A-share/ETF code."""
+    if re.fullmatch(r"(?:sh|sz|bj)\d{6}", ticker, re.I):
+        return ticker.lower()
     if "." in ticker:
         return ticker.lower()
-    if ticker.startswith("6"):
+    if ticker.startswith(("5", "6")):
         return "sh" + ticker
     if ticker.startswith(("0", "3")):
         return "sz" + ticker
@@ -456,7 +458,7 @@ class TencentProvider:
             timestamp=data_timestamp or retrieved_at,
             data_timestamp=data_timestamp,
             retrieved_at=retrieved_at,
-            reporting_period="实时滚动估值",
+            reporting_period=None,
             currency=currency,
             monetary_unit="元",
             accounting_scope="腾讯实时行情估值快照",

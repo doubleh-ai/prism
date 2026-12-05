@@ -631,6 +631,17 @@ async def read_global_linkage(symbol: str, domestic_close: float | None = None) 
             }
         )
 
+    return {
+        "status": "collected" if items else "unavailable",
+        "usdcnh": usdcnh,
+        "items": items,
+        "cross_spreads": cross_market_spreads(quotes, symbol=symbol),
+    }
+
+
+def cross_market_spreads(quotes: dict[str, dict], *, symbol: str | None = None) -> list[dict]:
+    """Build the observed cross-market spreads, optionally for one domestic symbol."""
+    codes = DOMESTIC_TO_GLOBAL.get(symbol, ()) if symbol is not None else GLOBAL_BENCHMARKS
     cross_spreads: list[dict] = []
     if "CL" in quotes and "OIL" in quotes and ("CL" in codes or "OIL" in codes):
         brent = quotes["OIL"]["price"]
@@ -653,7 +664,7 @@ async def read_global_linkage(symbol: str, domestic_close: float | None = None) 
                     "hint": "85倍以上多对应衰退避险定价，70倍以下多对应再通胀与光伏工业顺周期弹性",
                 }
             )
-    if "CAD" in quotes and "HG" in quotes and symbol == "CU":
+    if "CAD" in quotes and "HG" in quotes and symbol in {None, "CU"}:
         hg_ton = round((quotes["HG"]["price"] / 100.0) / POUND_METRIC_TONS, 1)
         diff_cu = round(hg_ton - quotes["CAD"]["price"], 1)
         cross_spreads.append(
@@ -664,12 +675,7 @@ async def read_global_linkage(symbol: str, domestic_close: float | None = None) 
             }
         )
 
-    return {
-        "status": "collected" if items else "unavailable",
-        "usdcnh": usdcnh,
-        "items": items,
-        "cross_spreads": cross_spreads,
-    }
+    return cross_spreads
 
 
 def enrich_linkage_with_domestic_close(

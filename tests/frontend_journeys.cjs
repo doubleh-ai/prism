@@ -265,10 +265,12 @@ async function marketOverviewCockpitAndJournalVaultRenderSafely() {
   app._showMarketEmpty();
   const emptyHtml=doc.getElementById('marketPanelInner').innerHTML;
   assert.match(emptyHtml,/选择或搜索标的开始看盘/);
+  assert.match(emptyHtml,/id="marketEtfFlowsBox"/);
   app._watchlist=[{ticker:'300750',name:'<script>bad()</script>宁德时代',price:250.5,pct:2.35}];
   app._showMarketEmpty();
   const marketHtml=doc.getElementById('marketPanelInner').innerHTML;
   assert.match(marketHtml,/我的自选股/);
+  assert.match(marketHtml,/id="marketEtfFlowsBox"/);
   assert(!marketHtml.includes('<script>'));
   app.api=async()=>response({
     stats:{total:2,supported:1,contradicted:0,pending:1,equity_total:1,futures_total:1,win_rate_pct:100,bias_hint:'多空平衡'},
@@ -277,6 +279,90 @@ async function marketOverviewCockpitAndJournalVaultRenderSafely() {
   await app._loadDecisionJournal();
   const journalHtml=doc.getElementById('journalVaultPanel').innerHTML;
   assert.match(journalHtml,/累计记录判断/);assert(!journalHtml.includes('<img'));assert(journalHtml.includes('&lt;img'));
+}
+async function marketSensorsKeepLatestSelectionAndSurfaceCoverage() {
+  const {app,ctx,doc}=env();
+  const scans=[];
+  ctx.PrismGlossary.scan=box=>scans.push(box);
+  const queue=delayed(app);
+  const flowBox=element();
+  const flowBody=flowBox.querySelector('.market-etf-flows__body');
+  const button=element();
+  let open;
+  button.setAttribute('data-flow-symbol','512480');
+  button.addEventListener=(event,fn)=>{if(event==='click')open=fn;};
+  flowBody.querySelectorAll=()=>[button];
+  const started=app._loadMarketEtfFlows(flowBox);
+  assert.equal(queue[0].url,'/api/market/etf-flows?limit=8&bg=1');
+  queue[0].resolve(response({
+    items:[
+      {symbol:'510300',name:'沪深300ETF',flow_status:'available',date:'2026-11-27',net_creation_cny:100000000,nav_per_share:3.9},
+      {symbol:'510300',name:'沪深300ETF',flow_status:'zero_change',date:'2026-11-30',net_creation_cny:0,nav_per_share:4.01},
+    ],
+    summary_signals:[{
+      symbol:'512480',name:'半导体ETF<kbd>',flow_status:'update_lag',date:'2026-11-30',latest_quote_date:'2026-12-01',
+      net_creation_cny:125000000,nav_per_share:1.035,divergence_code:'bullish_share_divergence',
+      divergence_tag:'缩量期价格回落但份额连续净申购（底背离）',
+    }],
+    unavailable_symbols:['511990'],
+  }));
+  await started;
+  assert.match(flowBody.innerHTML,/份额持平/);
+  assert.match(flowBody.innerHTML,/披露T-1滞后/);
+  assert.match(flowBody.innerHTML,/\+1\.25亿/);
+  assert.match(flowBody.innerHTML,/单位净值 1\.0350/);
+  assert.match(flowBody.innerHTML,/缩量期价格回落但份额连续净申购（底背离）/);
+  assert.match(flowBody.innerHTML,/暂缺份额或净值披露/);
+  assert(!flowBody.innerHTML.includes('<kbd>'));
+  let selected;
+  app._selectStock=(...args)=>{selected=args;};
+  open();
+  assert.deepEqual(selected,['512480','半导体ETF<kbd>']);
+  assert(scans.includes(flowBox));
+
+  const calendar=element();
+  const calendarBody=calendar.querySelector('.market-risk-calendar__body');
+  app._currentTicker='600519';
+  app._marketSelectionSeq=1;
+  const old=app._loadMarketRiskCalendar('600519',calendar,1);
+  app._marketSelectionSeq=2;
+  const fresh=app._loadMarketRiskCalendar('600519',calendar,2);
+  assert.equal(queue[2].url,'/api/market/calendar?symbols=600519');
+  queue[2].resolve(response({status:'available',items:[{
+    event_type:'earnings_disclosure',scheduled_date:'2026-12-29',status:'revised',revision_count:1,
+    detail:'改期 <b>说明</b>',source:'公开来源',source_url:'javascript:alert(1)',
+  }]}));
+  await fresh;
+  queue[1].resolve(response({status:'unavailable',items:[]}));
+  await old;
+  assert.match(calendarBody.innerHTML,/预约改期/);
+  assert.match(calendarBody.innerHTML,/2026-12-29/);
+  assert.match(calendarBody.innerHTML,/&lt;b&gt;/);
+  assert(!calendarBody.innerHTML.includes('javascript:'));
+  const quiet=app._loadMarketRiskCalendar('600519',calendar,2);
+  queue[3].resolve(response({status:'available',items:[],checked_symbols:['600519']}));
+  await quiet;
+  assert.match(calendarBody.innerHTML,/近期窗口未见预约财报\/解禁\/除权披露/);
+
+  const fundamentals=doc.getElementById('marketPanelInner').querySelector('.market-fundamentals');
+  const valuation=fundamentals.querySelector('#marketValuationPercentiles');
+  const core=fundamentals.querySelector('.market-fund-core');
+  const detail=app._renderFundamentals('600519');
+  assert.equal(queue[4].url,'/api/valuation-percentiles/600519');
+  assert.equal(queue[5].url,'/api/fundamentals/600519');
+  queue[4].resolve(response({items:[{
+    symbol:'600519',pb_pct_5y:0,dividend_yield:1.25,dividend_yield_pct_5y:72.5,
+    metric_reasons:{pe_ttm:'negative_or_zero_pe_loss_making'},
+  }]}));
+  await tick();
+  assert.match(valuation.innerHTML,/PB五年分位.*0\.0%/);
+  assert.match(valuation.innerHTML,/1\.25%（分位 72\.5%）/);
+  assert.match(valuation.innerHTML,/亏损股PE分位不适用/);
+  queue[5].resolve({ok:false});
+  await detail;
+  assert.match(core.innerHTML,/估值数据暂不可用/);
+  assert.match(valuation.innerHTML,/PB五年分位/);
+  assert(scans.includes(valuation));
 }
 async function switchedConversationCoalescesFragmentedTableChunks() {
   const {app,doc}=env();
@@ -302,4 +388,4 @@ async function switchedConversationCoalescesFragmentedTableChunks() {
   assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

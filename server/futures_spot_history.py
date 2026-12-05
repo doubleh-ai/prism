@@ -52,6 +52,14 @@ REQUEST_SECONDS = 8
 CLIENT_TIMEOUT = 8
 _FETCH_SLOTS = 2
 _RATIO_TOLERANCE = (0.5, 2.0)
+_MISSING_DATE_REASONS = {
+    "no_publication": "来源当日未发布现期表数据",
+    "not_listed": "来源当日发布现期表，但未列出该品种",
+    "invalid_source_data": "来源当日的现期表结构或数据无法核验",
+    "timeout": "读取来源当日现期表超时",
+    "challenge": "来源安全检查未通过，无法读取当日现期表",
+    "error": "读取来源当日现期表失败",
+}
 
 NOTICE = (
     "本页为生意社现期表公开现货价的日频历史；只返回来源当日实际列出的日期，"
@@ -216,6 +224,7 @@ def _unavailable(
     end: date | None,
     plan: dict | None = None,
     attempts: list[dict] | None = None,
+    missing_dates: list[dict] | None = None,
     coverage: dict | None = None,
     gaps: list[str] | None = None,
     ttl: int = _CACHE_PARTIAL_TTL,
@@ -233,6 +242,8 @@ def _unavailable(
         "canonical_unit": plan["unit"] if plan else None,
         "unit_conversion": None,
         "observations": [],
+        "aligned_basis": [],
+        "missing_dates": missing_dates or [],
         "sample_count": 0,
         "first_date": None,
         "last_date": None,
@@ -556,6 +567,16 @@ async def history(
         return value
 
     attempts = _attempts(results)
+    missing_dates = [
+        {
+            "date": result["date"],
+            "status": result["status"],
+            "reason": _MISSING_DATE_REASONS[result["status"]],
+            "error_code": result.get("error_code"),
+        }
+        for result in sorted(results, key=lambda item: item["date"])
+        if result["status"] != "row"
+    ]
     coverage = _coverage(start, end, days, results)
     failures = [result for result in results if result["status"] in {"challenge", "timeout", "error"}]
     if failures:
@@ -572,6 +593,7 @@ async def history(
             end=end,
             plan=plan,
             attempts=attempts,
+            missing_dates=missing_dates,
             coverage=coverage,
             gaps=["任一日期的读取失败即整次不可用，不返回部分序列、不用其他日期替代"],
         )
@@ -588,6 +610,7 @@ async def history(
                 end=end,
                 plan=plan,
                 attempts=attempts,
+                missing_dates=missing_dates,
                 coverage=coverage,
             )
         else:
@@ -599,6 +622,7 @@ async def history(
                 end=end,
                 plan=plan,
                 attempts=attempts,
+                missing_dates=missing_dates,
                 coverage=coverage,
             )
         _remember(cache_key, _CACHE_PARTIAL_TTL, value)
@@ -614,12 +638,14 @@ async def history(
             end=end,
             plan=plan,
             attempts=attempts,
+            missing_dates=missing_dates,
             coverage=coverage,
         )
         _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     observations: list[dict] = []
+    aligned_basis: list[dict] = []
     ratios: list[float] = []
     unverified: list[str] = []
     for result in rows:
@@ -628,7 +654,8 @@ async def history(
         except ValueError:
             unverified.append(result["date"])
             continue
-        ratio = price / result["futures"]
+        close = float(result["futures"])
+        ratio = price / close
         if not (_RATIO_TOLERANCE[0] <= ratio <= _RATIO_TOLERANCE[1]):
             unverified.append(result["date"])
             continue
@@ -640,6 +667,16 @@ async def history(
                 "unit": plan["unit"],
                 "source": SOURCE_NAME,
                 "access_method": ACCESS_METHOD,
+            }
+        )
+        aligned_basis.append(
+            {
+                "date": result["date"],
+                "spot_price": price,
+                "futures_close": round(close, 4),
+                "basis": round(price - close, 4),
+                "basis_rate_pct": round((ratio - 1.0) * 100.0, 4),
+                "unit": plan["unit"],
             }
         )
     if unverified:
@@ -654,6 +691,7 @@ async def history(
             end=end,
             plan=plan,
             attempts=attempts,
+            missing_dates=missing_dates,
             coverage=coverage,
             extra={"unverified_dates": unverified[:8], "ratio_tolerance": list(_RATIO_TOLERANCE)},
             gaps=[
@@ -672,12 +710,14 @@ async def history(
             end=end,
             plan=plan,
             attempts=attempts,
+            missing_dates=missing_dates,
             coverage=coverage,
         )
         _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     observations.sort(key=lambda item: item["date"])
+    aligned_basis.sort(key=lambda item: item["date"])
     first_date = observations[0]["date"]
     last_date = observations[-1]["date"]
     # Inclusive calendar span: a series whose first and last observations are
@@ -707,6 +747,8 @@ async def history(
             "tolerance": list(_RATIO_TOLERANCE),
         },
         "observations": observations,
+        "aligned_basis": aligned_basis,
+        "missing_dates": missing_dates,
         "sample_count": len(observations),
         "first_date": first_date,
         "last_date": last_date,

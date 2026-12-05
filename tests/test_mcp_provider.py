@@ -1,0 +1,951 @@
+"""Offline integration tests for the standalone MCP data surface."""
+
+import asyncio
+import io
+import json
+import time
+from datetime import date, datetime, timedelta
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+
+import pytest
+
+from server import (
+    capabilities_mcp,
+    dragon_tiger,
+    futures,
+    futures_equity_bridge,
+    futures_global,
+    futures_spot_history,
+    futures_workspace,
+    internal_tokens,
+    market_thermometer,
+    mcp_provider,
+    release,
+)
+from server.database import get_db
+from server.event_radar import init_event_radar_db
+from server.market import factory
+from server.market.cache import MarketCache
+from server.market.chain import ProviderChain
+from server.market.clock import MARKET_TZ, market_timestamp
+from server.market.models import Fundamentals, KLine
+from server.market.provider import NoProviderAvailable, ProviderUnavailable
+from server.market.tencent_provider import TencentProvider
+from server.private_agent import init_private_agent_db
+
+PREFIX = "/api/internal/mcp"
+TOKEN = "synthetic-mcp-read-" + "x" * 32
+WRONG_TOKEN = "synthetic-other-role-" + "y" * 32
+TOOL_NAMES = {
+    "market_thermometer",
+    "etf_opportunity_pool",
+    "ashare_observations",
+    "ashare_quotes",
+    "ashare_kline",
+    "ashare_fundamentals",
+    "ashare_calendar",
+    "etf_share_flows",
+    "equity_valuation_percentiles",
+    "futures_wind_vane",
+    "futures_snapshot",
+    "supply_chain_bridge",
+    "dragon_tiger_overview",
+    "global_macro_parity",
+    "futures_spot_history",
+    "radar_recent_events",
+    "circle_public_intel",
+    "platform_health_probe",
+}
+
+
+@pytest.fixture
+def mcp_headers(monkeypatch):
+    monkeypatch.delenv(internal_tokens.DIRECTORY_ENV, raising=False)
+    monkeypatch.setenv("PRISM_MCP_READ_TOKEN", TOKEN)
+    return {"Authorization": f"Bearer {TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def clean_tool_telemetry():
+    mcp_provider.reset_tool_telemetry_for_tests()
+    yield
+    mcp_provider.reset_tool_telemetry_for_tests()
+
+
+@pytest.fixture
+def market_fixtures(monkeypatch):
+    factory.reset_chain_for_tests()
+    monkeypatch.setattr(factory, "MARKET_PROVIDERS", ["tencent"])
+    quote_date = date(2026, 10, 19)
+    provenance_date = quote_date.isoformat()
+    basis = {"status": "collected", "data_as_of": provenance_date, "values": {"basis_rate_pct": 1.2}}
+    preview = {"close": 4200, "change_pct": 0.2, "pct_5y": 50, "data_as_of": provenance_date}
+    universe = {
+        "products": [
+            {"symbol": "AU", "name": "黄金", "quote_preview": preview, "basis_preview": basis},
+            {"symbol": "IF", "name": "沪深300期货", "quote_preview": preview, "basis_preview": basis},
+        ]
+    }
+    bars = [
+        {
+            "day": (quote_date - timedelta(days=offset)).isoformat(),
+            "open": "10",
+            "high": "13",
+            "low": "9",
+            "close": "11",
+            "volume": "100",
+        }
+        for offset in range(24, 0, -1)
+    ]
+    bars.append({"day": "invalid", "open": "10", "high": "13", "low": "9", "close": "11", "volume": "100"})
+    encoded_bars = json.dumps(bars)
+
+    def quotes(symbols):
+        return {
+            symbol: {
+                "price": 12,
+                "name": f"合成行情 {symbol}",
+                "status": "available",
+                "change_pct": 1.5,
+                "volume": 150,
+                "turnover_yi": 6,
+                "data_timestamp": market_timestamp(provenance_date + " 15:00:00", "%Y-%m-%d %H:%M:%S"),
+                "data_as_of": provenance_date + "T15:00:00+08:00",
+                "source_url": "https://qt.gtimg.cn/q=" + symbol,
+            }
+            for symbol in symbols
+            if symbol != "000001"
+        }
+
+    def futures_universe(*, include_basis=False):
+        assert include_basis
+        return universe
+
+    monkeypatch.setattr(market_thermometer, "_CACHE", {})
+    monkeypatch.setattr(market_thermometer, "_fetch_quotes", quotes)
+    monkeypatch.setattr(market_thermometer.futures_workspace, "universe", futures_universe)
+    monkeypatch.setattr(
+        TencentProvider, "_fetch_kline_sync", staticmethod(lambda request, timeout: encoded_bars)
+    )
+    yield basis
+    factory.reset_chain_for_tests()
+
+
+async def call_tool(client, headers, name, arguments=None):
+    body = {"name": name}
+    if arguments is not None:
+        body["arguments"] = arguments
+    response = await client.send(client.build_request("POST", f"{PREFIX}/call", headers=headers, json=body))
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["ok"] is True and payload["tool"] == name, payload
+    return payload["data"]
+
+
+def rpc_message(method, params=None, request_id=1):
+    message = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        message["params"] = params
+    if request_id is not None:
+        message["id"] = request_id
+    return message
+
+
+async def rpc_request(client, headers, method, params=None, request_id=1):
+    return await client.send(
+        client.build_request(
+            "POST", f"{PREFIX}/rpc", headers=headers, json=rpc_message(method, params, request_id)
+        )
+    )
+
+
+def assert_read_only_tools(tools):
+    assert {tool["name"] for tool in tools} == TOOL_NAMES
+    assert len(tools) == len(TOOL_NAMES)
+    for tool in tools:
+        assert tool["annotations"]["readOnlyHint"] is True
+        assert tool["annotations"]["destructiveHint"] is False
+        assert tool["inputSchema"]["type"] == "object"
+        assert tool["inputSchema"]["additionalProperties"] is False
+
+
+@pytest.mark.parametrize(
+    ("operation", "method", "body"),
+    [
+        ("tools", "GET", None),
+        ("call", "POST", {"name": "platform_health_probe"}),
+        ("rpc", "POST", rpc_message("ping")),
+    ],
+)
+async def test_all_endpoints_require_configured_bearer(client, monkeypatch, operation, method, body):
+    monkeypatch.delenv(internal_tokens.DIRECTORY_ENV, raising=False)
+    monkeypatch.delenv("PRISM_MCP_READ_TOKEN", raising=False)
+
+    async def denied(headers):
+        request = client.build_request(method, f"{PREFIX}/{operation}", headers=headers, json=body)
+        response = await client.send(request)
+        assert response.status_code == 401
+        assert response.json()["detail"] == "MCP 授权不可用"
+        assert TOKEN not in response.text and WRONG_TOKEN not in response.text
+
+    await denied({"Authorization": f"Bearer {TOKEN}"})
+    monkeypatch.setenv("PRISM_MCP_READ_TOKEN", TOKEN)
+    await denied({})
+    await denied({"Authorization": f"Bearer {WRONG_TOKEN}"})
+
+
+async def test_http_lists_closed_read_only_tools(client, mcp_headers):
+    response = await client.get(f"{PREFIX}/tools", headers=mcp_headers)
+    assert response.status_code == 200
+    assert_read_only_tools(response.json()["tools"])
+
+
+@pytest.mark.parametrize("version", ["2024-11-05", "2025-03-26", "2025-06-18"])
+async def test_http_mcp_initialize_list_and_call(client, mcp_headers, market_fixtures, version):
+    initialized = await rpc_request(client, mcp_headers, "initialize", {"protocolVersion": version})
+    assert initialized.status_code == 200
+    assert initialized.json()["result"]["protocolVersion"] == version
+    assert "tools" in initialized.json()["result"]["capabilities"]
+
+    notification = await rpc_request(client, mcp_headers, "notifications/initialized", request_id=None)
+    assert notification.status_code == 202 and not notification.content
+    assert (await rpc_request(client, mcp_headers, "ping")).json()["result"] == {}
+
+    listed = await rpc_request(client, mcp_headers, "tools/list", request_id="tools")
+    assert listed.json()["id"] == "tools"
+    assert_read_only_tools(listed.json()["result"]["tools"])
+    called = await rpc_request(
+        client, mcp_headers, "tools/call", {"name": "market_thermometer"}, request_id=2
+    )
+    assert called.json()["id"] == 2
+    result = called.json()["result"]
+    assert result["isError"] is False
+    assert json.loads(result["content"][0]["text"]) == result["structuredContent"]
+    thermometer = result["structuredContent"]["data"]
+    assert thermometer["status"] == "available"
+    assert [row["symbol"] for row in thermometer["futures_wind_vane"]] == ["IF", "AU"]
+    assert thermometer["futures_wind_vane"][0]["basis_preview"] == market_fixtures
+
+
+async def test_observations_etf_quotes_and_bars_preserve_provenance(client, mcp_headers, market_fixtures):
+    observations = await call_tool(
+        client, mcp_headers, "ashare_observations", {"symbols": ["600519", "000001"]}
+    )
+    priced, missing = observations
+    assert priced["symbol"] == "600519" and priced["price"] == 12
+    assert priced["ma20"] == 11 and priced["above_ma20"] is True
+    assert "symbol=sh600519" in priced["kline_source_url"]
+    assert missing["symbol"] == "000001" and missing["status"] == "unavailable" and missing["price"] is None
+
+    etfs = await call_tool(client, mcp_headers, "etf_opportunity_pool")
+    gold_etf = next(item for item in etfs if item["symbol"] == "518880")
+    assert gold_etf["t0_eligible"] is True and gold_etf["linked_future"] == "AU"
+    assert gold_etf["futures_basis"] == market_fixtures
+
+    wind_vane = await call_tool(client, mcp_headers, "futures_wind_vane", {"limit": 1})
+    assert len(wind_vane) == 1 and wind_vane[0]["symbol"] == "IF"
+    assert wind_vane[0]["basis_preview"] == market_fixtures
+
+    quotes = await call_tool(client, mcp_headers, "ashare_quotes", {"symbols": ["600519"]})
+    assert quotes["600519"]["data_as_of"].endswith("+08:00")
+    assert quotes["600519"]["source_url"].endswith("600519")
+
+    data = await call_tool(client, mcp_headers, "ashare_kline", {"symbol": "600519", "limit": 5})
+    assert data["adjustment"] == "none"
+    assert len(data["bars"]) == 5
+    assert {key: data["bars"][0][key] for key in ("open", "high", "low", "close", "volume")} == {
+        "open": 10,
+        "high": 13,
+        "low": 9,
+        "close": 11,
+        "volume": 100,
+    }
+    assert data["provenance"]["source"] == "sina"
+    assert "symbol=sh600519" in data["provenance"]["source_url"]
+
+
+async def test_adjusted_kline_fails_over_and_preserves_cached_provenance(client, mcp_headers, monkeypatch):
+    calls = []
+    first_day = date(2026, 1, 1)
+
+    async def failed(ticker, *, period, limit, adjustment):
+        calls.append(("primary", ticker, period, limit, adjustment))
+        raise ProviderUnavailable("fixture primary unavailable")
+
+    async def secondary(ticker, *, period, limit, adjustment):
+        calls.append(("secondary", ticker, period, limit, adjustment))
+        return [
+            KLine(
+                timestamp=market_timestamp((first_day + timedelta(days=offset)).isoformat(), "%Y-%m-%d"),
+                open=10,
+                high=13,
+                low=9,
+                close=11,
+                volume=100,
+                adjustment=adjustment,
+            )
+            for offset in range(320, -1, -1)
+        ]
+
+    fallback = SimpleNamespace(name="secondary", get_kline=secondary)
+    chain = ProviderChain(
+        [SimpleNamespace(name="primary", get_kline=failed), fallback],
+        MarketCache(),
+    )
+    monkeypatch.setattr(factory, "_chain", chain)
+    args = {"symbol": "600519", "limit": 320, "adjustment": "qfq"}
+    data = await call_tool(client, mcp_headers, "ashare_kline", args)
+    assert calls == [
+        ("primary", "600519", "1d", 320, "qfq"),
+        ("secondary", "600519", "1d", 320, "qfq"),
+    ]
+    assert len(data["bars"]) == 320 and data["adjustment"] == "qfq"
+    assert data["data_as_of"] == (first_day + timedelta(days=320)).isoformat()
+    assert [bar["timestamp"] for bar in data["bars"]] == [
+        market_timestamp((first_day + timedelta(days=offset)).isoformat(), "%Y-%m-%d")
+        for offset in range(1, 321)
+    ]
+    assert data["provenance"]["adapter"] == "secondary"
+    assert data["provenance"]["adjustment"] == "qfq"
+    assert data["provenance"]["stale"] is False
+
+    fallback.get_kline = failed
+    with get_db() as db:
+        db.execute("UPDATE market_cache SET expires_at=?", [time.time() - 1])
+    stale = await call_tool(client, mcp_headers, "ashare_kline", args)
+    assert stale["bars"] == data["bars"]
+    assert stale["provenance"] == {**data["provenance"], "stale": True}
+
+
+async def test_kline_without_providers_is_explicitly_unavailable(client, mcp_headers, monkeypatch):
+    monkeypatch.setattr(factory, "_chain", ProviderChain([], MarketCache()))
+    data = await call_tool(client, mcp_headers, "ashare_kline", {"symbol": "600519"})
+    assert data["status"] == "unavailable"
+    assert data["data_as_of"] is None and data["bars"] == []
+
+
+async def test_fundamentals_preserve_order_nulls_and_partial_availability(client, mcp_headers, monkeypatch):
+    active = max_active = 0
+    requested = []
+    symbols = ["600519", "000001", "600000", "601318", "600036", "600030", "600887", "600900"]
+    timestamp = 1_792_393_200
+    source_url = "https://example.com/fundamentals"
+
+    async def get_fundamentals(symbol):
+        nonlocal active, max_active
+        requested.append(symbol)
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if symbol == "000001":
+            raise NoProviderAvailable("fixture symbol unavailable")
+        stale = symbol == "600000"
+        return (
+            Fundamentals(
+                ticker=symbol,
+                name=f"Fixture {symbol}",
+                pe_ttm=12.5,
+                pb=2,
+                revenue=350_000,
+                market_cap=1_500_000,
+                timestamp=timestamp,
+                data_timestamp=None if stale else timestamp - 60,
+                reporting_period="2026-09-30",
+                currency="CNY",
+                source="fixture",
+                original_source_url=f"{source_url}?token=synthetic" if stale else source_url,
+                stale=stale,
+            ),
+            stale,
+        )
+
+    monkeypatch.setattr(factory, "_chain", SimpleNamespace(get_fundamentals=get_fundamentals))
+    data = await call_tool(client, mcp_headers, "ashare_fundamentals", {"symbols": [symbols[0], *symbols]})
+    assert sorted(requested) == sorted(symbols)
+    assert max_active == 6
+    assert data["unavailable_symbols"] == ["000001"]
+    assert [item["symbol"] for item in data["items"] if item["status"] == "available"] == [
+        symbol for symbol in symbols if symbol != "000001"
+    ]
+    priced = next(item for item in data["items"] if item["symbol"] == "600519")
+    assert priced == {
+        "symbol": "600519",
+        "status": "available",
+        "name": "Fixture 600519",
+        "pe_ttm": 12.5,
+        "pe_static": None,
+        "pb": 2,
+        "ps_ttm": None,
+        "roe": None,
+        "revenue": 350_000,
+        "net_profit": None,
+        "market_cap": 1_500_000,
+        "reporting_period": "2026-09-30",
+        "unavailable_fields": ["pe_static", "ps_ttm", "roe", "net_profit"],
+        "currency": "CNY",
+        "source": "fixture",
+        "source_url": source_url,
+        "stale": False,
+        "data_timestamp": timestamp - 60,
+    }
+    stale = next(item for item in data["items"] if item["symbol"] == "600000")
+    assert stale["stale"] is True and stale["data_timestamp"] == timestamp
+    assert stale["source_url"] is None
+
+
+async def test_futures_snapshot_reads_from_existing_public_cache(client, mcp_headers, monkeypatch):
+    snapshot = {
+        "symbol": "IF",
+        "latest": {"close": 4200},
+        "data_as_of": "2026-10-19",
+        "source": {"name": "Fixture", "url": "https://example.com/futures"},
+    }
+    monkeypatch.setattr(futures, "_cache", {"IF": (time.monotonic(), snapshot)})
+    assert await call_tool(client, mcp_headers, "futures_snapshot", {"symbol": "IF"}) == {
+        **snapshot,
+        "cached": True,
+    }
+
+
+async def test_supply_chain_reads_cached_margins_and_one_live_quote_batch(client, mcp_headers, monkeypatch):
+    ferrous = futures_equity_bridge.SUPPLY_CHAINS["ferrous"]
+    anchors = [equity.ticker for equity in ferrous.equities]
+    today = datetime.now(MARKET_TZ).date().isoformat()
+    histories = {
+        symbol: [{"date": today, "close": close}]
+        for symbol, close in {"RB": 3400, "I": 700, "JM": 1000}.items()
+    }
+    batches = []
+    universe_calls = []
+
+    def universe(*, include_basis):
+        universe_calls.append(include_basis)
+        return {
+            "products": [
+                {"symbol": "RB", "quote_preview": {"close": 3400, "change_pct": 3.5, "data_as_of": today}},
+                {"symbol": "I", "quote_preview": {"close": 700, "change_pct": 2.5, "data_as_of": today}},
+                {"symbol": "AU", "quote_preview": {"status": "cached", "close": 4200, "change_pct": -8.0}},
+            ]
+        }
+
+    async def quotes(symbols):
+        batches.append(symbols)
+        return {anchors[0]: {"status": "available", "price": 30, "change_pct": -0.5}}
+
+    monkeypatch.setattr(futures_workspace, "universe", universe)
+    monkeypatch.setattr(futures, "series_history", histories.get)
+    monkeypatch.setattr(market_thermometer, "fetch_autopilot_quotes", quotes)
+    monkeypatch.setattr(factory, "_chain", ProviderChain([], MarketCache()))
+
+    data = await call_tool(client, mcp_headers, "supply_chain_bridge", {"symbol": "RB"})
+    assert universe_calls == [True] and batches == [anchors]
+    assert data["status"] == "available" and len(data["chains"]) == 1
+    result = data["chains"][0]
+    assert result["chain_id"] == "ferrous" and result["chain_name"] == ferrous.name
+    assert result["industry_category"] == ferrous.industry_category
+    assert result["transmission_note"] == ferrous.transmission_note
+    assert "I" in result["upstream_futures"] and "RB" in result["downstream_futures"]
+    assert [item["symbol"] for item in result["equities"]] == anchors
+    assert result["equities"][0]["price"] == 30
+    assert result["equities"][0]["role"] == ferrous.equities[0].role
+    assert result["equities"][0]["stage"] == "upstream"
+    assert result["equities"][1]["change_pct"] is None
+    assert result["lead_lag"]["status"] == "futures_leading"
+    assert result["lead_lag"]["futures_avg_change_pct"] == 3
+    assert result["lead_lag"]["equity_avg_change_pct"] == -0.5
+
+    computed = next(margin for margin in result["margins"] if margin["id"] == "rb_raw_margin")
+    assert computed["status"] == "collected" and computed["data_as_of"] == today
+    assert computed["values"]["current"] == 1780
+    preview = next(margin for margin in result["margins"] if margin["id"] == "hc_rb_spread")
+    assert preview["status"] == "unavailable" and preview["values"] is None
+    assert preview["leg_previews"]["RB"]["price"] == 3400
+
+    unknown = await call_tool(client, mcp_headers, "supply_chain_bridge", {"chain_id": "unknown"})
+    assert unknown == {"status": "not_found", "chains": []}
+    assert universe_calls == [True] and batches == [anchors]
+
+
+async def test_supply_chain_checks_observation_freshness_and_prior_close(client, mcp_headers, monkeypatch):
+    ferrous = futures_equity_bridge.SUPPLY_CHAINS["ferrous"]
+    old_symbol, no_close_symbol, fresh_symbol = [eq.ticker for eq in ferrous.equities[:3]]
+    now = datetime.now(MARKET_TZ)
+    current = int(now.timestamp())
+    day = now.date().isoformat()
+
+    def universe(*, include_basis):
+        return {"products": [{"symbol": "RB", "quote_preview": {"change_pct": 3, "data_as_of": day}}]}
+
+    async def quotes(symbols):
+        return {}
+
+    chain = ProviderChain([SimpleNamespace(name="fixture")], MarketCache())
+
+    def cache_quote(symbol, observed_at, previous_close):
+        chain.cache.set(
+            chain._cache_key("quote", "fixture", symbol),
+            {"price": 100, "prev_close": previous_close, "change_pct": 0, "data_timestamp": observed_at},
+            ttl=300,
+        )
+
+    cache_quote(old_symbol, int((now - timedelta(days=20)).timestamp()), 90)
+    cache_quote(no_close_symbol, current, None)
+    monkeypatch.setattr(factory, "_chain", chain)
+    monkeypatch.setattr(futures_workspace, "universe", universe)
+    monkeypatch.setattr(futures, "series_history", lambda _: None)
+    monkeypatch.setattr(market_thermometer, "fetch_autopilot_quotes", quotes)
+
+    arguments = {"chain_id": "ferrous"}
+    data = await call_tool(client, mcp_headers, "supply_chain_bridge", arguments)
+    result = data["chains"][0]
+    equities = {row["symbol"]: row for row in result["equities"]}
+    assert equities[old_symbol]["status"] == "stale" and equities[old_symbol]["price"] == 100
+    assert equities[no_close_symbol]["change_pct"] is None
+    assert result["lead_lag"]["status"] == "awaiting_quotes"
+
+    cache_quote(fresh_symbol, current, 100)
+    data = await call_tool(client, mcp_headers, "supply_chain_bridge", arguments)
+    lead_lag = data["chains"][0]["lead_lag"]
+    assert lead_lag["status"] == "futures_leading"
+    assert lead_lag["equity_quote_count"] == 1 and lead_lag["equity_avg_change_pct"] == 0
+
+
+async def test_radar_and_circle_respect_data_and_visibility_boundaries(client, mcp_headers):
+    init_event_radar_db()
+    init_private_agent_db()
+    now = int(time.time())
+    with get_db() as db:
+        db.executemany(
+            """INSERT INTO radar_events
+               (id, source, tier, score, title, body, url, published_at, created_at, cluster_key,
+                tickers_json, futures_json)
+               VALUES (?, 'fixture', 'T0', 10, ?, 'stored text', 'https://example.com/radar', '2026-10-19',
+                       ?, 'test', ?, ?)""",
+            [
+                ("recent", "First event", now, '["600519"]', '["IF"]'),
+                ("old", "Malformed radar fields", now - 5, "broken JSON", '{"wrong": "type"}'),
+            ],
+        )
+        db.executemany(
+            """INSERT INTO circle_intel_items
+               (id, author, visibility, anonymous, raw_text, headline, created_at, expires_at)
+               VALUES (?, ?, ?, ?, 'synthetic intel', ?, ?, ?)""",
+            [
+                ("private", "private-owner", "private", 0, "Private title", now, now + 60),
+                ("anonymous", "anonymous-owner", "circle", 1, "Anonymous title", now - 1, now + 60),
+                ("shared", "named-owner", "circle", 0, "Shared title", now - 2, now + 60),
+                ("expired", "expired-owner", "circle", 0, "Expired title", now - 3, now - 1),
+            ],
+        )
+
+    radar = await call_tool(client, mcp_headers, "radar_recent_events", {"limit": 2})
+    assert [event["title"] for event in radar] == ["First event", "Malformed radar fields"]
+    assert radar[0]["tickers"] == ["600519"] and radar[0]["futures"] == ["IF"]
+    assert radar[0]["url"] == "https://example.com/radar" and radar[0]["source"] == "fixture"
+    assert radar[1]["tickers"] == radar[1]["futures"] == []
+
+    circle = await call_tool(client, mcp_headers, "circle_public_intel", {"limit": 2})
+    assert [row["headline"] for row in circle] == ["Anonymous title", "Shared title"]
+    assert all(row["visibility"] == "circle" for row in circle)
+    assert circle[1]["author"] == "named-owner"
+    assert "anonymous-owner" not in json.dumps(circle) and "private-owner" not in json.dumps(circle)
+
+
+async def test_radar_filters_event_tier_before_limit_and_projects_safe_verdict(client, mcp_headers):
+    init_event_radar_db()
+    playbook = {
+        "direction": "bullish",
+        "tape_verdict": "Cross-asset confirmation",
+        "fixture_extra": "not included in the projection",
+    }
+    now = int(time.time())
+    with get_db() as db:
+        db.executemany(
+            """INSERT INTO radar_events
+               (id, source, tier, score, theme, title, body, url, published_at, created_at,
+                cluster_key, echo_count, window_tag, playbook_json, tickers_json, futures_json)
+               VALUES (?, 'fixture', ?, ?, 'rates', ?, 'stored text', ?, '2026-10-19', ?, 'test',
+                       3, 'overnight', ?, '["600519"]', '["IF"]')""",
+            [
+                (
+                    "top",
+                    "T0",
+                    95,
+                    "Top tier",
+                    "https://example.com/events/top",
+                    now - 2,
+                    json.dumps(playbook),
+                ),
+                ("mid", "T1", 70, "Mid tier", "https://example.com/events/mid", now - 1, "[]"),
+                ("low", "T2", 45, "Low tier", "https://example.com/events?token=synthetic", now, "broken"),
+            ],
+        )
+    top = await call_tool(client, mcp_headers, "radar_recent_events", {"min_tier": "T0", "limit": 1})
+    assert top == [
+        {
+            "title": "Top tier",
+            "tickers": ["600519"],
+            "futures": ["IF"],
+            "url": "https://example.com/events/top",
+            "source": "fixture",
+            "created_at": now - 2,
+            "tier": "T0",
+            "score": 95,
+            "theme": "rates",
+            "echo_count": 3,
+            "window_tag": "overnight",
+            "direction": "bullish",
+            "tape_verdict": "Cross-asset confirmation",
+        }
+    ]
+    tier_one = await call_tool(client, mcp_headers, "radar_recent_events", {"min_tier": "T1"})
+    assert [row["tier"] for row in tier_one] == ["T1", "T0"]
+    tier_two = await call_tool(client, mcp_headers, "radar_recent_events", {"min_tier": "T2"})
+    assert [row["tier"] for row in tier_two] == ["T2", "T1", "T0"]
+    assert tier_two[0]["url"] is None
+
+
+async def test_radar_preserves_legacy_event_rows(client, mcp_headers):
+    with get_db() as db:
+        db.execute("DROP TABLE IF EXISTS radar_events")
+        db.execute(
+            """CREATE TABLE radar_events
+               (id TEXT PRIMARY KEY, source TEXT, title TEXT, url TEXT,
+                created_at REAL, tickers_json TEXT, futures_json TEXT)"""
+        )
+        db.execute(
+            """INSERT INTO radar_events VALUES
+               ('legacy', 'fixture', 'Legacy event', 'https://example.com/events/legacy', 10, '[]', '[]')"""
+        )
+    assert await call_tool(client, mcp_headers, "radar_recent_events") == [
+        {
+            "title": "Legacy event",
+            "tickers": [],
+            "futures": [],
+            "url": "https://example.com/events/legacy",
+            "source": "fixture",
+            "created_at": 10,
+        }
+    ]
+
+
+async def test_absent_optional_tables_are_not_created_by_tools(client, mcp_headers):
+    with get_db() as db:
+        db.execute("DROP TABLE IF EXISTS radar_events")
+        db.execute("DROP TABLE IF EXISTS circle_intel_items")
+    assert await call_tool(client, mcp_headers, "radar_recent_events") == []
+    assert await call_tool(client, mcp_headers, "circle_public_intel") == []
+    with get_db() as db:
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE name IN ('radar_events', 'circle_intel_items')"
+            ).fetchall()
+            == []
+        )
+
+
+@pytest.mark.parametrize("kind", ["ashare", "futures", "both"])
+async def test_dragon_tiger_overview_bounds_each_selected_board(client, mcp_headers, monkeypatch, kind):
+    calls = []
+    day = "2026-10-19"
+    source_url = "https://example.com/stock-rankings"
+    stocks = {
+        "trade_date": day,
+        "source": {"name": "Fixture stock rankings", "url": source_url},
+        "summary": {"inst_buy_stocks": 2},
+        "items": [
+            {"ticker": "600519", "inst_net_amt": 500_000, "retail_concentration_alert": "high"},
+            {"ticker": "000001", "inst_net_amt": 100_000},
+        ],
+    }
+    commodities = {
+        "data_as_of": day,
+        "summary": {"bull_leader": {"symbol": "AU", "net_chg": 400}},
+        "items": [
+            {"symbol": "AU", "net_chg": 400, "source_url": "https://example.com/futures?token=synthetic"},
+            {"symbol": "RB", "net_chg": -300},
+        ],
+    }
+
+    async def ashare(target_date):
+        calls.append(("ashare", target_date))
+        return stocks
+
+    async def futures_board():
+        calls.append(("futures", None))
+        return commodities
+
+    monkeypatch.setattr(dragon_tiger, "fetch_ashare_lhb", ashare)
+    monkeypatch.setattr(dragon_tiger, "fetch_futures_lhb", futures_board)
+    result = await call_tool(
+        client, mcp_headers, "dragon_tiger_overview", {"kind": kind, "date": day, "limit": 1}
+    )
+    expected = {"ashare", "futures"} if kind == "both" else {kind}
+    assert set(result).intersection({"ashare", "futures"}) == expected
+    assert sorted(calls) == sorted((name, day if name == "ashare" else None) for name in expected)
+    if "ashare" in result:
+        assert result["ashare"]["trade_date"] == day
+        assert result["ashare"]["source"]["url"] == source_url
+        assert result["ashare"]["summary"]["inst_buy_stocks"] == 2
+        assert result["ashare"]["items"] == stocks["items"][:1]
+    if "futures" in result:
+        assert result["futures"]["data_as_of"] == day
+        assert result["futures"]["summary"]["bull_leader"] == {"symbol": "AU", "net_chg": 400}
+        assert len(result["futures"]["items"]) == 1
+        assert result["futures"]["items"][0]["net_chg"] == 400
+        assert result["futures"]["items"][0]["source_url"] is None
+    assert len(stocks["items"]) == len(commodities["items"]) == 2
+
+
+async def test_global_macro_parity_all_benchmarks_and_cross_spreads(client, mcp_headers, monkeypatch):
+    day = "2026-10-19"
+    prices = {"CL": 80, "OIL": 85, "GC": 2400, "SI": 30, "HG": 450, "CAD": 9900}
+    quote_calls = 0
+
+    async def quotes():
+        nonlocal quote_calls
+        quote_calls += 1
+        return {
+            code: {"price": price, "change_pct": 1.5, "data_as_of": day} for code, price in prices.items()
+        }, 7.1
+
+    monkeypatch.setattr(futures_global, "refresh_global_quotes", quotes)
+    data = await call_tool(client, mcp_headers, "global_macro_parity")
+    assert quote_calls == 1 and data["usdcnh"] == 7.1
+    items = {item["code"]: item for item in data["items"]}
+    assert set(items) == set(futures_global.GLOBAL_BENCHMARKS)
+    wti = items["CL"]
+    assert wti["name"] and wti["exchange"] == "NYMEX" and wti["role_note"]
+    assert wti["quote_unit"] == "美元/桶" and "SC" in wti["domestic_symbols"]
+    assert (wti["price"], wti["change_pct"], wti["data_as_of"]) == (80, 1.5, day)
+    assert items["NG"].get("price") is None
+    assert len(data["cross_spreads"]) == 3
+    spread_values = {item["value"] for item in data["cross_spreads"]}
+    assert {"+5.00 美元/桶", "80.0 倍", "+20.8 美元/吨"} == spread_values
+
+
+async def test_global_macro_parity_for_domestic_symbol_preserves_linkage(client, mcp_headers, monkeypatch):
+    parity = {"rmb_equiv": 70100, "rmb_unit": "元/吨", "note": "Fixture import parity"}
+    spread = {"label": "Fixture copper spread", "value": "+20.8 美元/吨"}
+
+    async def linkage(symbol):
+        assert symbol == "CU"
+        return {
+            "status": "collected",
+            "usdcnh": 7.1,
+            "items": [
+                {
+                    "code": "CAD",
+                    "parity": parity,
+                    "source_url": "https://example.com/copper?token=synthetic",
+                }
+            ],
+            "cross_spreads": [spread],
+        }
+
+    monkeypatch.setattr(futures_global, "read_global_linkage", linkage)
+    data = await call_tool(client, mcp_headers, "global_macro_parity", {"symbol": "CU"})
+    assert data["status"] == "collected" and data["usdcnh"] == 7.1
+    assert data["cross_spreads"] == [spread]
+    assert data["items"][0]["code"] == "CAD" and data["items"][0]["parity"] == parity
+    assert "token=synthetic" not in json.dumps(data)
+
+
+@pytest.mark.parametrize(
+    ("series_key", "limit"),
+    [("observations", 600), ("points", 5), ("rows", 5), ("aligned_basis", 5), ("missing_dates", 5)],
+)
+async def test_futures_spot_history_returns_latest_bounded_observations(
+    client, mcp_headers, monkeypatch, series_key, limit
+):
+    first_day = date(2024, 1, 1)
+    observations = [
+        {"date": (first_day + timedelta(days=offset)).isoformat(), "price": 70000 + offset}
+        for offset in range(620)
+    ]
+    start, end = observations[0]["date"], observations[-1]["date"]
+    source_url = "https://example.com/spot-history"
+    result = {
+        "status": "collected",
+        "unit": "元/吨",
+        "last_date": end,
+        "source": {"name": "Fixture spot series", "url": source_url},
+        series_key: observations,
+    }
+    if series_key != "observations":
+        result.update(data_as_of=end, source_url=f"{source_url}?token=synthetic")
+
+    async def history(symbol, start_date, end_date):
+        assert (symbol, start_date, end_date) == ("CU", start, end)
+        return result
+
+    monkeypatch.setattr(futures_spot_history, "history", history)
+    data = await call_tool(
+        client,
+        mcp_headers,
+        "futures_spot_history",
+        {"symbol": "CU", "start_date": start, "end_date": end, "limit": limit},
+    )
+    assert data[series_key] == observations[-limit:]
+    assert data["status"] == "collected" and data["unit"] == "元/吨"
+    assert data["data_as_of"] == end
+    assert data["source_url"] == (source_url if series_key == "observations" else None)
+    assert len(result[series_key]) == 620
+
+
+async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_headers, monkeypatch, tmp_path):
+    revision_path = tmp_path / "revision"
+    revision = "a" * 40
+    revision_path.write_text(revision, encoding="utf-8")
+    monkeypatch.setattr(release, "DEPLOY_REVISION_PATH", revision_path)
+    now = int(time.time())
+    with get_db() as db:
+        db.executemany(
+            """INSERT INTO diagnostic_events (username, kind, severity, message, fingerprint,
+                                              first_seen, last_seen)
+               VALUES ('diagnostic-user', 'test', ?, 'diagnostic-detail', 'fingerprint', ?, ?)""",
+            [
+                ("error", now - 50, now),
+                ("warning", now - 50, now),
+                ("error", now - 90000, now - 90000),
+            ],
+        )
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    assert probe == {
+        "status": "ready",
+        "version": release.APP_VERSION,
+        "deployed_revision": revision,
+        "diagnostics_24h_errors": 1,
+        "timestamp": probe["timestamp"],
+        "tools": [
+            {
+                "name": name,
+                "status": "idle",
+                "calls": 0,
+                "last_success_at": None,
+                "avg_latency_ms": None,
+                "last_latency_ms": None,
+                "error_code": None,
+            }
+            for name in mcp_provider._TOOLS
+        ],
+    }
+    assert isinstance(probe["timestamp"], int) and now <= probe["timestamp"] <= int(time.time())
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments"),
+    [
+        ("ashare_observations", {"symbols": []}),
+        ("ashare_observations", {"symbols": ["600519"] * 31}),
+        ("ashare_quotes", {"symbols": ["600519"] * 51}),
+        ("ashare_kline", {"symbol": "600519", "period": "60m"}),
+        ("ashare_kline", {"symbol": "600519", "limit": 501}),
+        ("ashare_kline", {"symbol": "600519", "adjustment": "adjusted"}),
+        ("ashare_fundamentals", {"symbols": []}),
+        ("ashare_fundamentals", {"symbols": ["600519"] * 21}),
+        ("futures_wind_vane", {"limit": "5"}),
+        ("circle_public_intel", {"visibility": "private"}),
+        ("radar_recent_events", {"limit": 51}),
+        ("radar_recent_events", {"min_tier": "T3"}),
+        ("futures_snapshot", {"symbol": "not-a-contract"}),
+        ("supply_chain_bridge", {"chain_id": "a" * 33}),
+        ("dragon_tiger_overview", {"limit": 41}),
+        ("dragon_tiger_overview", {"date": "2026/10/19"}),
+        ("global_macro_parity", {"symbol": "not-a-contract"}),
+        ("futures_spot_history", {"symbol": "CU", "limit": 601}),
+        ("futures_spot_history", {"symbol": "CU", "end_date": "20261019"}),
+        ("futures_spot_history", {"symbol": "CU", "start_date": "2026-10-20", "end_date": "2026-10-19"}),
+        ("platform_health_probe", {"url": "https://example.com"}),
+        ("sql", {"query": "SELECT 1"}),
+    ],
+)
+async def test_call_rejects_unlisted_tools_and_invalid_arguments(client, mcp_headers, name, arguments):
+    response = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": name, "arguments": arguments}
+    )
+    payload = response.json()
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == ("invalid_arguments" if name in TOOL_NAMES else "unknown_tool")
+    assert payload["error"]["message"]
+
+
+async def test_closed_call_envelope_and_rpc_invalid_params(client, mcp_headers):
+    response = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": "platform_health_probe", "conv_id": "1"}
+    )
+    assert response.status_code == 422 or response.json().get("ok") is False
+    rpc = await rpc_request(
+        client, mcp_headers, "tools/call", {"name": "platform_health_probe", "arguments": []}
+    )
+    assert rpc.json()["error"]["code"] == -32602
+
+
+async def test_tool_timeout_returns_structured_failure(client, mcp_headers, monkeypatch):
+    async def blocked_kline(*args, **kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mcp_provider, "_CALL_TIMEOUT", 0)
+    monkeypatch.setattr(TencentProvider, "get_kline", blocked_kline)
+    response = await client.post(
+        f"{PREFIX}/call",
+        headers=mcp_headers,
+        json={"name": "ashare_kline", "arguments": {"symbol": "600519"}},
+    )
+    assert response.json()["ok"] is False
+    assert response.json()["error"]["code"] == "timeout"
+
+
+async def test_stdio_read_token_routes_to_actual_standalone_endpoints(client, mcp_headers, monkeypatch):
+    init_private_agent_db()
+    now = int(time.time())
+    with get_db() as db:
+        db.executemany(
+            """INSERT INTO circle_intel_items (id, author, raw_text, headline, created_at, expires_at)
+               VALUES (?, 'fixture-author', ?, '合成情报', ?, ?)""",
+            [(f"fixture-{index}", "合" * 4000, now, now + 60) for index in range(25)],
+        )
+    loop = asyncio.get_running_loop()
+    requests = []
+
+    def open_request(request, timeout):
+        target = urlsplit(request.full_url)
+        assert target.netloc == "127.0.0.1:8088"
+        assert request.get_header("Authorization") == mcp_headers["Authorization"]
+        requests.append((request.get_method(), target.path))
+        asgi_request = client.build_request(
+            request.get_method(), target.path, headers=request.headers, content=request.data
+        )
+        response = asyncio.run_coroutine_threadsafe(client.send(asgi_request), loop).result(timeout=5)
+        assert response.status_code == 200, response.text
+        return io.BytesIO(response.content)
+
+    messages = [
+        rpc_message("initialize", {"protocolVersion": "2025-06-18"}),
+        rpc_message("notifications/initialized", request_id=None),
+        rpc_message("tools/list", request_id=2),
+        rpc_message("tools/call", {"name": "platform_health_probe"}, request_id=3),
+        rpc_message("tools/call", {"name": "circle_public_intel", "arguments": {"limit": 25}}, request_id=4),
+    ]
+    source = io.BytesIO("".join(json.dumps(message) + "\n" for message in messages).encode())
+    destination = io.StringIO()
+    monkeypatch.setenv("PRISM_CAPABILITY_URL", "http://127.0.0.1:8088")
+    monkeypatch.setenv("PRISM_CAPABILITY_TOKEN", "")
+    monkeypatch.setattr(capabilities_mcp, "build_opener", lambda *_: SimpleNamespace(open=open_request))
+    monkeypatch.setattr(
+        capabilities_mcp, "sys", SimpleNamespace(stdin=SimpleNamespace(buffer=source), stdout=destination)
+    )
+
+    assert await asyncio.to_thread(capabilities_mcp.main) == 0
+    assert requests == [("GET", f"{PREFIX}/tools"), ("POST", f"{PREFIX}/call"), ("POST", f"{PREFIX}/call")]
+    assert TOKEN not in destination.getvalue()
+    initialized, listing, called, circle = map(json.loads, destination.getvalue().splitlines())
+    assert initialized["result"]["protocolVersion"] == "2025-06-18"
+    assert_read_only_tools(listing["result"]["tools"])
+    assert called["result"]["isError"] is False
+    assert called["result"]["structuredContent"]["data"]["status"] == "ready"
+    assert circle["result"]["isError"] is False
+    assert len(circle["result"]["structuredContent"]["data"]) == 25
+    assert len(circle["result"]["content"][0]["text"].encode()) > capabilities_mcp.MAX_RESPONSE

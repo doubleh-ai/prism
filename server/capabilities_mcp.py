@@ -20,6 +20,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 MAX_MESSAGE = 65536
 MAX_RESPONSE = 262144
+MAX_MCP_READ_RESPONSE = 2 * 1024 * 1024
+CAPABILITY_PREFIX = "/api/internal/capabilities/"
+MCP_READ_PREFIX = "/api/internal/mcp/"
 
 
 class BridgeUnavailable(Exception):
@@ -52,10 +55,16 @@ def validate_base_url(value: str) -> str:
 
 
 class Bridge:
-    def __init__(self, base_url: str, token: str):
+    def __init__(self, base_url: str, token: str, endpoint_prefix: str = CAPABILITY_PREFIX):
         self.base_url = validate_base_url(base_url)
-        if not token or len(token) > 256 or any(c.isspace() for c in token):
+        if endpoint_prefix not in {CAPABILITY_PREFIX, MCP_READ_PREFIX}:
+            raise BridgeUnavailable("平台能力地址不可用")
+        max_token_length = 512 if endpoint_prefix == MCP_READ_PREFIX else 256
+        if not token or len(token) > max_token_length or any(c.isspace() for c in token):
             raise BridgeUnavailable("平台研究授权不可用")
+        self._endpoint_prefix = endpoint_prefix
+        # A bounded page of Circle posts can exceed the chat capability budget.
+        self._max_response = MAX_MCP_READ_RESPONSE if endpoint_prefix == MCP_READ_PREFIX else MAX_RESPONSE
         self._token = token
         self._opener = build_opener(ProxyHandler({}), NoRedirect())
         self._session = secrets.token_hex(12)
@@ -66,7 +75,7 @@ class Bridge:
         if operation not in {"tools", "call"}:
             raise BridgeUnavailable("平台能力操作不可用")
         request = Request(
-            self.base_url + "/api/internal/capabilities/" + operation,
+            self.base_url + self._endpoint_prefix + operation,
             data=json.dumps(payload, ensure_ascii=False, allow_nan=False).encode() if payload else None,
             headers={
                 "Authorization": "Bearer " + self._token,
@@ -77,8 +86,8 @@ class Bridge:
         )
         try:
             with self._opener.open(request, timeout=65) as response:
-                raw = response.read(MAX_RESPONSE + 1)
-            if len(raw) > MAX_RESPONSE:
+                raw = response.read(self._max_response + 1)
+            if len(raw) > self._max_response:
                 raise BridgeUnavailable("平台结果过大，请打开对应页面查看")
             value = json.loads(raw)
             if not isinstance(value, dict):
@@ -185,10 +194,14 @@ def serve(bridge: Bridge, source, destination) -> None:
 
 
 def main() -> int:
+    url = os.environ.get("PRISM_CAPABILITY_URL", "")
+    capability_token = os.environ.get("PRISM_CAPABILITY_TOKEN", "")
+    mcp_read_token = os.environ.get("PRISM_MCP_READ_TOKEN", "")
     try:
-        bridge = Bridge(
-            os.environ.get("PRISM_CAPABILITY_URL", ""), os.environ.get("PRISM_CAPABILITY_TOKEN", "")
-        )
+        if not capability_token and mcp_read_token:
+            bridge = Bridge(url, mcp_read_token, endpoint_prefix=MCP_READ_PREFIX)
+        else:
+            bridge = Bridge(url, capability_token)
     except BridgeUnavailable:
         # No stderr diagnostics: configuration can contain sensitive information.
         return 1

@@ -1,6 +1,6 @@
 """Cross-market supply-chain canvas and lead-lag divergence bridge (Futures ↔ Spot ↔ Margin ↔ A-Shares).
 
-Connects all 46 futures varieties to:
+Connects the futures universe to:
 1. Their 4-stage industrial transmission flow (Upstream Resource -> Midstream Margin Valve ->
    Current Futures/Spot/Inventory -> Downstream Application & Mapped A-Share Leaders);
 2. Prism's curated A-share industry graph (`/api/industry/*` categories & tickers);
@@ -10,7 +10,7 @@ Connects all 46 futures varieties to:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import futures, futures_margins, futures_ontology
 
@@ -48,6 +48,12 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("600985", "淮北矿业", "炼焦煤主力矿企", "upstream"),
             EquityAnchor("600019", "宝钢股份", "板材高炉龙头", "downstream"),
             EquityAnchor("000932", "华菱钢铁", "普特钢代表钢企", "downstream"),
+            EquityAnchor("601699", "潞安环能", "喷吹煤与焦煤资源", "upstream"),
+            EquityAnchor("000983", "山西焦煤", "炼焦煤开采与洗选", "upstream"),
+            EquityAnchor("600740", "山西焦化", "焦炉开工与焦炭售价敏感", "midstream"),
+            EquityAnchor("601686", "友发集团", "焊接钢管与镀锌管加工", "downstream"),
+            EquityAnchor("002478", "常宝股份", "能源用无缝钢管加工", "downstream"),
+            EquityAnchor("600569", "安阳钢铁", "高炉冶炼与平板材", "midstream"),
         ),
         transmission_note="焦煤/铁矿决定高炉铁水成本底，焦化毛利反映钢焦博弈；盘面炼钢毛利走阔易刺激钢厂复产并拉动硅铁锰硅招标。",
     ),
@@ -63,6 +69,10 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("600362", "江西铜业", "铜冶炼与加工龙头", "midstream"),
             EquityAnchor("601600", "中国铝业", "氧化铝—电解铝一体化", "midstream"),
             EquityAnchor("000807", "云铝股份", "绿电水电铝弹性标的", "downstream"),
+            EquityAnchor("000603", "盛达资源", "银铅锌多金属矿开采", "upstream"),
+            EquityAnchor("000630", "铜陵有色", "铜冶炼加工与铜精矿", "midstream"),
+            EquityAnchor("600595", "中孚实业", "电解铝及铝精深加工", "midstream"),
+            EquityAnchor("603876", "鼎胜新材", "铝箔加工与电池铝箔", "downstream"),
         ),
         transmission_note="上游矿端与氧化铝供给约束决定成本支撑，电解铝4500万吨产能天花板下，氧化铝让利直接增厚冶炼端盈利。",
     ),
@@ -78,6 +88,10 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("600438", "通威股份", "工业硅—多晶硅料龙头", "midstream"),
             EquityAnchor("601012", "隆基绿能", "单晶硅片与光伏组件", "downstream"),
             EquityAnchor("300750", "宁德时代", "动力与储能电池龙头", "downstream"),
+            EquityAnchor("002240", "盛新锂能", "锂矿原料与锂盐", "upstream"),
+            EquityAnchor("002756", "永兴材料", "云母提锂与碳酸锂", "midstream"),
+            EquityAnchor("001269", "欧晶科技", "光伏硅片用石英坩埚", "downstream"),
+            EquityAnchor("300390", "天华新能", "电池级锂盐生产", "midstream"),
         ),
         transmission_note="工业硅受西南丰枯水电价驱动传导至多晶硅；碳酸锂期现库存消化与A股锂矿/电池排产预期常出现先行或滞后劈叉。",
     ),
@@ -93,6 +107,10 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("600489", "中金黄金", "央企金铜矿山主力", "upstream"),
             EquityAnchor("000975", "山金国际", "低成本金银矿企", "downstream"),
             EquityAnchor("600459", "贵研铂业", "铂族催化与贵金属回收龙头", "downstream"),
+            EquityAnchor("002155", "湖南黄金", "黄金锑矿与冶炼", "upstream"),
+            EquityAnchor("600531", "豫光金铅", "铅冶炼伴生白银提炼", "midstream"),
+            EquityAnchor("002716", "湖南白银", "白银冶炼与深加工", "midstream"),
+            EquityAnchor("600612", "老凤祥", "金饰加工与零售需求", "downstream"),
         ),
         transmission_note="沪金锚定美债实际利率与央行购金，金银比与铂钯价差衡量避险情绪及光伏电子/汽车尾气催化工业需求弹性。",
     ),
@@ -124,6 +142,11 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("600989", "宝丰能源", "煤制烯烃成本标杆", "midstream"),
             EquityAnchor("002493", "荣盛石化", "炼化—PX—PTA芳烃大厂", "midstream"),
             EquityAnchor("601058", "赛轮轮胎", "天然胶/合成胶下游轮胎龙头", "downstream"),
+            EquityAnchor("600938", "中国海油", "海上油气勘探与开采", "upstream"),
+            EquityAnchor("600968", "海油发展", "海上油气生产设施运营", "upstream"),
+            EquityAnchor("000059", "华锦股份", "炼油与烯烃加工一体化", "midstream"),
+            EquityAnchor("600160", "巨化股份", "氟化工原料与制冷剂加工", "downstream"),
+            EquityAnchor("601966", "玲珑轮胎", "乘用车与商用车轮胎制造", "downstream"),
         ),
         transmission_note="原油与煤炭构成国内化工双成本锚；PX—PTA—短纤/瓶片芳烃聚酯链与甲醇MTO烯烃链共同刻画中游装置利润传导。",
     ),
@@ -165,9 +188,9 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
     ),
     "shipping": SupplyChainDef(
         id="shipping",
-        name="集运欧线与外贸航运链",
+        name="集运欧线与跨境航运物流链",
         industry_category="航运港口",
-        upstream_futures=(),
+        upstream_futures=("LU", "FU"),
         midstream_margins=(),
         downstream_futures=("EC",),
         equities=(
@@ -175,8 +198,12 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("601872", "招商轮船", "油散集综合航运", "upstream"),
             EquityAnchor("600018", "上港集团", "上海母港集装箱枢纽", "downstream"),
             EquityAnchor("601598", "中国外运", "跨境货运代理下游", "downstream"),
+            EquityAnchor("600026", "中远海能", "油轮运力与燃料成本观察", "upstream"),
+            EquityAnchor("603565", "中谷物流", "内贸集运与支线运力观察", "midstream"),
+            EquityAnchor("603128", "华贸物流", "跨境货代与国际海运履约", "downstream"),
+            EquityAnchor("601018", "宁波港", "宁波舟山港码头吞吐", "downstream"),
         ),
-        transmission_note="EC期货以三期上海航交所SCFIS欧线结算指数现金交割；年末船司GRI挺价直接影响航运龙头次年长协签约基准价。",
+        transmission_note="EC以三期SCFIS欧线结算指数现金交割。低硫燃料油与燃料油是船燃成本参考，支线、货代和港口提供不同环节的交叉证据。",
     ),
     "financial_macro": SupplyChainDef(
         id="financial_macro",
@@ -193,7 +220,115 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         ),
         transmission_note="国债期货刻画短中超长端无风险利率曲线，四大股指期货（IH/IF/IC/IM）映射大盘红利与中小成长风格强弱及量化对冲贴水。",
     ),
+    "polyester_aromatics": SupplyChainDef(
+        id="polyester_aromatics",
+        name="芳烃聚酯与化纤纺织链",
+        industry_category="能源化工",
+        upstream_futures=("SC", "PX", "BZ", "TA", "EG"),
+        midstream_margins=("ta_pf_spread", "px_ta_margin"),
+        downstream_futures=("PF", "PR", "CY"),
+        equities=(
+            EquityAnchor("600346", "恒力石化", "炼油、芳烃与PTA供应", "upstream"),
+            EquityAnchor("002493", "荣盛石化", "炼化一体化与芳烃供应", "upstream"),
+            EquityAnchor("601233", "桐昆股份", "涤纶长丝与PTA一体化", "midstream"),
+            EquityAnchor("603225", "新凤鸣", "涤纶长丝与短纤", "midstream"),
+            EquityAnchor("000703", "恒逸石化", "PTA与聚酯纤维产销", "midstream"),
+            EquityAnchor("603055", "台华新材", "功能性化纤面料与织造", "downstream"),
+            EquityAnchor("002254", "泰和新材", "氨纶与芳纶纤维应用", "downstream"),
+        ),
+        transmission_note="原油、PX经PTA传导至聚酯短纤及瓶片，乙二醇提供另一条成本腿。纯苯和棉纱分别作为芳烃与织造的关联参照。",
+    ),
+    "glass_building_materials": SupplyChainDef(
+        id="glass_building_materials",
+        name="纯碱玻璃与地产竣工建材链",
+        industry_category="建材氯碱",
+        upstream_futures=("SA", "SH", "JM"),
+        midstream_margins=("sa_fg_spread", "fg_sa_margin"),
+        downstream_futures=("FG", "V", "FB", "BB"),
+        equities=(
+            EquityAnchor("000683", "远兴能源", "天然碱供应与成本", "upstream"),
+            EquityAnchor("600409", "三友化工", "纯碱供应与氯碱联产", "upstream"),
+            EquityAnchor("601636", "旗滨集团", "浮法玻璃与光伏玻璃生产", "midstream"),
+            EquityAnchor("000012", "南玻A", "浮法与建筑节能玻璃", "midstream"),
+            EquityAnchor("600586", "金晶科技", "浮法玻璃与纯碱一体化", "midstream"),
+            EquityAnchor("000786", "北新建材", "石膏板及配套建材", "downstream"),
+            EquityAnchor("002271", "东方雨虹", "建筑防水材料供需", "downstream"),
+            EquityAnchor("002372", "伟星新材", "建筑管道与室内安装", "downstream"),
+        ),
+        transmission_note="纯碱是浮法玻璃主要原料之一，烧碱与PVC并看氯碱平衡。焦煤是煤系成本参照，两板用于交叉观察地产竣工需求。",
+    ),
+    "pulp_paper": SupplyChainDef(
+        id="pulp_paper",
+        name="林浆纸与特种纸包装链",
+        industry_category="轻工制造",
+        upstream_futures=("LG", "SP"),
+        midstream_margins=(),
+        downstream_futures=(),
+        equities=(
+            EquityAnchor("002078", "太阳纸业", "林浆纸一体化与自制浆", "upstream"),
+            EquityAnchor("600966", "博汇纸业", "制浆与白卡纸加工", "midstream"),
+            EquityAnchor("603733", "仙鹤股份", "特种纸开发与生产", "midstream"),
+            EquityAnchor("605007", "五洲特纸", "食品包装纸与工业特种纸", "midstream"),
+            EquityAnchor("002511", "中顺洁柔", "生活用纸与终端消费", "downstream"),
+            EquityAnchor("002831", "裕同科技", "纸质包装设计与加工", "downstream"),
+        ),
+        transmission_note="原木是木材上游的参照，期货纸浆锚定漂针浆。纸企的浆种配方和终端提价兑现决定原料涨跌的传导强度。",
+    ),
+    "agri_livestock_sideline": SupplyChainDef(
+        id="agri_livestock_sideline",
+        name="生猪禽蛋与果品农副链",
+        industry_category="农牧饲渔",
+        upstream_futures=("C", "M", "RM"),
+        midstream_margins=("corn_hog_ratio", "hog_feed_ratio"),
+        downstream_futures=("LH", "JD", "AP", "CJ", "PK"),
+        equities=(
+            EquityAnchor("002714", "牧原股份", "生猪自繁自养与出栏", "midstream"),
+            EquityAnchor("300498", "温氏股份", "生猪与黄羽鸡养殖", "midstream"),
+            EquityAnchor("603477", "巨星农牧", "生猪出栏与饲料加工", "midstream"),
+            EquityAnchor("001201", "东瑞股份", "生猪养殖与供港销售", "midstream"),
+            EquityAnchor("002311", "海大集团", "禽畜饲料与原料采购", "upstream"),
+            EquityAnchor("000876", "新希望", "饲料供应与养殖联动", "upstream"),
+            EquityAnchor("002582", "好想你", "红枣加工与消费", "downstream"),
+            EquityAnchor("000895", "双汇发展", "生猪屠宰与肉品加工", "downstream"),
+        ),
+        transmission_note="玉米、豆粕和菜粕影响养殖饲料成本，生猪与禽蛋需结合出栏和消费判断。苹果、红枣、花生单独观察产地供给与加工需求。",
+    ),
+    "agri_oils": SupplyChainDef(
+        id="agri_oils",
+        name="油籽压榨与油脂饲用链",
+        industry_category="农牧饲渔",
+        upstream_futures=("A", "B", "RS"),
+        midstream_margins=("soy_crush_margin", "oil_meal_ratio", "y_p_spread", "m_rm_spread"),
+        downstream_futures=("M", "RM", "Y", "P", "OI"),
+        equities=(
+            EquityAnchor("600313", "农发种业", "豆类和油料种业", "upstream"),
+            EquityAnchor("300999", "金龙鱼", "油籽压榨与包装食用油", "midstream"),
+            EquityAnchor("000639", "西王食品", "油脂加工与小包装食用油", "midstream"),
+            EquityAnchor("600598", "北大荒", "大豆等农作物种植", "upstream"),
+            EquityAnchor("002311", "海大集团", "蛋白粕饲料消费", "downstream"),
+            EquityAnchor("603336", "宏辉果蔬", "农产品加工及食用油业务观察", "downstream"),
+        ),
+        transmission_note="进口和国产油籽供给通过压榨传导至油脂与蛋白粕，包装食用油需求和饲料配方有不同订单周期。",
+    ),
+    "soft_agri": SupplyChainDef(
+        id="soft_agri",
+        name="粮糖棉与软商品加工链",
+        industry_category="农牧饲渔",
+        upstream_futures=("C", "CF", "SR"),
+        midstream_margins=(),
+        downstream_futures=("CS", "RR", "CY"),
+        equities=(
+            EquityAnchor("000998", "隆平高科", "稻谷与玉米种业", "upstream"),
+            EquityAnchor("600359", "新农开发", "棉种与棉花种植加工", "upstream"),
+            EquityAnchor("000833", "粤桂股份", "甘蔗制糖与糖业产销", "midstream"),
+            EquityAnchor("000930", "中粮科技", "玉米淀粉及发酵深加工", "midstream"),
+            EquityAnchor("000726", "鲁泰A", "棉纺织造与色织面料", "downstream"),
+            EquityAnchor("600737", "中粮糖业", "食糖生产、加工与流通", "downstream"),
+        ),
+        transmission_note="分开观察稻谷与玉米政策、糖料榨季和棉花收获期，再用淀粉与纺织订单核验原料价格传导。",
+    ),
 }
+SUPPLY_CHAINS["financials"] = replace(SUPPLY_CHAINS["financial_macro"], id="financials")
 
 # Reverse map from Prism industry_nodes.category -> linked futures varieties for bidirectional navigation
 INDUSTRY_TO_FUTURES: dict[str, list[dict[str, str]]] = {
@@ -260,6 +395,12 @@ INDUSTRY_TO_FUTURES: dict[str, list[dict[str, str]]] = {
     "航运港口": [
         {"symbol": "EC", "name": "集运欧线", "role": "亚欧集装箱运价指数"},
         {"symbol": "SC", "name": "原油", "role": "船燃能源成本参考"},
+        {"symbol": "LU", "name": "低硫燃料油", "role": "低硫船燃成本参考"},
+        {"symbol": "FU", "name": "燃料油", "role": "燃料油价格参照"},
+    ],
+    "轻工制造": [
+        {"symbol": "LG", "name": "原木", "role": "林木原料背景"},
+        {"symbol": "SP", "name": "纸浆", "role": "针叶浆成本参考"},
     ],
     "AI算力与服务器": [
         {"symbol": "CU", "name": "沪铜", "role": "高速铜缆/覆铜板与散热核心金属"},
@@ -371,7 +512,7 @@ def build_chain_canvas(
     chain = SUPPLY_CHAINS[chain_id]
     eq_quotes = _cached_equity_quotes(chain.equities)
 
-    up_futs = [_sibling_pill(s, code, histories) for s in chain.upstream_futures[:4]]
+    up_futs = [_sibling_pill(s, code, histories) for s in chain.upstream_futures[:5]]
     dn_futs = [_sibling_pill(s, code, histories) for s in chain.downstream_futures[:5]]
     up_eqs = [
         {
@@ -382,7 +523,7 @@ def build_chain_canvas(
         }
         for e in chain.equities
         if e.stage in {"upstream", "midstream"}
-    ][:3]
+    ][:6]
     dn_eqs = [
         {
             "ticker": e.ticker,
@@ -392,7 +533,7 @@ def build_chain_canvas(
         }
         for e in chain.equities
         if e.stage in {"downstream", "midstream"}
-    ][:3]
+    ][:6]
 
     # Stage 1: Upstream Resource & Raw Material
     if up_futs:
@@ -412,25 +553,27 @@ def build_chain_canvas(
         up_metric = "关注停航缩舱与绕行有效运力"
 
     # Stage 2: Midstream Margin Valve
-    collected_margins = [m for m in margins if m.get("status") == "collected" and m.get("values")]
-    if not collected_margins and chain.midstream_margins:
-        # Try any collected margin in the same chain
-        for mid_id in chain.midstream_margins:
-            spec = futures_margins.SPECS_BY_ID.get(mid_id)
-            if spec:
-                cand = futures_margins.compute_margin(spec, histories)
-                if cand.get("status") == "collected":
-                    collected_margins.append(cand)
-                    break
+    collected_margins = {
+        m["id"]: m for m in margins if m.get("id") and m.get("status") == "collected" and m.get("values")
+    }
+    preferred_margin = None
+    for mid_id in chain.midstream_margins:
+        observed = collected_margins.get(mid_id) or futures_margins.compute_margin(
+            futures_margins.SPECS_BY_ID[mid_id], histories
+        )
+        if observed.get("status") == "collected":
+            preferred_margin = observed
+            break
 
-    if collected_margins:
-        m0 = collected_margins[0]
+    if preferred_margin or collected_margins:
+        m0 = preferred_margin or next(iter(collected_margins.values()))
         mv = m0["values"]
         pct = mv.get("pct_5y") if mv.get("pct_5y") is not None else mv.get("pct_1y")
         pct_str = f" · {mv['span_label']} {pct}% 分位" if pct is not None else ""
         mid_title = m0["name"]
         mid_metric = f"{mv['current']} {m0['unit']}{pct_str}"
-        mid_badge = "利润偏高" if (pct or 50) >= 70 else "成本挤压" if (pct or 50) <= 30 else "中枢均衡"
+        rank = pct if pct is not None else 50
+        mid_badge = "盘面分位偏高" if rank >= 70 else "盘面分位偏低" if rank <= 30 else "中枢均衡"
         mid_detail = (
             f"公式 {m0['formula']}（同日 {m0['data_as_of']} 对齐复算）：{mv.get('hint', '')}。{m0['notice']}"
         )

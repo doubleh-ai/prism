@@ -29,6 +29,9 @@ PLATFORM_TOOLS = (
     "futures_spot_history",
     "market_quote",
     "market_fundamentals",
+    "ashare_calendar",
+    "etf_share_flows",
+    "equity_valuation_percentiles",
     "market_kline",
     "market_search",
     "indicator_list",
@@ -57,6 +60,8 @@ MAX_CLAIM_ARGUMENT_BYTES = 131072
 _ARGUMENT_BYTES = {"research_record_claims": MAX_CLAIM_ARGUMENT_BYTES}
 MAX_OUTPUT_BYTES = 120000
 _CUSTOM = {
+    "market_thermometer": ("读取A股指数均线量能与期货风向标", "platform_data"),
+    "etf_opportunity_pool": ("读取场内核心ETF池与期股映射信号", "platform_data"),
     "platform_guide": ("查阅Prism平台功能指南", "platform_data"),
     "portfolio_risk": ("核对我的持仓风险", "portfolio_snapshot"),
     "futures_intelligence": ("读取期货V2分位与产业利润", "platform_data"),
@@ -177,6 +182,14 @@ def _custom_definitions():
     from .discovery import SCHEMA
 
     return [
+        *[
+            {
+                "name": name,
+                "description": _CUSTOM[name][0] + "。仅返回公开观测，缺项保留，供研究参考。",
+                "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+            }
+            for name in ("market_thermometer", "etf_opportunity_pool")
+        ],
         {
             "name": "platform_guide",
             "description": "查阅 Prism 投研工作台的权威功能说明书与操作指南。凡用户询问平台任何模块怎么用、按钮在哪里、T+1影子模拟盘有什么作用、算仓条件单如何与同花顺/东方财富联动、持仓截图导入隐私机制、外盘期货与比价怎么看、风向雷达GLOBAL作战简报或弹窗提醒怎么开、如何发图片或上报Bug等问题，必须优先调用本工具获取准确官方说明，严禁凭空猜测平台功能。",
@@ -834,7 +847,7 @@ class NativeTools:
                 )
             ):
                 raise NativeToolError("invalid_arguments")
-        elif name == "portfolio_risk":
+        elif name in ("portfolio_risk", "market_thermometer", "etf_opportunity_pool"):
             if arguments:
                 raise NativeToolError("invalid_arguments")
         elif name == "futures_intelligence":
@@ -1493,6 +1506,13 @@ class NativeTools:
             if renderer is not None and output["ok"]:
                 await self._register_market_evidence(output, arguments, call_id, name, renderer)
             return output
+        if name in ("market_thermometer", "etf_opportunity_pool"):
+            from ..market_thermometer import fetch_curated_etf_pool, fetch_market_thermometer
+
+            data = await (
+                fetch_market_thermometer() if name == "market_thermometer" else fetch_curated_etf_pool()
+            )
+            return {"ok": True, "data": self._safe(data), "refs": [], "source_kind": "platform_data"}
         if name == "platform_guide":
             from ..platform_guide import lookup_platform_guide
 

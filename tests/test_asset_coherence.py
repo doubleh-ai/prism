@@ -78,6 +78,9 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
     assert "trade_suite" in lookup_platform_guide(query="怎么用T+1模拟盘")["matched_topics"]
     assert "lhb_board" in lookup_platform_guide(query="盘后龙虎榜怎么看")["matched_topics"]
     assert "screener_indicators" in lookup_platform_guide(query="指标实验室在哪里")["matched_topics"]
+    for query in ("如何查看防雷日历", "ETF份额净申购底背离", "估值分位和股息率"):
+        assert lookup_platform_guide(query=query)["matched_topics"][0] == "market_kline"
+    assert lookup_platform_guide(query="细分产业链中盘弹性标的")["matched_topics"][0] == "futures_global"
 
     # 3. Guided tours (`app.tour.js` + `futures.js`) and Hover Glossary (`app.radar.js`)
     tour_js = (root / "static/js/app.tour.js").read_text("utf-8")
@@ -94,5 +97,10 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
         "进口平价",
         "MACD 趋势动能 (12,26,9)",
         "以损定量算仓",
+        "限售解禁",
+        "份额净申赎",
+        "聪明钱底背离",
+        "五年估值分位",
+        "股息率TTM",
     ):
         assert f"'{term}'" in radar_js, f"Missing hover glossary term '{term}' in app.radar.js"

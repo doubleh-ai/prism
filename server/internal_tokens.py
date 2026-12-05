@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import os
 import stat
+from collections import Counter
 from pathlib import Path
 
 from .credential_permissions import is_private_file
@@ -20,6 +21,7 @@ SLOTS = {
     "review": ("PRISM_FEEDBACK_REVIEW_TOKEN", "feedback-review-token"),
     "progress": ("PRISM_FEEDBACK_PROGRESS_TOKEN", "feedback-progress-token"),
     "worker": ("PRISM_FEEDBACK_WORKER_TOKEN", "feedback-worker-token"),
+    "mcp_read": ("PRISM_MCP_READ_TOKEN", "mcp-read-token"),
 }
 
 
@@ -90,14 +92,17 @@ def _files(directory):
 
 
 def load_tokens():
-    """Return only closed slots; invalid configuration disables machine auth."""
+    """Load bound service identities and disable slots that share a credential."""
     directory = os.environ.get(DIRECTORY_ENV)
     if directory is None:
-        return {
+        tokens = {
             role: value if _valid(value := os.environ.get(env, "")) else ""
             for role, (env, _) in SLOTS.items()
         }
-    try:
-        return _files(directory)
-    except (OSError, ValueError, UnicodeError, RuntimeError):
-        return dict.fromkeys(SLOTS, "")
+    else:
+        try:
+            tokens = _files(directory)
+        except (OSError, ValueError, UnicodeError, RuntimeError):
+            return dict.fromkeys(SLOTS, "")
+    occurrences = Counter(tokens.values())
+    return {role: value if occurrences[value] == 1 else "" for role, value in tokens.items()}
