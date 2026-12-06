@@ -341,7 +341,11 @@ Object.assign(App, {
   },
   _loadWatchlist: async function() {
     var owner = this.user || '';
-    if (this._watchlistOwner !== owner) { this._watchlist = []; this._watchlistOwner = owner; }
+    if (this._watchlistOwner !== owner) {
+      this._watchlist = [];
+      this._watchlistOwner = owner;
+      this._renderWatchlist();
+    }
     var sequence = this._watchlistReadSeq = (this._watchlistReadSeq || 0) + 1;
     try {
       var response = await this.api('/api/watchlist');
@@ -365,7 +369,12 @@ Object.assign(App, {
       var current = (await response.json()).items || [];
       if (owner !== self.user) return null;
       var changed = mutate(current);
-      if (changed === false) { self._watchlist = current; self._renderWatchlist(); return false; }
+      if (changed === false) {
+        self._watchlist = current;
+        self._watchlistOwner = owner;
+        self._renderWatchlist();
+        return false;
+      }
       var saved = await self.api('/api/watchlist', {method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({items:current.map(function(item){return {ticker:item.ticker,name:item.name};})})});
       if (!saved.ok) throw new Error('save failed');
       var data = await saved.json();
@@ -406,6 +415,7 @@ Object.assign(App, {
     }, 'watchlist_remove');
   },
   _renderWatchlist: function() {
+    if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     var el = document.getElementById('watchlist');
     if (!el) return;
     var count = document.getElementById('watchlistCount');

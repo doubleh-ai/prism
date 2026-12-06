@@ -4,6 +4,15 @@ All notable changes to Prism are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- 自选股、指标编辑、风向雷达、圈内情报及复盘标签更新后，随行 Agent 即时同步当前工作区上下文。
+- 工作台内部链接原地切换，保留 Agent 会话和欢迎面板。股票与期货页面在首次渲染时恢复桌面 Agent 抽屉的开合状态和宽度。
+- 去除工作区切换时的层叠入场动画，龙虎榜切换时复用已加载的数据，筛选与搜索保留标题和统计卡片。
+- Agent 分屏时顶栏使用紧凑入口，避免快捷键、风向状态和主题按钮重叠。静态资源统一至 `?v=231`。
+
 ## [v0.30.0] - 2026-12-07
 
 ### Added

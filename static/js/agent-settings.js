@@ -14,8 +14,40 @@
 
   function byId(id) { return document.getElementById(id); }
 
+  function setText(node, text) {
+    if (node && node.textContent !== text) node.textContent = text;
+  }
+
   function read(key, session = false) {
     try { return (session ? sessionStorage : localStorage).getItem(key); } catch (error) { return null; }
+  }
+
+  // This script runs in the head, before either workspace can paint its shell.
+  if (window.innerWidth > 900) {
+    const width = parseInt(read('prism-copilot-width') || '', 10);
+    if (width >= 380 && width <= 920) root.style.setProperty('--copilot-w', width + 'px');
+    const state = read('prism_copilot_state', true);
+    if (state === 'docked' || state === 'expanded') {
+      root.dataset.copilotRestore = state;
+      root.classList.add('copilot-hydrating');
+    }
+  }
+
+  function hydrateDock(workbenchId, shellId, launcherId) {
+    const state = root.dataset.copilotRestore;
+    if (!state) return;
+    const workbench = byId(workbenchId);
+    workbench?.classList.add('copilot-split');
+    workbench?.classList.toggle('copilot-wide', state === 'expanded');
+    byId(shellId)?.setAttribute('data-copilot-state', state);
+    const launcher = byId(launcherId);
+    if (launcher) {
+      launcher.hidden = true;
+      launcher.setAttribute('aria-expanded', 'true');
+    }
+    delete root.dataset.copilotRestore;
+    window.requestAnimationFrame(() => window.requestAnimationFrame(() => root.classList.remove('copilot-hydrating')));
+    return state;
   }
 
   function write(key, value, session = false) {
@@ -71,14 +103,14 @@
     const positionStatus = dialog?.querySelector('[data-agent-status="position"]');
     const personaStatus = dialog?.querySelector('[data-agent-status="persona"]');
     const modelStatus = dialog?.querySelector('[data-agent-status="model"]');
-    if (positionStatus) positionStatus.textContent = hub ? positionText + ' · ' + watchCount + ' 条启用的守望规则' : '状态待读取';
-    if (personaStatus) personaStatus.textContent = profile ? (profile.configured ? '画像已启用' : '画像待配置') : '状态待读取';
-    if (modelStatus) modelStatus.textContent = window.PrismUserModel?.settingsStatus?.() ?? '状态待读取';
+    setText(positionStatus, hub ? positionText + ' · ' + watchCount + ' 条启用的守望规则' : '状态待读取');
+    setText(personaStatus, profile ? (profile.configured ? '画像已启用' : '画像待配置') : '状态待读取');
+    setText(modelStatus, window.PrismUserModel?.settingsStatus?.() ?? '状态待读取');
 
     const summary = document.querySelector('.agent-header-summary');
     if (summary) {
       const text = position?.configured ? positionText : (profile?.configured ? '已定制' : '设置');
-      summary.textContent = '全域随行 · ' + text;
+      setText(summary, '全域随行 · ' + text);
     }
   }
 
@@ -145,34 +177,115 @@
 
   function updateEntry({module, open: isOpen, topbar, rail, label, modTag, hint}) {
     const name = modules[module] || modules.quote;
-    if (label) label.textContent = '随行 Agent · 已联动' + name;
-    if (modTag) modTag.textContent = '已联动：' + name;
-    if (hint) hint.textContent = '当前已同步「' + name + '」盘面上下文，点击提问或让 Agent 代操作工作台…';
+    setText(label, '随行 Agent · 已联动' + name);
+    setText(modTag, '已联动：' + name);
+    setText(hint, '当前已同步「' + name + '」盘面上下文，点击提问或让 Agent 代操作工作台…');
     for (const button of [topbar, rail]) {
       if (!button) continue;
-      button.classList.toggle('is-active', isOpen);
-      button.setAttribute('aria-expanded', String(isOpen));
+      if (button.classList.contains('is-active') !== isOpen) button.classList.toggle('is-active', isOpen);
+      if (button.getAttribute?.('aria-expanded') !== String(isOpen)) button.setAttribute('aria-expanded', String(isOpen));
     }
   }
 
-  function welcomeMarkup(module, {canNavigate = () => true} = {}) {
-    const pills = Object.entries(modules).filter(([id]) => id === module || canNavigate(id)).map(([id, label]) =>
+  function welcomeMarkup(module, visibleModules) {
+    const pills = visibleModules.map(id =>
       '<button type="button" class="cp-module-pill' + (id === module ? ' is-current' : '') + '" data-agent-module="' + id + '"' +
-      (id === module ? ' aria-current="true"' : '') + '>' + label + '</button>').join('');
+      (id === module ? ' aria-current="true"' : '') + '>' + modules[id] + '</button>').join('');
     return '<section class="cp-cross-module-card" aria-label="跨模块随行">' +
       '<strong>跨模块全域随行 · 同一会话不断线</strong><nav class="cp-module-pills" aria-label="联动工作区">' + pills + '</nav>' +
       '<p>切换左侧任意工作区会自动同步当前盘面数据，并可让 Agent 直接代建指标、启动选股或定位图表。</p></section>';
   }
 
-  function bindWelcome(container, {navigate}) {
-    const card = container?.querySelector('.cp-cross-module-card');
-    card?.addEventListener('click', event => {
+  function bindWelcome(container, navigate) {
+    const card = container.querySelector?.('.cp-cross-module-card');
+    card?.addEventListener?.('click', event => {
       const button = event.target.closest('[data-agent-module]');
       if (button && !button.classList.contains('is-current')) navigate?.(button.dataset.agentModule);
     });
   }
 
+  function displayText(value) {
+    return window.redactSourceText ? window.redactSourceText(value) : String(value ?? '');
+  }
+
+  function escapeText(value) {
+    return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  function starterMarkup(starters, attribute) {
+    return starters.map((starter, index) =>
+      '<button type="button" class="cp-starter-card" ' + attribute + '="' + index + '">' +
+      '<div class="cp-starter-card__body"><strong>' + escapeText(displayText(starter.title)) +
+      '</strong><span>' + escapeText(displayText(starter.sub)) + '</span></div>' +
+      '<i class="cp-starter-card__arr" aria-hidden="true">→</i></button>').join('');
+  }
+
+  function bindStarters(container, attribute, onStarter) {
+    container.querySelectorAll?.('[' + attribute + ']').forEach((button, index) => {
+      button.onclick = () => onStarter(index);
+    });
+  }
+
+  function capabilityErrorMarkup(error) {
+    if (!error) return '';
+    return '<div class="cp-welcome__err" role="status"><span>' + escapeText(error) + '</span>' +
+      ' <button type="button" class="workbench-inline-retry" data-workbench-retry="capabilities">重试</button></div>';
+  }
+
+  function renderWelcome(list, {
+    module, description, starterLabel, starters, starterAttribute, onStarter, navigate,
+    canNavigate = () => true, className = 'cp-welcome', capabilityError = ''
+  }) {
+    const visibleModules = Object.keys(modules).filter(id => id === module || canNavigate(id));
+    const contextText = '已感知视口 · ' + displayText(description);
+    const starterKey = starters.map(starter => starter.title + '\u0001' + starter.sub).join('\u0002');
+    const errorText = displayText(capabilityError);
+    const first = list.firstElementChild;
+    const existing = first?.classList?.contains?.('cp-welcome') ? first : null;
+    const card = existing?.querySelector?.('.cp-cross-module-card');
+    const context = existing?.querySelector?.('.cp-welcome__ctx span');
+    const starterList = existing?.querySelector?.('.cp-starter-list');
+    if (!existing?.dataset || !card?.querySelectorAll || !context || !starterList || list.querySelector?.('.msg')) {
+      list.innerHTML = '<div class="' + className + '">' + welcomeMarkup(module, visibleModules) +
+        '<div class="cp-welcome__ctx"><i class="status-dot live"></i><span>' + escapeText(contextText) + '</span></div>' +
+        '<div class="cp-welcome__sec-lbl">' + starterLabel + '</div>' +
+        '<div class="cp-starter-list">' + starterMarkup(starters, starterAttribute) + '</div>' +
+        capabilityErrorMarkup(errorText) + '</div>';
+      if (list.firstElementChild?.dataset) list.firstElementChild.dataset.starterKey = starterKey;
+      bindWelcome(list, navigate);
+      bindStarters(list, starterAttribute, onStarter);
+      return;
+    }
+
+    const pills = Array.from(card.querySelectorAll('.cp-module-pill'));
+    if (pills.length !== visibleModules.length || pills.some((pill, index) => pill.dataset.agentModule !== visibleModules[index])) {
+      card.insertAdjacentHTML('afterend', welcomeMarkup(module, visibleModules));
+      card.remove();
+      bindWelcome(existing, navigate);
+    } else {
+      for (const pill of pills) {
+        const active = pill.dataset.agentModule === module;
+        if (pill.classList.contains('is-current') !== active) pill.classList.toggle('is-current', active);
+        if (active && pill.getAttribute('aria-current') !== 'true') pill.setAttribute('aria-current', 'true');
+        if (!active && pill.hasAttribute('aria-current')) pill.removeAttribute('aria-current');
+      }
+    }
+
+    setText(context, contextText);
+
+    if (existing.dataset.starterKey !== starterKey) {
+      starterList.innerHTML = starterMarkup(starters, starterAttribute);
+      bindStarters(starterList, starterAttribute, onStarter);
+      existing.dataset.starterKey = starterKey;
+    }
+
+    const error = existing.querySelector('.cp-welcome__err');
+    if (!error && errorText) existing.insertAdjacentHTML('beforeend', capabilityErrorMarkup(errorText));
+    else if (error && !errorText) error.remove();
+    else if (error) setText(error.querySelector('span'), errorText);
+  }
+
   window.PrismAgentSettings = {
-    configure, open, updateEntry, welcomeMarkup, bindWelcome, syncControls, syncStatus
+    configure, hydrateDock, open, updateEntry, renderWelcome, syncControls, syncStatus
   };
 })();

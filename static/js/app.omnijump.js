@@ -283,26 +283,18 @@
   function navigate(item) {
     close();
     const app = window.App;
+    let targetHref = item.href;
     if (item.kind === 'stock' || item.kind === 'watchlist') {
-      if (onPrism() && app && typeof app._selectStock === 'function') {
-        if (typeof app._openMarketNav === 'function') app._openMarketNav('quote');
-        else if (typeof app.switchMode === 'function') app.switchMode('market');
-        app._selectStock(item.code, item.name);
-      } else {
-        window.location.href = '/prism?mode=market&ticker=' + encodeURIComponent(item.code);
-      }
+      targetHref = '/prism?mode=market&ticker=' + encodeURIComponent(item.code) + '&name=' + encodeURIComponent(item.name);
     } else if (item.kind === 'futures' || item.kind === 'global_futures') {
       const param = item.kind === 'futures' ? 'symbol' : 'global';
-      window.location.href = '/futures?' + param + '=' + encodeURIComponent(item.code);
-    } else if (item.href) {
-      window.location.href = item.href;
-    } else if (onPrism() && app) {
-      if (item.marketTab && typeof app._openMarketNav === 'function') app._openMarketNav(item.marketTab);
-      else app.switchMode(item.mode);
-    } else {
+      targetHref = '/futures?' + param + '=' + encodeURIComponent(item.code);
+    } else if (!targetHref) {
       const aliases = { screener: 'screener', library: 'indicators' };
-      window.location.href = '/prism?mode=' + encodeURIComponent(aliases[item.marketTab] || item.mode);
+      targetHref = '/prism?mode=' + encodeURIComponent(aliases[item.marketTab] || item.mode);
     }
+    if (app && typeof app.navigateInternalUrl === 'function' && app.navigateInternalUrl(targetHref)) return;
+    window.location.href = targetHref;
   }
 
   function setCategory(kind) {

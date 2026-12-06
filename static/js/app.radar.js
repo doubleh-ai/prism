@@ -24,6 +24,12 @@
     return esc(str).replace(/'/g, '&#39;');
   }
 
+  function navigateToPrism(targetHref) {
+    var app = window.App;
+    if (app && typeof app.navigateInternalUrl === 'function' && app.navigateInternalUrl(targetHref)) return;
+    window.location.href = targetHref;
+  }
+
   function toast(msg) {
     if (window.App && typeof window.App._toast === 'function') {
       window.App._toast(msg);
@@ -576,6 +582,15 @@
   }
 
   window.PrismRadar = {
+    getContextSummary: function () {
+      var events = state.feed && state.feed.events;
+      if (!Array.isArray(events)) return '风向雷达 · 全球与国内实时催化';
+      var counts = state.feed.counts || {};
+      var total = counts.total ?? events.length;
+      var t0 = counts.T0 ?? events.filter(function (event) { return event.tier === 'T0'; }).length;
+      return '风向雷达 · 实时催化（共 ' + total + ' 条' + (t0 ? ' · T0 ' + t0 + ' 条' : '') + '）';
+    },
+
     init: function () {
       if (state.initialized) return;
       state.initialized = true;
@@ -607,7 +622,6 @@
     renderWorkspace: async function () {
       renderWorkspaceView();
       await this.fetchFeed({ bg: true });
-      renderWorkspaceView();
     },
 
     toggleBrowserNotify: async function () {
@@ -634,11 +648,7 @@
 
     openWorkspace: function () {
       this.closeDrawer();
-      if (window.App && typeof window.App.switchMode === 'function') {
-        window.App.switchMode('radar');
-      } else {
-        window.location.href = '/prism?mode=radar';
-      }
+      navigateToPrism('/prism?mode=radar');
     },
 
     selectEvent: function (eventId) {
@@ -658,13 +668,7 @@
         return;
       }
       if (kind === 'stock') {
-        if (window.App && typeof window.App.switchMode === 'function') {
-          window.App._marketWorkspaceTab = 'quote';
-          window.App.switchMode('market');
-          if (typeof window.App._selectStock === 'function') window.App._selectStock(code);
-        } else {
-          window.location.href = '/prism';
-        }
+        navigateToPrism('/prism?mode=market&ticker=' + encodeURIComponent(code));
       }
     },
 
@@ -689,6 +693,7 @@
         state.feed = await r.json();
         announceNewEvents(state.feed);
         updateTopbarPill(state.feed);
+        if (window.App && window.App._refreshCopilotContextBar) window.App._refreshCopilotContextBar();
         var dlg = document.getElementById('radarDrawerDialog');
         if (dlg && dlg.open) renderFeedList();
         var panel = document.getElementById('radarPanel');
@@ -704,6 +709,7 @@
         if (r.ok) {
           state.feed = await r.json();
           updateTopbarPill(state.feed);
+          if (window.App && window.App._refreshCopilotContextBar) window.App._refreshCopilotContextBar();
           renderFeedList();
           var panel = document.getElementById('radarPanel');
           if (panel && panel.style.display !== 'none') renderWorkspaceView();
@@ -764,7 +770,6 @@
       if (dlg && !dlg.open) dlg.showModal();
       renderFeedList();
       await this.fetchFeed({ bg: false });
-      renderFeedList();
     },
 
     closeDrawer: function () {
@@ -784,13 +789,9 @@
 
     jumpStock: function (ticker, name) {
       this.closeDrawer();
-      if (window.App && typeof window.App._selectStock === 'function') {
-        window.App.switchMode('market');
-        if (window.App._showMarketWorkspace) window.App._showMarketWorkspace('quote');
-        window.App._selectStock(ticker, name);
-      } else {
-        window.location.href = '/prism?mode=market&ticker=' + encodeURIComponent(ticker);
-      }
+      var href = '/prism?mode=market&ticker=' + encodeURIComponent(ticker);
+      if (name) href += '&name=' + encodeURIComponent(name);
+      navigateToPrism(href);
     },
 
     askAgent: function (eventId) {
@@ -804,7 +805,7 @@
       if (window.App && typeof window.App.intervene === 'function') {
         window.App.intervene(prompt, 'prism-research', 'compact');
       } else {
-        window.location.href = '/prism?mode=market&copilot=open';
+        navigateToPrism('/prism?mode=market&copilot=open');
       }
     }
   };

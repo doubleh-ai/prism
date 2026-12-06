@@ -26,8 +26,8 @@ class TestCopilotAndPersonaStaticContract:
         assert 'id="feedbackDialog"' not in html
         assert 'data-mode="analysis"' not in html
         assert 'data-mode="industry"' not in html
-        assert "copilot.css?v=230" in html
-        assert "app.copilot.js?v=230" in html
+        assert "copilot.css?v=231" in html
+        assert "app.copilot.js?v=231" in html
         assert "_currentPageContext" in copilot_js
         assert "_autoAdaptCopilotWidth" in copilot_js
         assert "openLatestInReader" in copilot_js
@@ -80,7 +80,7 @@ class TestCopilotAndPersonaStaticContract:
             assert f'id="{topbar}"' in markup and f'id="{rail}"' in markup
             assert 'data-agent-entry="spotlight"' in markup
             assert f'id="{module_tag}"' in markup and f'id="{hint}"' in markup
-            assert "agent-settings.js?v=230" in markup
+            assert '<script src="/static/js/agent-settings.js?v=231"></script>' in markup.split("</head>")[0]
             assert "__AGENT_SETTINGS__" not in markup
 
         app = render_template("app.html")
@@ -90,11 +90,10 @@ class TestCopilotAndPersonaStaticContract:
 
     def test_workspace_and_popover_animations_release_fixed_containing_blocks(self):
         css = Path("static/css/copilot.css").read_text(encoding="utf-8")
-        for name in ("prismStageIn", "prismPopIn"):
-            end = re.search(rf"@keyframes {name}\s*\{{[^}}]+\}}\s*to\s*\{{([^}}]+)\}}", css)
-            assert end, name
-            assert re.search(r"\btransform:\s*none;", end[1]), name
-            assert not re.search(rf"animation:\s*{name}[^;]*\b(?:both|forwards)\b", css), name
+        assert "prismStageIn" not in css
+        end = re.search(r"@keyframes prismPopIn\s*\{[^}]+\}\s*to\s*\{([^}]+)\}", css)
+        assert end and re.search(r"\btransform:\s*none;", end[1])
+        assert not re.search(r"animation:\s*prismPopIn[^;]*\b(?:both|forwards)\b", css)
 
     def test_futures_template_mounts_unified_rail_and_copilot(self):
         futures_html = Path("templates/futures.html").read_text(encoding="utf-8")
@@ -105,7 +104,8 @@ class TestCopilotAndPersonaStaticContract:
         assert 'id="futuresRailCollapseBtn"' in futures_html
         assert 'id="futuresMenuPersonaBtn"' in futures_html
         assert 'href="/prism?mode=radar"' in futures_html
-        assert "futures-copilot.js?v=230" in futures_html
+        assert 'id="futuresCopilotShell"' in futures_html
+        assert "futures-copilot.js?v=231" in futures_html
         assert "PrismFuturesCopilot" in futures_copilot
         assert "futuresPersonaDialog" in futures_copilot
         assert "futuresReaderDialog" in futures_copilot
@@ -225,7 +225,7 @@ class TestServiceWorkerCachePolicy:
 
     def test_sw_uses_network_first_for_navigation(self):
         sw = Path("static/sw.js").read_text(encoding="utf-8")
-        assert "prism-workbench-v230" in sw
+        assert "prism-shell-v231" in sw
         assert "ev.request.mode === 'navigate'" in sw
         assert "cache: 'no-store'" in sw
         assert "client.navigate(client.url)" not in sw
@@ -245,7 +245,7 @@ def test_indicator_overlay_reuses_current_chart_kline():
     market_js = Path("static/js/app.market.js").read_text(encoding="utf-8")
     sw = Path("static/sw.js").read_text(encoding="utf-8")
 
-    assert "app.indicator-chart.js?v=230" in template
+    assert "app.indicator-chart.js?v=231" in template
     assert "app.indicator-chart.js" in sw
     assert "payload.kline" in js
     assert "this._lastKline.slice(-200)" in js
@@ -278,7 +278,7 @@ def test_client_diagnostics_static_contract():
     diagnostics = Path("static/js/app.diagnostics.js").read_text(encoding="utf-8")
     sw = Path("static/sw.js").read_text(encoding="utf-8")
 
-    assert "app.diagnostics.js?v=230" in template
+    assert "app.diagnostics.js?v=231" in template
     assert "render_object_artifact" in diagnostics
     assert "chart_blank" in diagnostics
     assert "/api/diagnostics/client" in diagnostics
@@ -303,8 +303,8 @@ def test_login_and_app_share_release_cache_version():
     login = Path("templates/login.html").read_text(encoding="utf-8")
     app = Path("templates/app.html").read_text(encoding="utf-8")
 
-    assert "app.css?v=230" in login
-    assert "app.css?v=230" in app
+    assert "app.css?v=231" in login
+    assert "app.css?v=231" in app
 
 
 def test_market_sidebar_search_discards_stale_responses():
@@ -346,7 +346,7 @@ def test_full_market_screener_workbench_static_contract():
     assert 'id="marketScanResults"' in html
     assert 'id="marketScanHistory"' in html
     assert 'id="indicatorPreview"' in html
-    assert "app.screener.js?v=230" in html
+    assert "app.screener.js?v=231" in html
     assert '"/api/indicators/" + encodeURIComponent(id) + "/scan-jobs"' in screener
     assert '"/api/indicators/universe/summary?markets="' in screener
     assert "_scheduleScanPoll" in screener
@@ -466,7 +466,7 @@ def test_chat_inline_report_reader_contract():
 def test_omnijump_assets_on_both_workbenches():
     for name in ("app.html", "futures.html"):
         html = (Path("templates") / name).read_text(encoding="utf-8")
-        assert "app.omnijump.js?v=230" in html
+        assert "app.omnijump.js?v=231" in html
         assert 'id="omniJumpBtn"' in html
         assert html.index('id="omniJumpBtn"') < html.index('id="radarTopbarPill"')
     sw = Path("static/sw.js").read_text(encoding="utf-8")

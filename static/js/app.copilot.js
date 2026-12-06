@@ -142,9 +142,10 @@
   }
 
   var origNewConv = App.newConv;
+  var restoredDock = window.PrismAgentSettings?.hydrateDock?.('appShell', 'copilotShell', 'copilotLauncher');
 
   Object.assign(App, {
-    _copilotState: 'closed',
+    _copilotState: restoredDock || 'closed',
     _copilotSplit: true,
     _copilotUserWidth: 0,
     _copilotAutoWidened: false,
@@ -243,7 +244,7 @@
       this._refreshCopilotContextBar();
       try {
         var saved = sessionStorage.getItem('prism_copilot_state');
-        if (saved === 'docked' || saved === 'expanded') {
+        if (this._copilotState === 'closed' && (saved === 'docked' || saved === 'expanded')) {
           this.openCopilot(saved, true);
         }
       } catch (e) {}
@@ -559,14 +560,14 @@
         return {
           surface: 'event_radar',
           response_mode: rmode,
-          summary: '风向雷达 · 全球与国内实时催化'
+          summary: window.PrismRadar?.getContextSummary?.() || '风向雷达 · 全球与国内实时催化'
         };
       }
       if (mode === 'intel') {
         return {
           surface: 'circle_intel',
           response_mode: rmode,
-          summary: '圈内情报与策略共享池'
+          summary: window.PrismIntel?.getContextSummary?.() || '圈内情报与策略共享池'
         };
       }
       if (mode === 'lhb') {
@@ -751,72 +752,40 @@
 
     showWelcome: function () {
       var list = document.getElementById('msgList');
-      if (!list) return;
+      var settings = window.PrismAgentSettings;
+      if (!list || !settings) return;
       var ctxBar = document.getElementById('copilotContextBar');
-      if (ctxBar) ctxBar.hidden = true;
+      if (ctxBar && !ctxBar.hidden) ctxBar.hidden = true;
 
       var ctx = this._currentPageContext ? (this._currentPageContext() || {}) : {};
-      var desc = ctx.summary || '行情工作区';
-      var starters = this._buildContextualStarters ? this._buildContextualStarters(ctx) : [];
-      this._welcomeStarters = starters;
+      this._welcomeStarters = this._buildContextualStarters ? this._buildContextualStarters(ctx) : [];
 
       var self = this;
-      var settings = window.PrismAgentSettings;
-      var welcomeCard = settings ? settings.welcomeMarkup(this._copilotModule(), {
+      settings.renderWelcome(list, {
+        module: this._copilotModule(),
+        description: ctx.summary || '行情工作区',
+        starterLabel: '针对当前画面的快捷提问',
+        starters: this._welcomeStarters,
+        starterAttribute: 'data-cp-starter',
+        capabilityError: this._capabilityError,
         canNavigate: function (module) {
           if (module === 'screener') return self.hasFeature('quant_screener');
           if (module === 'library') return self.hasFeature('indicator_lab');
           return true;
+        },
+        navigate: function (module) { self._openCopilotModule(module); },
+        onStarter: function (idx) {
+          var item = self._welcomeStarters[idx];
+          if (!item) return;
+          if (!self.model) {
+            var inp = document.getElementById('input');
+            if (inp) { inp.value = item.prompt; inp.focus(); }
+            if (self._toast) self._toast('已填入提问草稿 · 请先在运维控制台激活可用模型后再发送');
+            return;
+          }
+          self.intervene(item.prompt, item.skill, item.mode);
         }
-      }) : '';
-      var capErr = this._capabilityError
-        ? '<div class="cp-welcome__err" role="status">' + esc(this._capabilityError) + ' <button type="button" class="workbench-inline-retry" data-workbench-retry="capabilities">重试</button></div>'
-        : '';
-
-      list.innerHTML =
-        '<div class="cp-welcome">' +
-          welcomeCard +
-          '<div class="cp-welcome__ctx">' +
-            '<i class="status-dot live"></i>' +
-            '<span>已感知视口 · ' + esc(desc) + '</span>' +
-          '</div>' +
-          '<div class="cp-welcome__sec-lbl">针对当前画面的快捷提问</div>' +
-          '<div class="cp-starter-list">' +
-            starters.map(function (st, idx) {
-              return (
-                '<button type="button" class="cp-starter-card" data-cp-starter="' + idx + '">' +
-                  '<div class="cp-starter-card__body">' +
-                    '<strong>' + esc(st.title) + '</strong>' +
-                    '<span>' + esc(st.sub) + '</span>' +
-                  '</div>' +
-                  '<i class="cp-starter-card__arr" aria-hidden="true">→</i>' +
-                '</button>'
-              );
-            }).join('') +
-          '</div>' +
-          capErr +
-        '</div>';
-
-      if (settings) {
-        settings.bindWelcome(list, {
-          navigate: function (module) { self._openCopilotModule(module); }
-        });
-      }
-      if (typeof list.querySelectorAll === 'function') {
-        list.querySelectorAll('[data-cp-starter]').forEach(function (btn, idx) {
-          btn.onclick = function () {
-            var item = starters[idx];
-            if (!item) return;
-            if (!self.model) {
-              var inp = document.getElementById('input');
-              if (inp) { inp.value = item.prompt; inp.focus(); }
-              if (self._toast) self._toast('已填入提问草稿 · 请先在运维控制台激活可用模型后再发送');
-              return;
-            }
-            self.intervene(item.prompt, item.skill, item.mode);
-          };
-        });
-      }
+      });
     },
 
     _refreshCopilotContextBar: function () {
@@ -825,13 +794,15 @@
       var labelEl = document.getElementById('copilotCtxLabel');
       var ctxBar = document.getElementById('copilotContextBar');
       var desc = ctx.summary || '投研工作台';
-      if (subEl) subEl.textContent = '已感知：' + desc;
-      if (labelEl) labelEl.textContent = '当前关联：' + desc;
+      var launcherText = '已感知：' + desc;
+      var contextText = '当前关联：' + desc;
+      if (subEl && subEl.textContent !== launcherText) subEl.textContent = launcherText;
+      if (labelEl && labelEl.textContent !== contextText) labelEl.textContent = contextText;
       this._syncCopilotEntry();
       if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
 
       var hasMsgs = !!(this.msgs && this.msgs.length > 0);
-      if (ctxBar) ctxBar.hidden = !hasMsgs;
+      if (ctxBar && ctxBar.hidden !== !hasMsgs) ctxBar.hidden = !hasMsgs;
       if (!hasMsgs && this.showWelcome) {
         this.showWelcome();
       }

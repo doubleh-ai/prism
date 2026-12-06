@@ -4,13 +4,17 @@
 (function () {
   'use strict';
 
+  var CACHE_TTL_MS = 5 * 60 * 1000;
   var state = {
     tab: 'ashare', // 'ashare' | 'futures'
     selectedDate: '',
     filter: 'all', // 'all' | 'inst_buy' | 'net_buy' | 'net_sell' | 'gem_star'
     query: '',
     ashareData: null,
+    ashareCachedAt: 0,
+    ashareRequestDate: '',
     futuresData: null,
+    futuresCachedAt: 0,
     ashareLoading: false,
     ashareError: '',
     loading: false,
@@ -20,6 +24,7 @@
     seatMap: {} // key: ticker + '@' + date -> payload
   };
 
+  var _ashareReq = null;
   var _futuresReq = null;
 
   function esc(s) {
@@ -47,30 +52,45 @@
     return v.toFixed(0);
   }
 
-  async function loadAshare(forceDate) {
+  async function loadAshare(date, opts) {
+    var isBg = opts && opts.bg;
+    var request = { date: date || '' };
+    if (_ashareReq && _ashareReq.date === request.date) {
+      if (!isBg && !state.ashareData) render();
+      return;
+    }
+    _ashareReq = request;
     state.ashareLoading = true;
     state.ashareError = '';
-    render();
+    if (!state.ashareData) render();
     try {
-      var q = forceDate ? ('?date=' + encodeURIComponent(forceDate)) : '';
+      var q = request.date ? ('?date=' + encodeURIComponent(request.date)) : '';
       var resp = await App.api('/api/lhb/ashare' + q);
       if (!resp.ok) throw new Error('读取盘后龙虎榜失败');
       var data = await resp.json();
+      if (_ashareReq !== request) return;
+      var changed = !isBg || JSON.stringify(data) !== JSON.stringify(state.ashareData);
       state.ashareData = data;
-      state.selectedDate = data.trade_date || forceDate || '';
+      state.ashareCachedAt = Date.now();
+      if (opts && opts.selectDate) state.ashareRequestDate = request.date;
+      state.selectedDate = data.trade_date || request.date;
       state.ashareLoading = false;
-      if (data.items && data.items.length && !state.activeTicker) {
-        state.activeTicker = data.items[0].ticker;
+      if (changed) {
+        var items = data.items || [];
+        if (!items.some(function (item) { return item.ticker === state.activeTicker; })) {
+          state.activeTicker = items.length ? items[0].ticker : '';
+        }
         loadStockSeats(state.activeTicker, state.selectedDate);
-      } else if (state.activeTicker && state.selectedDate) {
-        loadStockSeats(state.activeTicker, state.selectedDate);
+        if (state.tab === 'ashare') render();
       }
-      render();
       if (!state.futuresData && !_futuresReq) loadFutures({ bg: true });
     } catch (e) {
+      if (_ashareReq !== request) return;
       state.ashareLoading = false;
       state.ashareError = (e && e.message) ? e.message : '网络异常，请稍后重试';
-      render();
+      if (!isBg && state.tab === 'ashare') render();
+    } finally {
+      if (_ashareReq === request) _ashareReq = null;
     }
   }
 
@@ -116,14 +136,21 @@
 
     // Defer the request until its promise has been assigned, including synchronous failures.
     var request = Promise.resolve().then(async function () {
+      var changed = !isBg;
       try {
         var resp = await App.api(url);
         if (!resp.ok) throw new Error('读取期货持仓龙虎榜失败');
         var data = await resp.json();
-        if (_futuresReq === request) state.futuresData = data;
+        if (_futuresReq === request) {
+          changed = changed || !!state.error || JSON.stringify(data) !== JSON.stringify(state.futuresData);
+          state.futuresData = data;
+          state.futuresCachedAt = Date.now();
+          state.error = '';
+        }
       } catch (e) {
-        if (_futuresReq === request && (!isBg || state.tab === 'futures')) {
+        if (_futuresReq === request && (!isBg || (state.tab === 'futures' && !state.futuresData))) {
           state.error = (e && e.message) ? e.message : '网络异常，请稍后重试';
+          changed = true;
         }
       } finally {
         // A forced refresh can supersede the silent prefetch.
@@ -131,7 +158,7 @@
           _futuresReq = null;
           state.loading = false;
           state.refreshing = false;
-          if (state.tab === 'futures') render();
+          if (changed && state.tab === 'futures') render();
         }
       }
     });
@@ -253,28 +280,9 @@
     return '<div class="lhb-seat-box" data-mode="' + mode + '"><h4>' + esc(title) + '</h4>' + rows + '</div>';
   }
 
-  function renderAshareView() {
-    var d = state.ashareData;
-    if (state.ashareLoading && !d) {
-      return '<div class="lhb-empty">正在汇总沪深京盘后龙虎榜与机构席位数据…</div>';
-    }
-    if (state.ashareError && !d) {
-      return '<div class="lhb-empty">' + esc(state.ashareError) + ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>';
-    }
-    if (!d) return '';
-    var sum = d.summary || {};
-    var dates = d.available_dates || [];
+  function renderAshareRows() {
     var filtered = filteredAshareItems();
-
-    var dateOpts = dates.map(function (dt) {
-      return '<option value="' + esc(dt) + '"' + (dt === state.selectedDate ? ' selected' : '') + '>' + esc(dt) + ' 盘后</option>';
-    }).join('');
-
-    var bulletsHtml = (sum.bullets || []).map(function (b) {
-      return '<li>' + esc(b) + '</li>';
-    }).join('');
-
-    var listRows = filtered.length ? filtered.map(function (it) {
+    return filtered.length ? filtered.map(function (it) {
       var active = it.ticker === state.activeTicker ? ' is-active' : '';
       var chgCls = it.change_pct > 0 ? 'up' : (it.change_pct < 0 ? 'down' : '');
       var instBadge = '';
@@ -296,6 +304,25 @@
         '</tr>'
       );
     }).join('') : '<tr><td colspan="5" class="lhb-empty">当前筛选条件下暂无上榜个股</td></tr>';
+  }
+
+  function renderAshareView() {
+    var d = state.ashareData;
+    if (state.ashareLoading && !d) {
+      return '<div class="lhb-empty">正在汇总沪深京盘后龙虎榜与机构席位数据…</div>';
+    }
+    if (state.ashareError && !d) {
+      return '<div class="lhb-empty">' + esc(state.ashareError) + ' <button type="button" class="lhb-act-btn" id="lhbRetryBtn">重试</button></div>';
+    }
+    if (!d) return '';
+    var sum = d.summary || {};
+    var dates = d.available_dates || [];
+    var dateOpts = dates.map(function (dt) {
+      return '<option value="' + esc(dt) + '"' + (dt === state.selectedDate ? ' selected' : '') + '>' + esc(dt) + ' 盘后</option>';
+    }).join('');
+    var bulletsHtml = (sum.bullets || []).map(function (b) {
+      return '<li>' + esc(b) + '</li>';
+    }).join('');
 
     return (
       '<section class="lhb-hero" data-tone="' + esc(sum.tone || 'neutral') + '">' +
@@ -332,7 +359,7 @@
           '<div class="lhb-table-scroll">' +
             '<table class="lhb-table">' +
               '<thead><tr><th>标的 / 异动摘要</th><th class="num">涨跌幅</th><th class="num">换手</th><th class="num">龙虎榜净额</th><th>机构动向</th></tr></thead>' +
-              '<tbody>' + listRows + '</tbody>' +
+              '<tbody>' + renderAshareRows() + '</tbody>' +
             '</table>' +
           '</div>' +
         '</div>' +
@@ -467,15 +494,33 @@
     if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
   }
 
+  function bindAshareRows(root) {
+    var rows = root.querySelectorAll('[data-lhb-pick]');
+    rows.forEach(function (tr) {
+      tr.onclick = function () {
+        var tk = tr.getAttribute('data-lhb-pick');
+        state.activeTicker = tk;
+        rows.forEach(function (r) {
+          r.classList.toggle('is-active', r.getAttribute('data-lhb-pick') === tk);
+        });
+        if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
+        loadStockSeats(tk, state.selectedDate);
+      };
+    });
+  }
+
+  function updateAshareRows(root) {
+    var body = root.querySelector('.lhb-table tbody');
+    if (!body) return;
+    body.innerHTML = renderAshareRows();
+    bindAshareRows(body);
+  }
+
   function bindEvents(root) {
     root.querySelectorAll('[data-lhb-tab]').forEach(function (btn) {
       btn.onclick = function () {
         var next = btn.getAttribute('data-lhb-tab');
-        if (next === state.tab) return;
-        state.tab = next;
-        if (next === 'futures' && !state.futuresData) loadFutures();
-        else if (next === 'ashare' && !state.ashareData) loadAshare();
-        else render();
+        if (next !== state.tab) open(next);
       };
     });
     var refBtn = root.querySelector('#lhbRefreshBtn');
@@ -496,36 +541,28 @@
     if (dateSel) {
       dateSel.onchange = function () {
         state.activeTicker = '';
-        loadAshare(dateSel.value);
+        loadAshare(dateSel.value, { selectDate: true });
       };
     }
-    root.querySelectorAll('[data-lhb-flt]').forEach(function (b) {
+    var filters = root.querySelectorAll('[data-lhb-flt]');
+    filters.forEach(function (b) {
       b.onclick = function () {
-        state.filter = b.getAttribute('data-lhb-flt');
-        render();
+        var filter = b.getAttribute('data-lhb-flt');
+        if (filter === state.filter) return;
+        state.filter = filter;
+        filters.forEach(function (pill) { pill.classList.toggle('active', pill === b); });
+        updateAshareRows(root);
       };
     });
     var sInput = root.querySelector('#lhbSearchInput');
     if (sInput) {
       sInput.oninput = function () {
+        if (state.query === sInput.value) return;
         state.query = sInput.value;
-        var pos = sInput.selectionStart || sInput.value.length;
-        render();
-        var nextInput = document.getElementById('lhbSearchInput');
-        if (nextInput) { nextInput.focus(); try { nextInput.setSelectionRange(pos, pos); } catch (e) {} }
+        updateAshareRows(root);
       };
     }
-    root.querySelectorAll('[data-lhb-pick]').forEach(function (tr) {
-      tr.onclick = function () {
-        var tk = tr.getAttribute('data-lhb-pick');
-        state.activeTicker = tk;
-        root.querySelectorAll('[data-lhb-pick]').forEach(function (r) {
-          r.classList.toggle('is-active', r.getAttribute('data-lhb-pick') === tk);
-        });
-        if (window.App && typeof App._refreshCopilotContextBar === 'function') App._refreshCopilotContextBar();
-        loadStockSeats(tk, state.selectedDate);
-      };
-    });
+    bindAshareRows(root);
     root.querySelectorAll('[data-lhb-fut]').forEach(function (tr) {
       tr.onclick = function () {
         var sym = tr.getAttribute('data-lhb-fut');
@@ -565,18 +602,27 @@
     }
   }
 
-  window.PrismLhb = {
-    open: function (subTab) {
-      if (subTab === 'futures' || subTab === 'ashare') state.tab = subTab;
-      if (state.tab === 'futures' && !state.futuresData) loadFutures();
-      else if (state.tab === 'ashare' && !state.ashareData) loadAshare();
-      else {
-        render();
-        if (state.tab === 'ashare' && !state.futuresData && !_futuresReq) {
-          loadFutures({ bg: true });
+  function open(subTab) {
+    if (subTab === 'futures' || subTab === 'ashare') state.tab = subTab;
+    if (state.tab === 'futures' && !state.futuresData) {
+      loadFutures();
+    } else if (state.tab === 'ashare' && !state.ashareData) {
+      loadAshare();
+    } else {
+      render();
+      if (state.tab === 'futures') {
+        if (Date.now() - state.futuresCachedAt >= CACHE_TTL_MS) loadFutures({ bg: true });
+      } else {
+        if (!_ashareReq && Date.now() - state.ashareCachedAt >= CACHE_TTL_MS) {
+          loadAshare(state.ashareRequestDate, { bg: true });
         }
+        if (!state.futuresData && !_futuresReq) loadFutures({ bg: true });
       }
-    },
+    }
+  }
+
+  window.PrismLhb = {
+    open: open,
     getContextSummary: function () {
       if (state.tab === 'futures') {
         var futuresDate = state.futuresData && state.futuresData.data_as_of;

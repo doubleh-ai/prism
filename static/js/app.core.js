@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '230',
+  _clientAssetVersion: '231',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -146,7 +146,8 @@ var App = {
       if (!ev.target.closest || !ev.target.closest('#accountMenuWrap')) App._closeAccountMenu();
     });
     var savedTheme = localStorage.getItem('cl-theme') === 'dark' ? 'dark' : 'light';
-    document.documentElement.className = savedTheme;
+    document.documentElement.classList.toggle('dark', savedTheme === 'dark');
+    document.documentElement.classList.toggle('light', savedTheme === 'light');
     document.documentElement.setAttribute('data-theme', savedTheme);
     localStorage.removeItem('cl-wide');
     this._restoreShellChromeState();
@@ -164,53 +165,10 @@ var App = {
         try { reg.update(); } catch(e) {}
       }).catch(function(){});
     }
-    var reqMode = params.get('mode');
-    var linkedTicker = params.get('ticker') || '';
     var savedPillar = '';
     try { savedPillar = localStorage.getItem('prism-last-pillar:' + this.user) || ''; } catch(e) {}
-    if (reqMode === 'radar' || params.get('radar')) {
-      this._mode = '';
-      this.switchMode('radar');
-    } else if (reqMode === 'lhb') {
-      this._mode = '';
-      this.switchMode('lhb');
-    } else if (reqMode === 'intel') {
-      this._mode = '';
-      this.switchMode('intel');
-    } else if (reqMode === 'reports' || params.has('claim')) {
-      this._researchLibraryTab = 'journal';
-      this._mode = '';
-      this.switchMode('reports');
-    } else if (reqMode === 'screener' && this.hasFeature('quant_screener')) {
-      this._marketWorkspaceTab = 'screener';
-      this._mode = '';
-      this.switchMode('market');
-    } else if ((reqMode === 'indicators' || reqMode === 'library') && this.hasFeature('indicator_lab')) {
-      this._marketWorkspaceTab = 'library';
-      this._mode = '';
-      this.switchMode('market');
-    } else if (params.has('mode') || linkedTicker) {
-      this._marketWorkspaceTab = 'quote';
-      this._mode = '';
-      this.switchMode('market');
-      if (linkedTicker && this._selectStock) this._selectStock(linkedTicker, params.get('name') || '');
-    } else if (savedPillar === 'radar') {
-      this._mode = '';
-      this.switchMode('radar');
-    } else if (savedPillar === 'lhb') {
-      this._mode = '';
-      this.switchMode('lhb');
-    } else if (savedPillar === 'intel') {
-      this._mode = '';
-      this.switchMode('intel');
-    } else if (savedPillar === 'reports') {
-      this._mode = '';
-      this.switchMode('reports');
-    } else {
-      this._marketWorkspaceTab = 'quote';
-      this._mode = '';
-      this.switchMode('market');
-    }
+    this._mode = '';
+    this._openPrismWorkspace(params, ['radar', 'lhb', 'intel', 'reports'].includes(savedPillar) ? savedPillar : 'market');
     var linkedConversation = params.get('conv');
     if (params.get('copilot') === 'persona' && this.openPersonaDialog) {
       this.openPersonaDialog();
@@ -382,6 +340,60 @@ var App = {
     setTimeout(function() {
       if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
     }, 200);
+  },
+
+  navigateInternalUrl: function(rawHref) {
+    if (window.location.pathname !== '/prism') return false;
+    var url;
+    try { url = new URL(rawHref, window.location.origin); } catch (e) { return false; }
+    if (url.origin !== window.location.origin || url.pathname !== '/prism') return false;
+
+    var params = url.searchParams;
+    var runId = params.get('run_id');
+    this._openPrismWorkspace(params, runId ? '' : 'market');
+    var conv = params.get('conv');
+    var copilot = params.get('copilot');
+    if (copilot === 'persona') this.openPersonaDialog();
+    else if (copilot === 'open' || conv) this.openCopilot('docked', true);
+    if (conv) this.openConv(conv);
+    if (runId) this._openResearchRun(runId);
+
+    try {
+      if (window.history && window.location.href !== url.href) {
+        window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+      }
+    } catch (e) {}
+    return true;
+  },
+
+  _openPrismWorkspace: function(params, fallbackMode) {
+    var mode = params.get('mode');
+    var radar = params.get('radar');
+    var ticker = params.get('ticker');
+    var hasClaim = params.has('claim');
+    if (mode === 'radar' || radar) {
+      this.switchMode('radar');
+      if (radar && window.PrismRadar) window.PrismRadar.selectEvent(radar);
+    } else if (mode === 'lhb' || mode === 'intel') {
+      this.switchMode(mode);
+    } else if (mode === 'reports' || hasClaim) {
+      var tab = params.get('tab') || (hasClaim ? 'journal' : (this._researchLibraryTab || 'reports'));
+      if (this._mode !== 'reports') {
+        this._researchLibraryTab = tab;
+        this.switchMode('reports');
+      } else if (tab !== this._researchLibraryTab) {
+        this._setResearchLibraryTab(tab);
+      }
+    } else if (mode === 'screener' && this.hasFeature('quant_screener')) {
+      this._openMarketNav('screener');
+    } else if ((mode === 'indicators' || mode === 'library') && this.hasFeature('indicator_lab')) {
+      this._openMarketNav('library');
+    } else if (params.has('mode') || ticker || fallbackMode === 'market') {
+      this._openMarketNav('quote');
+      if (ticker) this._selectStock(ticker, params.get('name') || '');
+    } else if (fallbackMode) {
+      this.switchMode(fallbackMode);
+    }
   },
 
   _openMarketNav: function(tab) {
@@ -717,6 +729,14 @@ var App = {
 /* ═══ Event Bindings ═══ */
 window.__PRISM_ASSET_V__ = App._clientAssetVersion;
 document.addEventListener('DOMContentLoaded', function() { App.init(); });
+
+document.addEventListener('click', function(event) {
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  var anchor = event.target && event.target.closest && event.target.closest('a[href]');
+  if (!anchor || (anchor.target && anchor.target.toLowerCase() !== '_self') ||
+      anchor.hasAttribute('download') || anchor.hasAttribute('data-knowledge-claim')) return;
+  if (App.navigateInternalUrl(anchor.getAttribute('href'))) event.preventDefault();
+});
 document.getElementById('msgList').addEventListener('scroll', function() { App._updateTOC(); });
 window.addEventListener('resize', function() { App._buildTOC(); });
 document.addEventListener('click', function(e) {

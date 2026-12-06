@@ -7,7 +7,7 @@ Object.assign(App, {
   _initReports: function() {
     var shell = document.getElementById('appShell');
     if (shell) shell.classList.add('collapsed');
-    this._setResearchLibraryTab('journal');
+    this._setResearchLibraryTab(this._researchLibraryTab);
   },
 
   _setResearchLibraryTab: function(tab) {

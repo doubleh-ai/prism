@@ -502,6 +502,25 @@ html[data-theme="dark"] body.futures-with-rail {
   width: min(820px, calc(100vw - 68px));
 }
 
+/* Apply the stored desktop layout while the workbench scripts load. */
+html[data-copilot-restore] .copilot-shell[data-copilot-state="closed"] {
+  transform: none;
+  pointer-events: auto;
+}
+html[data-copilot-restore="expanded"] .copilot-shell {
+  width: min(820px, calc(100vw - 68px));
+}
+html[data-copilot-restore] .agent-entry-launcher {
+  display: none !important;
+}
+html.copilot-hydrating :is(.copilot-shell, .main, .futures-shell, .futures-shell-main) {
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+}
+
 .copilot-resizer {
   position: absolute;
   left: -4px;
@@ -542,11 +561,13 @@ body.copilot-resizing .futures-shell-main {
 }
 
 @media (min-width: 1120px) {
+  html[data-copilot-restore] :is(.app-shell .main, .futures-shell .futures-shell-main),
   .app-shell.copilot-split .main,
   .futures-shell.copilot-split .futures-shell-main {
     margin-right: var(--copilot-w, 480px);
     transition: margin-right 0.22s cubic-bezier(0.4, 0, 0.2, 1);
   }
+  html[data-copilot-restore="expanded"] :is(.app-shell .main, .futures-shell .futures-shell-main),
   .app-shell.copilot-split.copilot-wide .main,
   .futures-shell.copilot-split.copilot-wide .futures-shell-main {
     margin-right: min(820px, calc(100vw - 240px));
@@ -1961,9 +1982,11 @@ details.ref-fold[open] .ref-fold__hint {
 .radar-topbar-pill {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  min-width: 70px;
+  flex-shrink: 1;
+  gap: 6px;
   height: 30px;
-  padding: 0 12px;
+  padding: 0 8px;
   line-height: 1;
   box-sizing: border-box;
   border-radius: 999px;
@@ -2009,6 +2032,9 @@ details.ref-fold[open] .ref-fold__hint {
   border-radius: 999px;
   background: var(--accent, #2d6b58);
   flex-shrink: 0;
+}
+.radar-topbar-pill .radar-dot {
+  margin-right: 0;
 }
 .radar-topbar-pill.is-t0 .radar-dot {
   background: #d93025;
@@ -7360,6 +7386,7 @@ html[data-theme="dark"] .futures-shell-main::before {
 
 .topbar,
 .futures-topbar {
+  container: workbench-topbar / inline-size;
   background: rgba(247, 248, 244, 0.80) !important;
   -webkit-backdrop-filter: saturate(165%) blur(16px);
   backdrop-filter: saturate(165%) blur(16px);
@@ -7848,17 +7875,7 @@ html[data-theme="dark"] .futures-fund-ai-btn {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 4px 14px rgba(138, 187, 158, 0.18);
 }
 
-/* 7. Staggered workspace animations. Keep their final styles unanimated so fixed overlays use the viewport. */
-@keyframes prismStageIn {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.996);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
+/* 7. Data visualization motion. */
 @keyframes prismBarGrow {
   from {
     transform: scaleX(0);
@@ -7867,59 +7884,6 @@ html[data-theme="dark"] .futures-fund-ai-btn {
     transform: scaleX(1);
   }
 }
-
-.market-panel,
-#analysisPanel,
-#reportsPanel,
-#radarWarroom,
-#intelPanelInner,
-#lhbPanelInner,
-#journalVaultPanel,
-.market-workspace-view.active {
-  animation: prismStageIn 0.28s var(--prism-spring) backwards;
-}
-.lhb-hero,
-.futures-radar,
-.radar-briefing-bar,
-.intel-composer-card,
-.futures-causal-hero,
-.futures-fund-research,
-.market-quote-card,
-.reports-lib-hero {
-  animation: prismStageIn 0.3s var(--prism-spring) backwards;
-}
-.lhb-filter-bar,
-.futures-archetype-bar,
-.intel-toolbar,
-.radar-filter-bar,
-.indicator-translate-bar,
-.market-screener-layout > aside {
-  animation: prismStageIn 0.32s var(--prism-spring) 0.035s backwards;
-}
-.lhb-main-split,
-.lhb-table-card,
-.futures-group:nth-of-type(1),
-.futures-global-group,
-.futures-panels,
-.futures-chain-canvas,
-.chain-deep-panel,
-.market-screener-layout > .market-scan-output,
-.indicator-library-layout > *,
-.reports-lib-grid,
-.journal-list {
-  animation: prismStageIn 0.34s var(--prism-spring) 0.065s backwards;
-}
-.futures-group:nth-of-type(2) {
-  animation: prismStageIn 0.36s var(--prism-spring) 0.095s backwards;
-}
-.lhb-kpi:nth-child(1),
-.journal-kpi-card:nth-child(1) { animation: prismStageIn 0.28s var(--prism-spring) 0.02s backwards; }
-.lhb-kpi:nth-child(2),
-.journal-kpi-card:nth-child(2) { animation: prismStageIn 0.28s var(--prism-spring) 0.05s backwards; }
-.lhb-kpi:nth-child(3),
-.journal-kpi-card:nth-child(3) { animation: prismStageIn 0.28s var(--prism-spring) 0.08s backwards; }
-.lhb-kpi:nth-child(4),
-.journal-kpi-card:nth-child(4) { animation: prismStageIn 0.28s var(--prism-spring) 0.11s backwards; }
 
 .lhb-seat-bar,
 .futures-tile-pct-track > *,
@@ -8075,6 +8039,7 @@ html[data-theme="dark"] .topbar-account-menu {
   align-items: center;
   justify-content: center;
   flex: none;
+  overflow: hidden;
   gap: 6px;
   height: 32px;
   padding: 0 9px;
@@ -8264,6 +8229,9 @@ html.dark .copilot-exec-toggle .exec-opt.active { color: var(--bg); }
   align-items: center;
   gap: 6px;
   min-width: 0;
+  max-width: 100%;
+  flex-shrink: 0;
+  overflow: hidden;
   height: 30px;
   padding: 0 8px;
   border: 1px solid var(--border2);
@@ -8315,6 +8283,49 @@ html:not([data-agent-entry="rail"]) .icon-rail-agent-btn { display: none; }
 .agent-entry-edge,
 .agent-entry-spotlight,
 .agent-entry-invoke { display: none; }
+
+:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__text {
+  display: none;
+}
+:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__mobile {
+  display: inline;
+}
+@media (max-width: 1220px) {
+  .topbar-agent-pill__text { display: none; }
+  .topbar-agent-pill__mobile { display: inline; }
+}
+
+:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar {
+  gap: 6px;
+  padding-inline: 10px;
+}
+@media (min-width: 901px) and (max-width: 1220px) {
+  :is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar {
+    gap: 4px;
+    padding-inline: 6px;
+  }
+}
+@container workbench-topbar (max-width: 430px) {
+  .topbar-divider,
+  .topbar-ver-pill,
+  .topbar-account-name,
+  .topbar button[aria-label="操作指引"],
+  #futures-help-btn { display: none; }
+  .workbench-page-title { min-width: 1.75em; }
+  .topbar button.tb { flex-shrink: 0; }
+}
+@container workbench-topbar (max-width: 310px) {
+  .omni-topbar-pill { width: 26px; padding-inline: 0; }
+  .omni-pill-text,
+  .omni-pill-kbd,
+  .topbar-account-caret,
+  .topbar-agent-pill img { display: none; }
+  .radar-topbar-pill { min-width: 46px; max-width: 65px; gap: 3px; padding-inline: 4px; }
+  .topbar-agent-pill { padding-inline: 5px; }
+  .topbar button.tb { width: 24px; }
+  .topbar-account-btn { padding-inline: 3px; }
+  .futures-topbar-actions { gap: 4px; }
+}
 
 @media (min-width: 901px) {
   html[data-agent-entry="edge"] .agent-entry-launcher {
@@ -8632,11 +8643,9 @@ html:not([data-agent-entry="edge"], [data-agent-entry="rail"]) .agent-entry-invo
 .cp-module-pill.is-current::before { content: '●'; margin-inline-end: 4px; font-size: 8px; }
 
 @media (max-width: 640px) {
-  .topbar-agent-pill { flex-shrink: 0; height: 28px; padding-inline: 6px; }
-  .topbar-agent-pill__text,
+  .topbar-agent-pill { height: 28px; padding-inline: 6px; }
   .topbar-agent-pill__kbd,
   .copilot-settings-btn span { display: none; }
-  .topbar-agent-pill__mobile { display: inline; }
   .agent-settings-dialog .persona-dialog__hd,
   .agent-settings-body { padding: 10px; }
   .agent-settings-dialog .persona-dialog__hd h2 { font-size: 15px; }
