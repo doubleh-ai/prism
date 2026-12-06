@@ -432,11 +432,20 @@ class Manager:
             _CURRENT.reset(token)
             lease.release()
 
-    def start(self, kind, function, *, parent=None, persist=None):
+    def start(self, kind, function, *, parent=None, persist=None, independent=False):
         """Own the background task independently of its HTTP waiters."""
         if not callable(function) or (kind in DURABLE_KINDS and not callable(persist)):
             fail("owned_work_contract_required")
-        lease = self.admit(kind, parent=parent, persist_required=persist is not None)
+        if independent and parent is not None:
+            fail("independent_work_cannot_have_parent")
+        # A durable job with its own stored identity must finish independently
+        # of the request or agent that started it, under the same drain policy.
+        token = _CURRENT.set(None) if independent else None
+        try:
+            lease = self.admit(kind, parent=parent, persist_required=persist is not None)
+        finally:
+            if token is not None:
+                _CURRENT.reset(token)
 
         async def run():
             token = _CURRENT.set(lease)

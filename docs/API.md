@@ -35,7 +35,7 @@ Signed-in users enter at `/` and open research at `/prism`.
 
 Research chat uses Prism's owned direct HTTP runtime. The entire application prohibits Claude Code CLI execution or fallback; external Skills and retired MCP adapters are not execution backends. This reference describes repository source, not an instance's deployment state. Implementation and migration limits are in [Native Agent](native-agent-framework.md) and [Project Guide](PROJECT_GUIDE.md).
 
-- `GET /api/agent/workflows` and `GET /api/agent/tools`: authenticated native method/tool catalogs.
+- `GET /api/agent/workflows` and `GET /api/agent/tools`: authenticated Native method and tool catalogs. The tool catalog returns `{"capabilities":[...]}`.
 - `POST /api/agent/chat/stream`: authenticated, CSRF-protected research start. Provide `question` and an existing owned `conv_id`; a stable `request_id` deduplicates the same input. Optional `model` and one `workflow` select the configured model and method. Reusing an identifier with different input returns 409.
 - Conversation creation and Native research start also accept `X-Prism-Account` as an optional browser context fence. A value that differs from the authenticated account returns 409 before creation or model admission. It is not a login credential; clients without the header still require the same authentication and record ownership.
 - `GET /api/agent/runs/{run_id}` and `/events?after_seq=N`: owned status and ordered persisted events.
@@ -50,6 +50,12 @@ Endpoints are JSON over HTTP unless a stream or file is documented.
 Authentication is via a session
 cookie (`token`) issued by `/api/login`. The cookie is `HttpOnly`
 and `Secure` when configured; `SameSite=strict` by default.
+
+The Native `platform_guide` tool accepts an optional `query` of at most 120
+characters and an optional `topic`. Use `all` for the catalog or choose
+`overview`, `lhb_board`, `futures_global`, `radar_intel`, `market_kline`,
+`screener_indicators`, or `copilot_privacy`. The guide returns section
+summaries and their entry paths.
 
 ## Standalone read-only MCP
 
@@ -508,6 +514,11 @@ use `{"t":"platform_call","call":record}`. `{"status":"..."}` carries visible
 operational notices; it is not model reasoning. Methods are versioned built-in
 prompts, with no external Skill loading or execution fallback.
 
+`agent.event: "ui_intent"` carries a `ui_intent` envelope with
+`protocol: "prism.ui_intent.v1"`, `action_id`, `label`, `view`, `params` and
+optional `focus_id`. Scan intents are available as soon as the job starts.
+`research_finalized` includes the boolean `report_worthy` recommendation.
+
 ### Platform capabilities and call history
 
 These read endpoints require the normal authenticated session and return
@@ -526,8 +537,8 @@ Each call record includes `call_id`, `run_id`, `capability_id`, `label`,
 `status` (`running`, `completed`, or `failed`), `conv_id`, `created_at`,
 `completed_at`, `input_summary`, `result_summary`, `source_kind`, and
 `target: {"view": "...", "id": "...", "ticker": "..."}`. Optional target
-fields are omitted when they do not apply. Views are `market`, `industry`,
-`indicators`, `screener`, `reports`, and `analysis`.
+fields are omitted when they do not apply. Views are `market`, `futures`,
+`industry`, `indicators`, `screener`, `reports`, and `analysis`.
 
 Capability results link to existing records; **navigation does not execute
 the capability again**. `scan_start` creates a task and advertises
@@ -563,6 +574,14 @@ Body: `{"conv_id": "..."}`
 - 200: `{"ok": true|false}` (false if no process was running).
 
 ## Reports
+
+### `POST /api/reports/archive-message`
+
+Archive an owned, completed Native Agent answer. Send `{"run_id":"…"}`
+with the session cookie and `X-Requested-With: XMLHttpRequest`. A successful
+request returns `{"ok":true,"report":{…}}`. Repeating the request returns the
+same snapshot. Conversation reads expose the snapshot ID as `archived_report_id`
+on the assistant payload while the report exists in the library.
 
 ### `GET /api/convs/{cid}/reports`
 

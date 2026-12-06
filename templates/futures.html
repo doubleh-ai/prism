@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" class="light" data-theme="light">
+<html lang="zh-CN" class="light" data-theme="light" data-agent-entry="spotlight">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -14,16 +14,17 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=224">
-  <link rel="stylesheet" href="/static/css/portal.css?v=224">
-  <link rel="stylesheet" href="/static/css/futures.css?v=224">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=224">
-  <script src="/static/js/futures-brief.js?v=224" defer></script>
-  <script src="/static/js/futures.js?v=224" defer></script>
-  <script src="/static/js/futures-copilot.js?v=224" defer></script>
-  <script src="/static/js/app.radar.js?v=224" defer></script>
-  <script src="/static/js/app.intel.js?v=224" defer></script>
-  <script src="/static/js/app.omnijump.js?v=224" defer></script>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=230">
+  <link rel="stylesheet" href="/static/css/portal.css?v=230">
+  <link rel="stylesheet" href="/static/css/futures.css?v=230">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=230">
+  <script src="/static/js/futures-brief.js?v=230" defer></script>
+  <script src="/static/js/futures.js?v=230" defer></script>
+  <script src="/static/js/agent-settings.js?v=230" defer></script>
+  <script src="/static/js/futures-copilot.js?v=230" defer></script>
+  <script src="/static/js/app.radar.js?v=230" defer></script>
+  <script src="/static/js/app.intel.js?v=230" defer></script>
+  <script src="/static/js/app.omnijump.js?v=230" defer></script>
 </head>
 <body class="futures-with-rail">
   <a class="skip-link" href="#main">跳至主要内容</a>
@@ -31,10 +32,14 @@
   <div class="futures-shell" id="futuresShell">
     <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
       <a class="icon-rail-brand" href="/prism" title="Prism">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=224#mark"/></svg>
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=230#mark"/></svg>
         <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
       </a>
 
+      <button type="button" class="icon-rail-btn icon-rail-agent-btn" id="futuresRailAgentBtn" onclick="PrismFuturesCopilot.toggle()" title="跨全模块随行投研 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
+        <img src="/static/agent-mark.svg?v=230" width="18" height="18" alt="" aria-hidden="true">
+        <span class="rail-label">随行 Agent<small class="rail-agent-sub">跨模块</small></span>
+      </button>
       <span class="rail-section-label">研究空间</span>
       <a class="icon-rail-btn" href="/prism?mode=market" title="行情工作区">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 19V5m0 14h16M8 15.5l3-4 3 2.2 4.5-6.2" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -61,7 +66,7 @@
         <span class="rail-label">研究与复盘</span>
       </a>
 
-      <span class="rail-section-label rail-section-second" data-feature-gate="quant_screener,indicator_lab,exec_ticket,shadow_paper,holdings_ocr" hidden>筛选与实盘</span>
+      <span class="rail-section-label rail-section-second" data-feature-gate="quant_screener,indicator_lab" hidden>量化研究</span>
       <a class="icon-rail-btn" data-feature-gate="quant_screener" hidden href="/prism?mode=screener" title="全市场选股">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h9m4 0h3M13 5v4M4 12h4m4 0h8M8 10v4M4 17h11m4 0h1M15 15v4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         <span class="rail-label">全市场选股</span>
@@ -69,10 +74,6 @@
       <a class="icon-rail-btn mobile-rail-hide" data-feature-gate="indicator_lab" hidden href="/prism?mode=indicators" title="指标实验室">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15.5 4.5c-2.1 0-3 1.3-3.4 3.6l-1.2 7.8c-.4 2.3-1.3 3.6-3.4 3.6M8.5 10.5h6.5" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
         <span class="rail-label">指标实验室</span>
-      </a>
-      <a class="icon-rail-btn" data-feature-gate="exec_ticket,shadow_paper,holdings_ocr" hidden href="/prism?mode=trade" title="实盘算仓·条件单·T+1模拟盘">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.5l7 3v5.2c0 4.5-2.9 7.6-7 8.8-4.1-1.2-7-4.3-7-8.8V6.5l7-3z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9.2 12.2l2 2 3.8-4" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        <span class="rail-label">实盘与模拟</span>
       </a>
 
       <div class="rail-foot">
@@ -99,6 +100,12 @@
             <span class="radar-dot" aria-hidden="true"></span>
             <span class="radar-pill-text" id="radarTopbarText">风向 · 巡检中</span>
           </button>
+          <button type="button" class="topbar-agent-pill" id="futuresTopbarAgentBtn" onclick="PrismFuturesCopilot.toggle()" title="唤起或收起跨模块随行 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
+            <img src="/static/agent-mark.svg?v=230" width="16" height="16" alt="" aria-hidden="true">
+            <span class="topbar-agent-pill__text" id="futuresTopbarAgentText">随行 Agent · 已联动期货</span>
+            <span class="topbar-agent-pill__mobile" aria-hidden="true">Agent</span>
+            <kbd class="topbar-agent-pill__kbd" aria-hidden="true">⌘K</kbd>
+          </button>
           <button type="button" class="tb" id="futuresThemeBtn" title="切换明暗主题" aria-label="切换明暗主题">
             <svg width="15" height="15" viewBox="0 0 15 15" fill="none"><circle cx="7.5" cy="7.5" r="5.5" stroke="currentColor" stroke-width="1.3"/><path d="M7.5 2a5.5 5.5 0 000 11V2z" fill="currentColor" opacity=".35"/></svg>
           </button>
@@ -116,6 +123,7 @@
                 <strong id="futuresMenuAccountName">__FUTURES_ACCOUNT__</strong>
                 <span>__APP_VERSION__</span>
               </div>
+              <button type="button" role="menuitem" id="futuresMenuAgentSettingsBtn" onclick="PrismFuturesCopilot.openSettings()" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">Agent 控制中心与设置</button>
               <button type="button" role="menuitem" onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open('position')">私人助理与盯盘守望</button>
               <button type="button" role="menuitem" id="futuresMenuModelBtn" onclick="window.PrismUserModel && window.PrismUserModel.open()">模型偏好与配额</button>
               <button type="button" role="menuitem" id="futuresMenuPersonaBtn">投研画像</button>
@@ -152,5 +160,23 @@
       </main>
     </div>
   </div>
+  <button type="button" class="copilot-launcher agent-entry-launcher" id="futuresCopilotLauncher" onclick="PrismFuturesCopilot.open('docked')" aria-label="打开跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
+    <span class="agent-entry-chevron" aria-hidden="true">◁</span>
+    <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=230" width="30" height="30" alt="" aria-hidden="true"></span>
+    <span class="copilot-launcher__meta agent-entry-edge">
+      <span>随行 Agent</span>
+      <span class="copilot-launcher__sub">跨模块协同 · ⌘K</span>
+    </span>
+    <span class="agent-entry-spotlight">
+      <span class="agent-entry-spotlight__top">
+        <span class="agent-entry-live-dot" aria-hidden="true"></span>
+        <strong>Prism Agent · 跨全模块投研协同</strong>
+        <span class="agent-entry-mod-tag" id="futuresCopilotModTag">已联动：期货</span>
+      </span>
+      <span class="agent-entry-spotlight__sub" id="futuresCopilotLauncherSubHint">点击提问解盘，或直接让 Agent 代建指标、跑全市场选股…</span>
+    </span>
+    <span class="agent-entry-invoke">立即唤起 <kbd aria-hidden="true">⌘K</kbd></span>
+  </button>
+  __AGENT_SETTINGS__
 </body>
 </html>

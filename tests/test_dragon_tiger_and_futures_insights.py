@@ -305,8 +305,11 @@ async def test_dragon_tiger_synthesis_routes_and_native_agent_tool(
         assert res_a["ok"] is True
         assert res_a["data"]["summary"]["total_stocks"] == 1
         assert res_a["call"]["target"]["view"] == "lhb"
-        res_s = await ex.execute("dragon_tiger_summary", {"scope": "stock_seats", "ticker": "000977"}, "c2")
+        res_s = await ex.execute(
+            "dragon_tiger_summary", {"scope": "stock_seats", "ticker": "000977.SZ"}, "c2"
+        )
         assert res_s["ok"] is True
+        assert res_s["data"]["ticker"] == "000977"
         assert res_s["data"]["buy_seats"][0]["tag"] == "机构专用"
         res_f = await ex.execute("dragon_tiger_summary", {"scope": "futures"}, "c3")
         assert res_f["ok"] is True

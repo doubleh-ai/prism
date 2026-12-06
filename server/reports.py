@@ -9,9 +9,15 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from .auth import require_auth
+from .auth import require_account_context, require_active_account, require_auth
 from .database import get_db
-from .models import SavedReportCreateRequest, SavedReportSaveRequest, validation_error_message
+from .models import (
+    SavedReportArchiveRequest,
+    SavedReportCreateRequest,
+    SavedReportSaveRequest,
+    validation_error_message,
+)
+from .source_urls import source_display_payload
 
 router = APIRouter(prefix="/api")
 
@@ -286,6 +292,84 @@ def delete_saved_report(username: str, report_id: str) -> bool:
             [report_id, username],
         )
     return cur.rowcount > 0
+
+
+def _archive_message(username: str, run_id: str) -> dict:
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            require_active_account(db, username)
+            row = db.execute(
+                """
+                SELECT n.conv_id, n.question, n.model_id, m.content
+                FROM native_agent_dialogues d
+                JOIN native_agent_runs n ON n.run_id=d.run_id
+                    AND n.username=d.username AND n.conv_id=d.conv_id
+                JOIN conversations c ON c.id=d.conv_id AND c.username=d.username
+                JOIN messages m ON m.id=d.assistant_message_id AND m.conv_id=d.conv_id
+                WHERE d.run_id=? AND d.username=? AND c.deleted_at IS NULL AND m.role='assistant'
+                """,
+                [run_id, username],
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "回复不存在或不可访问")
+            revision = db.execute(
+                """
+                SELECT v.revision_id, json_extract(v.payload, '$.acceptance_status') AS status
+                FROM research_revisions v JOIN research_runs r ON r.run_id=v.run_id
+                WHERE v.run_id=? AND r.username=? AND r.conv_id=?
+                """,
+                [run_id, username, row["conv_id"]],
+            ).fetchone()
+            message = json.loads(row["content"])
+            agent = message.get("native_agent") or {}
+            text = _text_from_value(message.get("text"))
+            # A normal reply can finish with evidence gaps in its research revision.
+            if (
+                not text
+                or agent.get("status") != "completed"
+                or not revision
+                or revision["status"] not in {"completed", "partial"}
+            ):
+                raise HTTPException(409, "该回复尚未完成或无法归档")
+            saved = save_report_snapshot(
+                username,
+                source_display_payload(
+                    {
+                        "source": "native-agent",
+                        "source_id": run_id,
+                        "conv_id": row["conv_id"],
+                        "title": row["question"][:100],
+                        "summary": text[:240],
+                        "report": {
+                            "question": row["question"],
+                            "final_decision": text,
+                            "status": revision["status"],
+                            "run_id": run_id,
+                            "model": row["model_id"],
+                            "research": message.get("research"),
+                            "references": message.get("refs"),
+                            "research_revision_id": revision["revision_id"],
+                        },
+                    }
+                ),
+            )
+            db.execute("COMMIT")
+            return saved
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+
+
+@router.post("/reports/archive-message")
+async def api_archive_message(request: Request):
+    username = require_auth(request)
+    require_account_context(request, username)
+    try:
+        req = SavedReportArchiveRequest.model_validate(await request.json())
+    except Exception as exc:
+        raise HTTPException(422, validation_error_message(exc)) from None
+    return {"ok": True, "report": _archive_message(username, req.run_id)}
 
 
 @router.get("/reports/library")

@@ -36,6 +36,10 @@ MAX_SENTENCE_CHARACTERS = 300
 MIN_COVERAGE = 0.8
 
 _NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d{1,80})(?:\.\d{1,24})?"
+_THRESHOLD_NUMBER = re.compile(
+    rf"(?:[≥≤<>]=?|大于|小于|高于|低于|不低于|不高于|不少于|不超过|至少|至多|门槛|阈值|上限|下限)"
+    rf"\s*{_NUMBER}"
+)
 _SCALE = {
     "万亿": Decimal("1000000000000"),
     "亿": Decimal("100000000"),
@@ -93,6 +97,7 @@ _QUANTITY_UNITS = (
     "kg",
     "t",
     "手",
+    "股",
     "桶",
     "片",
     "台",
@@ -106,7 +111,10 @@ _QUANTITY_UNITS = (
     "千米",
     "度",
 )
-_QUANTITY_ALTERNATION = "|".join(re.escape(unit) for unit in sorted(_QUANTITY_UNITS, key=len, reverse=True))
+_QUANTITY_ALTERNATION = "|".join(
+    r"股(?!票)" if unit == "股" else re.escape(unit)
+    for unit in sorted(_QUANTITY_UNITS, key=len, reverse=True)
+)
 _PERCENT_ALTERNATION = "|".join(re.escape(unit) for unit in _PERCENT_UNITS)
 _AMOUNT_ALTERNATION = "|".join(re.escape(word) for word in ("人民币", "美元", "港元", "欧元", "元"))
 
@@ -128,6 +136,7 @@ _PATTERNS = (
         "amount",
         re.compile(rf"(?<![\d.])({_NUMBER})\s*((?:万亿|亿|万|千)?\s*(?:{_AMOUNT_ALTERNATION}))"),
     ),
+    ("currency", re.compile(rf"(?<![\d.])({_NUMBER})\s*(CNY|RMB|USD|HKD|EUR)\b", re.IGNORECASE)),
     (
         "bare_scale",
         re.compile(rf"(?<![\d.])({_NUMBER})\s*(万亿|亿|万|千)(?![\u4e00-\u9fffA-Za-z%])"),
@@ -232,7 +241,7 @@ def _report_numbers(text: str) -> dict:
     """Map distinct normalized measurements to their first report occurrence."""
     numbers: dict = {}
     for sentence in _sentences(text):
-        masked = sentence
+        masked = mask_threshold_numbers(sentence)
         taken: list = []
         entries: list = []
         for kind, pattern in _PATTERNS:
@@ -264,6 +273,11 @@ def _report_numbers(text: str) -> dict:
                 entries.append((start, end, key, display))
         _merge_ranges(entries, masked, numbers, sentence)
     return numbers
+
+
+def mask_threshold_numbers(text: str) -> str:
+    """Blank comparative rule bounds while preserving offsets of asserted numbers."""
+    return _THRESHOLD_NUMBER.sub(lambda match: " " * len(match[0]), text)
 
 
 def _merge_ranges(entries: list, masked: str, numbers: dict, sentence: str) -> None:
@@ -362,6 +376,8 @@ def _match_key(kind: str, match: re.Match, number: Decimal) -> tuple | None:
         return _measure_key(number, (match.group(2) or "") + match.group(3), None)
     if kind == "amount":
         return _measure_key(number, match.group(2), None)
+    if kind == "currency":
+        return ("amount", _currency_code(match.group(2)), number)
     if kind == "annotated":
         # The exact value is the measurement; the rounded annotation only displays it.
         return ("amount", None, number)
@@ -427,6 +443,16 @@ _SERVER_UNITS = {
     "count_个": ("个", Decimal(1)),
     "amount_per_t": ("元/吨", Decimal(1)),
 }
+_SERVER_STATEMENT_PREFIX = "报告正文数字："
+
+
+def is_report_body_claim(claim: dict) -> bool:
+    """Identify an extraction placeholder without a model registration."""
+    return (
+        claim.get("origin") == "server_extract"
+        and claim.get("model_registered") is not True
+        and str(claim.get("statement") or "").startswith(_SERVER_STATEMENT_PREFIX)
+    )
 
 
 def _server_claim(key: tuple, display: str) -> dict:
@@ -445,7 +471,7 @@ def _server_claim(key: tuple, display: str) -> dict:
     scaled = magnitude * factor
     return {
         "kind": "fact",
-        "statement": f"报告正文数字：{display}",
+        "statement": f"{_SERVER_STATEMENT_PREFIX}{display}",
         "supports": [],
         "opposes": [],
         "background": [],
@@ -487,7 +513,7 @@ def report_display_measurement(claim: dict) -> tuple[str, str] | None:
     magnitude the source page never contains.
     """
     statement = claim.get("statement") if isinstance(claim, dict) else None
-    prefix = "报告正文数字："
+    prefix = _SERVER_STATEMENT_PREFIX
     if not isinstance(statement, str) or not statement.startswith(prefix):
         return None
     match = _NUMBER_DISPLAY.match(statement[len(prefix) :].strip())

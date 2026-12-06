@@ -4,7 +4,33 @@ All notable changes to Prism are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [v0.30.0] - 2026-12-07
+
+### Added
+
+- 随行 Agent 可查阅实时动作手册并创建指标、扫描全市场或候选股票池、打开 K 线叠加指标、添加自选和切换工作区。桌面支持暂停跟随，手机可从对话回执跳转。
+- 随行 Agent 支持切换「慢速演示」和「极速直达」，浏览器记住所选模式。桌面可观看虚拟鼠标逐步操作并随时接手，回复末尾列出数据修改、后台任务和视图跳转，支持按清单回放。
+- 管理端新增诊断迭代摘要及批量关闭，按根因与优先级汇总脱敏的 Agent 和请求异常，支持本地命令行读取。
+- 指标库支持直接粘贴带注释、代码围栏和 HTML 转义的通达信公式「定妖起爆」，新增动态回看、涨跌停价和证券代码或名称条件。Agent 全市场选股应用公式识别出的市场与板块范围。
+
+### Removed
+
+- 移除 A 股模拟撮合、券商条件委托参数生成和持仓截图同步，以及相应的工作区入口、接口和随行 Agent 工具。
+
+### Changed
+
+- 行情与期货默认使用底部居中的 Agent 浮岛，显示当前联动模块，并加入呼吸光环和定时扫光。控制中心保留右侧和左栏入口选项，抽屉统一为状态摘要与设置按钮。
+- 会话回答按需收藏至研报库，符合条件的深度研究提供归档提示。移除输入栏的「报告」按钮。
+- 行情和选股结果聚焦市场观察与研究分析。旧工作区链接回到行情，平台手册和导览按七大工作区更新，静态资源统一至 `?v=230`。
+
+### Fixed
+
+- 修复指标编辑卡的联动高亮遮字，以及 Agent 分屏时指标库和全市场选股布局挤压。
+- 修复深度模式误将选股公式门槛视为待核实的财务数字、覆盖平台使用说明的问题。原文证据拦截进入脱敏诊断。
+- 修复 DeepSeek 偶发输出原始工具标签并提前结束研究的问题，恢复工具调用并清理流式正文和历史显示中的标签。
+- 深度研究将有数据的 A 股及平台行情工具结果登记为带来源、日期和页码的证据，避免仅因缺少公告原文而拦截行情数字。
+- 修复 Gemini 多轮工具调用标识重复和续写请求以模型消息结尾导致的 HTTP 400，单次工具冲突进入 P0 诊断。
+- 无来源引用和已存原文的研究跳过来源补齐轮次，减少纯公式或方法说明的模型调用。
 
 ## [v0.29.0] - 2026-12-06
 
@@ -190,7 +216,7 @@ follows [Semantic Versioning](https://semver.org/).
 ## [v0.26.3] - 2026-11-27
 
 ### Changed
-- 重构 Prism Agent 为「双速投研副驾（敏捷随行 `compact` / 深度研报 `deep`）」架构：在随行 Copilot 输入栏新增 `⚡ 敏捷` / `📑 深度` 切换胶囊；敏捷模式首帧自动预注当前标的实时行情、估值、K 线结构与预置产业链快照，跳过耗时的全本年报 PDF 下载与多道审计复核，快速直出纯中文结构化结论。
+- 重构 Prism Agent 为「双速投研副驾（敏捷随行 `compact` / 深度研报 `deep`）」架构：在随行 Copilot 输入栏新增 `敏捷` / `深度` 切换胶囊；敏捷模式首帧自动预注当前标的实时行情、估值、K 线结构与预置产业链快照，跳过耗时的全本年报 PDF 下载与多道审计复核，快速直出纯中文结构化结论。
 - 放宽模型路由配额上限以适配带推理链的大模型（单次输出上限 `2048 → 16384`、单轮调用上限 `6 → 20`、时长上限 `180s → 600s`），并修复流式解析器在 `max_tokens` 截断未闭合块或已闭合工具调用块时触发 `provider_protocol_error` 导致任务中断的问题。
 - 隔离工具调用轮次的过渡草稿与最终正文：调用工具前的过渡性说明自动折叠归入「分析过程」，主气泡仅展示最终成型的简体中文回答，并在研究完成后自动刷新当前个股的「产业链与商品锚」卡片。
 - 修复云端个股「基本面数据暂不可用」问题：由腾讯行情接口直接秒级解析 PE(TTM)、PE(静态)、PB 与总市值；扩充预置产业链种子图谱，新增「AI算力与服务器（含工业富联、中际旭创、沪电股份等）」「人形机器人与精密制造」「电网设备与算力电力」赛道及其大宗商品期货锚。
@@ -1089,7 +1115,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed (UI redesign finishing)
 - **Icon rail**: conversation/market tabs separated into fixed 52px left column.
-- **Composer controls**: 🛠 tools / model selector / send button unified to 34px height.
+- **Composer controls**: tools / model selector / send button unified to 34px height.
 - **Skill drawer anchoring**: `position:absolute` pinned to button, closes on outside click.
 - **Sidebar width**: both modes now 264px (removed market-mode 300px override).
 - **Logo static**: Prism icon no longer toggles on click; collapse moved to ☰ button.

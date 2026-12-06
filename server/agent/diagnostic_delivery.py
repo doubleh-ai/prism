@@ -24,7 +24,7 @@ _PENDING = """
     FROM native_agent_diagnostic_delivery d
     JOIN native_agent_runs r ON r.run_id=d.run_id
     WHERE d.delivered_at IS NULL
-      AND r.status IN ('completed','cancelled','failed','partial')
+      AND r.status IN ('completed','cancelled','failed','partial','blocked')
       AND r.finished_at IS NOT NULL
       AND EXISTS (SELECT 1 FROM users u WHERE u.username=r.username AND u.disabled_at IS NULL)
       AND (r.conv_id IS NULL OR EXISTS (SELECT 1 FROM conversations c

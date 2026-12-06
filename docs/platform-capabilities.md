@@ -11,7 +11,11 @@ Prism Native dispatches tools in-process through `server/agent/tools.py` and `se
 | `GET /api/convs/{id}/capability-calls` | Current owner's saved call records for a conversation |
 | `GET /api/capability-calls?view=market&limit=20` | Current owner's calls, optionally filtered by workspace |
 
-Native tools can read market data, indicators, industry context, owned reports, watchlists and existing task status. Source and knowledge tools have their own bounded readers. A run can record its own research scope, claims and relation candidates. Starting Astock or scans and translating arbitrary indicator code are not in the Native allowlist.
+Native tools can read market data, indicators, industry context, owned reports, watchlists and existing task status. Source and knowledge tools have their own bounded readers. A run can record its own research scope, claims and relation candidates.
+
+`platform_guide` returns navigation and operating instructions for the seven research workspaces and the shared Copilot. Use `topic: "all"` for the catalog or supply a topic or short query for relevant sections.
+
+`platform_guide(topic="copilot_actions")` projects the current action registry with each action's closed parameter schema and example. In either response mode, `workbench_action` can create supported indicators, scan market, watchlist or supplied candidates, open a chart with an indicator, add watchlist items and navigate workspaces. The client can follow the server's `prism.ui_intent.v1` events. Replaying an event does not execute the server action again.
 
 Astock remains a third-party Python engine outside the owned research runtime; only its owned saved history is available. The retired Vibe feature has been removed from the application, including its routes, frontend assets and write paths; its historical rows are retained but no longer read.
 

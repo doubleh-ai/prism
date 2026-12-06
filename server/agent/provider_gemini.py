@@ -201,10 +201,27 @@ def _contents(messages: list[dict]) -> list[dict]:
 
         if not parts:
             parts.append({"text": " "})
+        if role == "user":
+            parts.sort(key=lambda part: "functionResponse" not in part)
         if out and out[-1]["role"] == role:
             out[-1]["parts"].extend(parts)
         else:
             out.append({"role": role, "parts": parts})
+    # A merged user turn can introduce text before a later tool response.
+    for previous, current in zip(out, out[1:], strict=False):
+        if (
+            current["role"] == "user"
+            and previous["role"] == "model"
+            and any("functionCall" in part for part in previous["parts"])
+        ):
+            current["parts"].sort(key=lambda part: "functionResponse" not in part)
+    if out and out[-1]["role"] == "model":
+        out.append(
+            {
+                "role": "user",
+                "parts": [{"text": "请按当前系统指令继续完成本轮操作或续写，不要重复已输出的内容。"}],
+            }
+        )
     return out
 
 
@@ -344,6 +361,16 @@ class GeminiGenerateContentProvider:
         body = P._json_bytes(payload, "provider_input_error")
         P._need(len(body) <= self.limits.max_request_bytes, "provider_input_error")
         url = f"{logical_endpoint}/models/{model}:streamGenerateContent?alt=sse"
+        # NativeTools reserves IDs for the entire run, across HTTP requests.
+        history_tool_ids = {
+            block["id"]
+            for entry in messages
+            if entry.get("role") == "assistant" and isinstance(entry.get("content"), list)
+            for block in entry["content"]
+            if isinstance(block, dict)
+            and block.get("type") == "tool_use"
+            and isinstance(block.get("id"), str)
+        }
 
         client = httpx.AsyncClient(
             transport=P._transport(model_cfg, logical_endpoint, self.transport),
@@ -418,7 +445,9 @@ class GeminiGenerateContentProvider:
                     fc = part.get("functionCall")
                     if isinstance(fc, dict) and isinstance(fc.get("name"), str) and fc["name"]:
                         call_seq += 1
-                        cid = f"gemini_call_{call_seq}"
+                        while (cid := f"gemini_call_{call_seq}") in history_tool_ids:
+                            call_seq += 1
+                        history_tool_ids.add(cid)
                         args = fc.get("args") if isinstance(fc.get("args"), dict) else {}
                         tu_block: dict = {
                             "type": "tool_use",

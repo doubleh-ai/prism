@@ -8,7 +8,7 @@ rather than deep in business logic.
 import re
 from typing import Any
 
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 
 def validation_error_message(e: Exception) -> str:
@@ -86,6 +86,12 @@ class DiagnosticEventRequest(BaseModel):
 
 
 # ── Saved reports ──
+class SavedReportArchiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    run_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 class SavedReportCreateRequest(BaseModel):
     source: str = Field(default="manual", min_length=1, max_length=32)
     source_id: str | None = Field(default=None, max_length=128)

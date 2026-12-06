@@ -12,11 +12,21 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 
 from ..database import get_db
-from ..work_lifecycle import WorkHandle, get_manager
-from .dsl import DSLError, MissingData, evaluate, is_signal, uses_turnover_rate, uses_vol_ratio
+from ..market.clock import MARKET_TZ
+from ..work_lifecycle import LifecycleError, WorkHandle, get_manager
+from .dsl import (
+    DSLError,
+    MissingData,
+    evaluate,
+    is_signal,
+    uses_barslast,
+    uses_turnover_rate,
+    uses_vol_ratio,
+)
 
 log = logging.getLogger("prism.indicator-scanner")
 
@@ -27,10 +37,17 @@ _TASKS: dict[str, WorkHandle] = {}
 _CANCEL_REQUESTED: set[str] = set()
 _GATES: dict[int, asyncio.Semaphore] = {}
 _MAX_SCAN_WORKERS = 4
+_ASHARE_CODE = re.compile(r"^(?:(?:sh|sz|bj)\.?)?([0-9]{6})(?:\.(?:sh|sz|bj))?$", re.I)
+
+
+def normalize_ticker(ticker: str) -> str:
+    ticker = ticker.strip()
+    match = _ASHARE_CODE.fullmatch(ticker)
+    return match[1] if match else ticker
 
 
 def _market_for_code(code: str) -> str:
-    if code.startswith("6"):
+    if code.startswith(("5", "6")):
         return "SH"
     if code.startswith(("4", "8", "92")):
         return "BJ"
@@ -140,11 +157,48 @@ def filter_universe(rows: list[dict[str, str]], config: dict[str, Any]) -> list[
         name = str(row.get("name") or "")
         if row.get("market") not in markets or row.get("board") not in boards:
             continue
-        if exclude_st and ("ST" in name.upper() or "退" in name):
+        if exclude_st and _is_st_name(name):
             continue
         out.append(row)
     limit = int(config.get("max_universe") or 0)
     return out[:limit] if limit else out
+
+
+def _is_st_name(name: str) -> bool:
+    return "ST" in name.upper() or "退" in name
+
+
+def reference_names(tickers: list[str]) -> dict[str, str]:
+    selected = set(tickers)
+    return {row["ticker"]: row["name"] for row in _UNIVERSE_CACHE if row["ticker"] in selected}
+
+
+def watchlist_pool(username: str) -> dict[str, Any]:
+    from ..watchlist import get_watchlist
+
+    names = {}
+    for item in get_watchlist(username):
+        if code := _ASHARE_CODE.fullmatch(item["ticker"]):
+            names.setdefault(code[1], item["name"])
+    return {"tickers": list(names)[:200], "ticker_names": names}
+
+
+async def _scan_rows(config: dict[str, Any]) -> list[dict[str, str]]:
+    tickers = config.get("tickers")
+    if not tickers and config.get("scope") == "market":
+        return filter_universe(await load_universe(), config)
+    codes = list(dict.fromkeys(re.sub(r"\D", "", str(raw))[-6:] for raw in tickers or []))
+    names = {**reference_names(codes), **(config.get("ticker_names") or {})}
+    return [
+        {
+            "ticker": code,
+            "name": str(names.get(code) or code)[:80],
+            "market": _market_for_code(code),
+            "board": _board_for_code(code),
+        }
+        for code in codes
+        if re.fullmatch(r"[0-9]{6}", code)
+    ]
 
 
 async def universe_summary(config: dict[str, Any]) -> dict[str, Any]:
@@ -324,6 +378,14 @@ def uses_fundamentals(node: Any) -> bool:
     return False
 
 
+def uses_security_name(node: Any) -> bool:
+    if isinstance(node, dict):
+        return "namelike" in node or any(uses_security_name(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_security_name(value) for value in node)
+    return False
+
+
 def _scalar_value(node: Any, params: dict[str, Any]) -> float | None:
     if isinstance(node, (int, float)) and not isinstance(node, bool):
         return float(node)
@@ -456,6 +518,8 @@ async def _prefetch_quote_meta_batch(tickers: list[str]) -> dict[str, dict[str, 
             for tk, fields in (raw or {}).items():
                 try:
                     out[tk] = parse_tencent_quote_metrics(fields)
+                    if len(fields) > 1 and fields[1]:
+                        out[tk]["name"] = fields[1][:80]
                 except Exception:
                     continue
 
@@ -534,10 +598,53 @@ def _sort_matches(matches: list[dict[str, Any]], config: dict[str, Any], signal:
     )
 
 
+def _evaluate_indicator_group(group, df, fund, extra_dsl, params):
+    """Conjoin signals on the same bar and use the first plot to rank a plot-only scan."""
+    signal = None
+    plots = []
+    values = {}
+    for indicator, arguments in group:
+        result = evaluate(indicator["dsl"], df, fund, arguments)
+        if result.empty or result.iloc[-1:].isna().any():
+            raise MissingData("指标预热或输入资料不足")
+        if is_signal(result):
+            signal = result if signal is None else signal & result
+        else:
+            value = float(result.iloc[-1])
+            if not math.isfinite(value):
+                raise MissingData("指标结果不可用")
+            values[indicator["id"]] = value
+            plots.append(result)
+    if extra_dsl is not None:
+        filters = evaluate(extra_dsl, df, fund, params)
+        if signal is not None:
+            signal = signal & filters
+        elif filters.empty or not bool(filters.fillna(False).iloc[-1]):
+            return None, values
+    return (signal if signal is not None else plots[0]), values
+
+
+def _price_observation(df) -> dict[str, Any]:
+    provenance = df.attrs.get("price_observation") or {}
+    close = float(df["close"].iloc[-1])
+    timestamp = int(df["t"].iloc[-1])
+    return {
+        "price": close if math.isfinite(close) else None,
+        "data_as_of": datetime.fromtimestamp(timestamp, MARKET_TZ).date().isoformat()
+        if timestamp > 0
+        else None,
+        "source": provenance.get("source", "unknown"),
+        "source_url": provenance.get("source_url"),
+        "adjustment": provenance.get("adjustment", "unknown"),
+        "stale": provenance.get("stale"),
+    }
+
+
 async def _run_job(
     job: dict[str, Any],
     indicator: dict[str, Any],
     build_df: Callable[..., Awaitable[tuple[Any, dict[str, Any]]]],
+    additional_indicators: tuple[dict[str, Any], ...] = (),
 ) -> None:
     config = job["config"]
     try:
@@ -551,24 +658,7 @@ async def _run_job(
                 _persist_job(job, status="cancelled", error="用户已取消扫描", completed=True)
                 return
             job["status"] = "running"
-            if config.get("scope") == "market":
-                rows = filter_universe(await load_universe(), config)
-            else:
-                rows = []
-                seen = set()
-                for raw in config.get("tickers") or []:
-                    ticker = re.sub(r"\D", "", str(raw))[-6:]
-                    if not re.fullmatch(r"\d{6}", ticker) or ticker in seen:
-                        continue
-                    seen.add(ticker)
-                    rows.append(
-                        {
-                            "ticker": ticker,
-                            "name": str((config.get("ticker_names") or {}).get(ticker) or ticker)[:80],
-                            "market": _market_for_code(ticker),
-                            "board": _board_for_code(ticker),
-                        }
-                    )
+            rows = await _scan_rows(config)
             job["total"] = len(rows)
             _persist_job(job, status="running")
             if not rows:
@@ -577,15 +667,21 @@ async def _run_job(
             queue: asyncio.Queue = asyncio.Queue()
             for row in rows:
                 queue.put_nowait(row)
-            signal_kind = indicator.get("kind") == "signal"
+            signal_kind = any(item.get("kind") == "signal" for item in (indicator, *additional_indicators))
             params = _coerce_param_values(indicator, config.get("params") or {})
+            group = [
+                (indicator, params),
+                *((item, _coerce_param_values(item, {})) for item in additional_indicators),
+            ]
             extra_dsl = _build_extra_filter_dsl(config)
             effective_dsl = (
                 {"and": [indicator.get("dsl"), extra_dsl]}
                 if (signal_kind and extra_dsl is not None)
                 else indicator.get("dsl")
             )
-            needs_fund = uses_fundamentals(effective_dsl)
+            all_formulas = [effective_dsl, *(item["dsl"] for item in additional_indicators)]
+            needs_fund = uses_fundamentals(all_formulas)
+            needs_name = uses_security_name(all_formulas)
             min_fcap = config.get("min_float_mcap")
             max_fcap = config.get("max_float_mcap")
             needs_fcap = (min_fcap is not None and float(min_fcap) > 0) or (
@@ -593,27 +689,33 @@ async def _run_job(
             )
             min_chg_cfg = config.get("min_change_pct")
             max_chg_cfg = config.get("max_change_pct")
-            needs_tr = uses_turnover_rate(effective_dsl) or (
+            needs_tr = uses_turnover_rate(all_formulas) or (
                 extra_dsl is not None and uses_turnover_rate(extra_dsl)
             )
-            needs_vr = uses_vol_ratio(effective_dsl) or (extra_dsl is not None and uses_vol_ratio(extra_dsl))
+            needs_vr = uses_vol_ratio(all_formulas) or (extra_dsl is not None and uses_vol_ratio(extra_dsl))
             trigger_window = int(config.get("trigger_window") or 5)
             period_cfg = config.get("period", "1d")
             min_turnover = float(config.get("min_turnover") or 0)
-            amount_requirement = "all" if uses_amount(effective_dsl) else bool(min_turnover)
+            amount_requirement = "all" if uses_amount(all_formulas) else bool(min_turnover)
             max_keep = max(int(config.get("max_results") or 100) * 4, 400)
             progress_lock = asyncio.Lock()
             supports_quote_kwarg = _accepts_kwarg(build_df, "include_quote_meta")
 
             prefetched_quotes: dict[str, dict[str, Any]] = {}
+            is_candidate_pool = bool(config.get("tickers") and config.get("scope") != "watchlist")
+            exclude_candidate_st = is_candidate_pool and config.get("exclude_st", True)
             if (
                 needs_tr or needs_vr or needs_fcap or min_chg_cfg is not None or max_chg_cfg is not None
             ) and supports_quote_kwarg:
                 prefetched_quotes = await _prefetch_quote_meta_batch([r["ticker"] for r in rows])
+            elif exclude_candidate_st or needs_name:
+                prefetched_quotes = await _prefetch_quote_meta_batch(
+                    [row["ticker"] for row in rows if row["name"] == row["ticker"]]
+                )
 
             tr_lo_bound, tr_hi_bound = (None, None)
             vr_lo_bound, vr_hi_bound = (None, None)
-            if trigger_window == 1 and period_cfg == "1d" and prefetched_quotes:
+            if not additional_indicators and trigger_window == 1 and period_cfg == "1d" and prefetched_quotes:
                 src_for_bounds = effective_dsl if signal_kind else extra_dsl
                 if src_for_bounds is not None:
                     tr_lo_bound, tr_hi_bound = _extract_turnover_prefilter(src_for_bounds, params)
@@ -644,6 +746,14 @@ async def _run_job(
                         return
                     try:
                         q_snap = prefetched_quotes.get(row["ticker"])
+                        if q_snap and row["name"] == row["ticker"] and q_snap.get("name"):
+                            row["name"] = q_snap["name"]
+                        if exclude_candidate_st:
+                            if row["name"] == row["ticker"]:
+                                raise MissingData("缺少证券名称，无法核对 ST 状态")
+                            if _is_st_name(row["name"]):
+                                job["excluded"] = job.get("excluded", 0) + 1
+                                continue
                         if q_snap is not None:
                             live_fcap = q_snap.get("float_market_cap")
                             if (
@@ -742,6 +852,9 @@ async def _run_job(
                         if df is None or len(df) == 0:
                             raise RuntimeError("no kline")
                         fund = dict(fund or {})
+                        fund.setdefault("ticker", row["ticker"])
+                        if row["name"] and row["name"] != row["ticker"]:
+                            fund.setdefault("name", row["name"])
                         if q_snap:
                             if q_snap.get("float_shares") and not fund.get("float_shares"):
                                 fund["float_shares"] = q_snap["float_shares"]
@@ -786,12 +899,21 @@ async def _run_job(
                         if min_turnover and turnover < min_turnover:
                             job["excluded"] = job.get("excluded", 0) + 1
                             continue
-                        result = evaluate(effective_dsl, df, fund, params)
-                        if not signal_kind and extra_dsl is not None:
-                            extra_res = evaluate(extra_dsl, df, fund, params)
-                            if extra_res.empty or not bool(extra_res.fillna(False).iloc[-1]):
+                        values = {}
+                        if additional_indicators:
+                            result, values = _evaluate_indicator_group(group, df, fund, extra_dsl, params)
+                            if result is None:
                                 job["excluded"] = job.get("excluded", 0) + 1
                                 continue
+                        else:
+                            result = evaluate(effective_dsl, df, fund, params)
+                            if not signal_kind and extra_dsl is not None:
+                                extra_res = evaluate(extra_dsl, df, fund, params)
+                                if extra_res.empty or not bool(extra_res.fillna(False).iloc[-1]):
+                                    job["excluded"] = job.get("excluded", 0) + 1
+                                    continue
+                        if is_signal(result) and len(df) >= 30 and uses_barslast(all_formulas):
+                            result = result.fillna(False)
                         if result.empty or result.iloc[-1:].isna().any():
                             raise MissingData("指标预热或输入资料不足")
                         job["evaluated"] = job.get("evaluated", 0) + 1
@@ -865,7 +987,6 @@ async def _run_job(
                                 match = {
                                     **row,
                                     "triggered_at": int(df["t"].iloc[idx]),
-                                    "price": float(df["close"].iloc[-1]),
                                     "turnover": turnover if math.isfinite(turnover) else None,
                                     "turnover_rate": tr_at,
                                     "volume_ratio": vr_at,
@@ -884,12 +1005,14 @@ async def _run_job(
                                 match = {
                                     **row,
                                     "triggered_at": int(df["t"].iloc[-1]),
-                                    "price": float(df["close"].iloc[-1]),
                                     "turnover": turnover if math.isfinite(turnover) else None,
                                     "value": value,
                                     "reason": f"{indicator.get('name', '指标')} 最新值 {value:.4g}",
                                 }
                         if match:
+                            match.update(_price_observation(df))
+                            if values:
+                                match["indicator_values"] = values
                             async with progress_lock:
                                 job["matches"].append(match)
                                 job["matched"] += 1
@@ -949,16 +1072,21 @@ def start_job(
     job: dict[str, Any],
     indicator: dict[str, Any],
     build_df: Callable[..., Awaitable[tuple[Any, dict[str, Any]]]],
+    additional_indicators: tuple[dict[str, Any], ...] = (),
 ) -> None:
     async def execute(_lease):
-        await _run_job(job, indicator, build_df)
+        await _run_job(job, indicator, build_df, additional_indicators)
 
     def persist_terminal(_result):
         stored = get_job(job["id"], job["username"])
         if not stored or stored["status"] not in {"completed", "partial", "failed", "cancelled"}:
             raise RuntimeError("scan_terminal_state_missing")
 
-    handle = get_manager().start("scan", execute, persist=persist_terminal)
+    try:
+        handle = get_manager().start("scan", execute, persist=persist_terminal, independent=True)
+    except LifecycleError:
+        _persist_job(job, status="failed", error="扫描暂时无法启动", completed=True)
+        raise
     _TASKS[job["id"]] = handle
 
     def completed(done):
@@ -966,6 +1094,22 @@ def start_job(
             _TASKS.pop(job["id"], None)
 
     handle.add_done_callback(completed)
+
+
+def start_scan(
+    username: str,
+    indicators: list[dict[str, Any]],
+    config: dict[str, Any],
+    build_df: Callable[..., Awaitable[tuple[Any, dict[str, Any]]]],
+) -> dict[str, Any]:
+    indicator, *additional = indicators
+    job_indicator = {**indicator, "name": " / ".join(item.get("name", "") for item in indicators)}
+    job = create_job(username, job_indicator, config)
+    if additional:
+        start_job(job, indicator, build_df, tuple(additional))
+    else:
+        start_job(job, indicator, build_df)
+    return job
 
 
 def cancel_job(job_id: str, username: str) -> bool:

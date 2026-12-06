@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from server import diagnostics
 from server.agent import diagnostic_delivery as delivery
 from server.agent import store
 from server.database import get_db, reset_connection
@@ -113,6 +114,61 @@ def test_projection_preserves_classification_and_private_data_boundary(owner, st
     assert "PRIVATE_" not in json.dumps(recorded)
     assert "private_unknown" not in json.dumps(recorded)
     assert store.get_run(owner, run_id)["status"] == status
+
+
+@pytest.mark.parametrize("status", ["completed", "blocked"])
+def test_evidence_block_is_delivered_without_private_report(owner, status):
+    run_id = admitted(owner, status="completed", code="original_required")
+    if status == "blocked":
+        with get_db() as db:
+            db.execute("UPDATE native_agent_runs SET status='blocked' WHERE run_id=?", [run_id])
+    assert delivery.deliver_pending() == 1 and delivery.deliver_pending() == 0
+    (event,) = rows()
+    assert event["kind"] == "server_native_evidence_blocked"
+    assert event["message"] == "Native outcome: original_required"
+    assert event["severity"] == "warning"
+    assert event["component"] == "prism-native"
+    context = json.loads(event["context_json"])
+    assert context["mode"] == status
+    assert context["source"] == "prism-native"
+    assert context["repair_scope"] == "agent"
+    assert "PRIVATE_" not in json.dumps(event)
+
+
+def test_agent_friction_discards_arbitrary_context_and_keeps_known_identifiers(owner):
+    diagnostics.record_agent_friction(username=owner, signal="PRIVATE_SIGNAL")
+    assert rows() == []
+    diagnostics.record_agent_friction(
+        username=owner,
+        signal="tool_data_insufficient",
+        workflow="PRIVATE_WORKFLOW",
+        response_mode="PRIVATE_MODE",
+        tool_count=True,
+        tool_name="PRIVATE_TOOL",
+        error_code="PRIVATE_ERROR",
+    )
+    assert "PRIVATE_" not in json.dumps(rows())
+    (invalid,) = rows()
+    context = json.loads(invalid["context_json"])
+    assert not {"workflow", "response_mode", "tool_count", "tool_name", "error_code"} & context.keys()
+    for counter in (1, 4):
+        diagnostics.record_agent_friction(
+            username=owner,
+            signal="tool_data_insufficient",
+            workflow="research",
+            response_mode="deep",
+            tool_count=counter,
+            tool_name="indicator_eval",
+            error_code="data_insufficient",
+        )
+    _, valid = rows()
+    assert valid["kind"] == "agent_quality_friction" and valid["occurrences"] == 2
+    context = json.loads(valid["context_json"])
+    assert context["workflow"] == "research"
+    assert context["response_mode"] == "deep"
+    assert context["tool_count"] == 4
+    assert context["tool_name"] == "indicator_eval"
+    assert context["error_code"] == "data_insufficient"
 
 
 def test_release_provenance_and_event_time_survive_delayed_delivery(owner, monkeypatch):

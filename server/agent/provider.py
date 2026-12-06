@@ -38,6 +38,26 @@ _ENDPOINTS = {
 }
 _OPENAI_ENDPOINTS = {"https://api.openai.com", "https://api.openai.com/v1"}
 _GEMINI_ENDPOINTS = {"https://generativelanguage.googleapis.com/v1beta"}
+_DSML_TAG_PREFIX = r"\s*[｜|]\s*DSML\s*[｜|]\s*"
+_DSML_CALL_TAG = rf"<{_DSML_TAG_PREFIX}(?:(?:function_)?calls|invoke)\b"
+_DSML_OPENING = re.compile(rf"{_DSML_CALL_TAG}[^>]*>", re.I)
+_DSML_PARTIAL_STEM = re.compile(r"<\s*(?:[｜|]\s*(?:D|DS|DSM|DSML\s*)?)?", re.I)
+_DSML_STEM = re.compile(rf"<{_DSML_TAG_PREFIX}", re.I)
+_DSML_PARTIAL_HEADER = re.compile(rf"{_DSML_CALL_TAG}[^>]+\Z", re.I)
+_DSML_CALLS_CLOSE = re.compile(rf"</{_DSML_TAG_PREFIX}(?:function_)?calls\s*>", re.I)
+_DSML_INVOKE = re.compile(
+    rf"<{_DSML_TAG_PREFIX}invoke\b(?P<attributes>[^>]*)>|</{_DSML_TAG_PREFIX}invoke\s*>", re.I
+)
+_DSML_TOOL_ATTRIBUTES = re.compile(
+    r"""\s+name\s*=\s*(?P<q>["'])(?P<name>(?-i:[A-Za-z0-9_-]{1,128}))(?P=q)\s*""",
+    re.I,
+)
+_DSML_PARAMETER = re.compile(rf"<{_DSML_TAG_PREFIX}parameter\b(?P<attributes>[^>]*)(?:>|\Z)", re.I)
+_DSML_PARAMETER_CLOSE = re.compile(rf"</{_DSML_TAG_PREFIX}parameter\s*>", re.I)
+_DSML_PARAMETER_ATTRIBUTES = re.compile(
+    r"""(?:\s+string\s*=\s*(?P<sq1>["'])(?P<string1>true|false)(?P=sq1))?\s+name\s*=\s*(?P<nq>["'])(?P<name>[^"']{1,128})(?P=nq)(?:\s+string\s*=\s*(?P<sq2>["'])(?P<string2>true|false)(?P=sq2))?\s*""",
+    re.I,
+)
 
 
 def configuration_status(model_cfg: dict) -> dict:
@@ -308,6 +328,62 @@ def _loads(raw: bytes | str):
         raise ProviderError("provider_protocol_error") from None
 
 
+def _dsml_prefix_index(unemitted: str) -> int | None:
+    """Hold only a trailing candidate that a later delta can complete."""
+    if header := _DSML_PARTIAL_HEADER.search(unemitted, unemitted.rfind(">") + 1):
+        return header.start()
+    start = unemitted.rfind("<")
+    if start < 0 or len(unemitted) - start > 32:
+        return None
+    stem = _DSML_STEM.match(unemitted, start)
+    if stem:
+        suffix = unemitted[stem.end() :].lower()
+        if any(tag.startswith(suffix) for tag in ("calls", "function_calls", "invoke")):
+            return start
+    elif _DSML_PARTIAL_STEM.fullmatch(unemitted, start):
+        return start
+    return None
+
+
+def _dsml_invokes(region: str):
+    opening = None
+    for tag in _DSML_INVOKE.finditer(region, 0, region.rfind(">") + 1):
+        if opening is not None:
+            yield opening["attributes"], region[opening.end() : tag.start()], tag["attributes"] is None
+        opening = tag if tag["attributes"] is not None else None
+    if opening is not None:
+        yield opening["attributes"], region[opening.end() :], False
+
+
+def _dsml_arguments(body: str) -> dict | None:
+    arguments = {}
+    end = 0
+    for parameter in _DSML_PARAMETER.finditer(body):
+        attributes = _DSML_PARAMETER_ATTRIBUTES.fullmatch(parameter["attributes"])
+        if (
+            parameter.start() < end
+            or attributes is None
+            or (attributes["string1"] and attributes["string2"])
+            or attributes["name"] in arguments
+        ):
+            return None
+        closing = _DSML_PARAMETER_CLOSE.search(body, parameter.end())
+        if closing is None:
+            return None
+        value = body[parameter.end() : closing.start()]
+        mode = (attributes["string1"] or attributes["string2"] or "").lower()
+        stripped = value.strip()
+        if mode == "false" or (not mode and stripped.startswith(("{", "["))):
+            try:
+                value = _loads(stripped)
+            except ProviderError:
+                if mode == "false":
+                    return None
+        arguments[attributes["name"]] = value
+        end = closing.end()
+    return arguments
+
+
 async def _frames(response: httpx.Response, limits: ProviderLimits, deadline: float) -> AsyncIterator[dict]:
     """Parse SSE at the byte boundary, including split UTF-8/CRLF and multiline data."""
     pending = bytearray()
@@ -428,14 +504,21 @@ def _valid_messages(messages) -> bool:
 
 
 class _Message:
-    def __init__(self, limits: ProviderLimits):
+    def __init__(self, limits: ProviderLimits, history_tool_ids: set[str]):
         self.limits = limits
         self.started = self.stopped = False
         self.blocks: list[dict] = []
         self.open_index: int | None = None
+        self._wire_blocks = 0
         self.pieces: dict[str, list[str]] = {}
         self.tool_json_bytes = 0
         self.tool_ids: set[str] = set()
+        self._history_tool_ids = history_tool_ids
+        self._dsml_id = 0
+        self._text_emitted = 0
+        self._text_hold = ""
+        self._dsml_open_pending = self._dsml_detected = False
+        self.dsml_tool_calls = self.native_tool_calls = False
         self.pending_calls: list[dict] = []
         self.stop_reason = None
         self.usage = {"input_tokens": 0, "output_tokens": 0}
@@ -454,10 +537,138 @@ class _Message:
                 changed = True
         return [{"type": "usage", **{key: self.usage[key] for key in self.usage_seen}}] if changed else []
 
-    def _index(self, event) -> int:
+    def _open_block(self, event) -> dict:
         value = event.get("index")
         _need(type(value) is int and value == self.open_index)
-        return value
+        return self.blocks[-1]
+
+    def _text_delta(self, text: str) -> list[dict]:
+        if self._dsml_detected:
+            return []
+        if self._dsml_open_pending:
+            self._dsml_detected = ">" in text
+            return []
+        tail = self._text_hold + text
+        if "<" not in tail:
+            self._text_emitted += len(tail)
+            return [{"type": "text_delta", "text": tail}]
+        self._text_hold = ""
+        opening = _DSML_OPENING.search(tail, 0, tail.rfind(">") + 1)
+        if opening:
+            self._dsml_detected = True
+            tail = tail[: opening.start()]
+        elif (start := _dsml_prefix_index(tail)) is not None:
+            if _DSML_PARTIAL_HEADER.match(tail, start):
+                # Once the tag name and boundary are known, wait for '>' without
+                # scanning the growing header on every fragment.
+                self._dsml_open_pending = True
+            else:
+                self._text_hold = tail[start:]
+            tail = tail[:start]
+        self._text_emitted += len(tail)
+        return [{"type": "text_delta", "text": tail}] if tail else []
+
+    def _queue_tool_call(self, block: dict, invalid_input: bool) -> None:
+        call = {
+            "type": "tool_call",
+            "id": block["id"],
+            "name": block["name"],
+            "arguments": None if invalid_input else copy.deepcopy(block["input"]),
+        }
+        if invalid_input:
+            # The runtime rejects None with an is_error result without executing the call.
+            call["arguments_invalid"] = True
+        self.pending_calls.append(call)
+
+    def _dsml_call_id(self) -> str:
+        while True:
+            self._dsml_id += 1
+            call_id = f"dsml_call_{self._dsml_id}"
+            if call_id not in self.tool_ids and call_id not in self._history_tool_ids:
+                self.tool_ids.add(call_id)
+                return call_id
+
+    def _close_text(self, block: dict) -> list[dict]:
+        text = block["text"]
+        if not self._dsml_detected:
+            held = text[self._text_emitted :]
+            if self._dsml_open_pending or _DSML_STEM.match(held):
+                block["text"] = text[: self._text_emitted].rstrip()
+                return []
+            return [{"type": "text_delta", "text": held}] if held else []
+
+        recovered = []
+        cleaned = []
+        cursor = 0
+        last_tag_end = text.rfind(">") + 1
+        while opening := _DSML_OPENING.search(text, cursor, last_tag_end):
+            cleaned.append(text[cursor : opening.start()].rstrip())
+            closing = _DSML_CALLS_CLOSE.search(text, opening.end())
+            stop = closing.start() if closing else len(text)
+            for attributes, body, complete in _dsml_invokes(text[opening.start() : stop]):
+                tool = _DSML_TOOL_ATTRIBUTES.fullmatch(attributes)
+                if tool is None:
+                    continue
+                _need(len(self.blocks) - 1 + len(recovered) < self.limits.max_blocks)
+                byte_count = len(body.encode("utf-8"))
+                remaining = self.limits.max_tool_json_bytes - self.tool_json_bytes
+                _need(byte_count <= remaining, "provider_tool_json_too_large")
+                arguments = _dsml_arguments(body) if complete else None
+                if arguments is not None:
+                    try:
+                        byte_count = max(byte_count, len(_json_bytes(arguments, "provider_protocol_error")))
+                    except ProviderError:
+                        arguments = None
+                self.tool_json_bytes += byte_count
+                _need(self.tool_json_bytes <= self.limits.max_tool_json_bytes, "provider_tool_json_too_large")
+                recovered.append((tool["name"], arguments))
+            cursor = closing.end() if closing else len(text)
+        block["text"] = "".join((*cleaned, text[cursor:]))
+        if recovered:
+            self.dsml_tool_calls = True
+            if not block["text"].strip():
+                self.blocks.pop()
+            _need(len(self.blocks) + len(recovered) <= self.limits.max_blocks)
+            for name, arguments in recovered:
+                tool_block = {
+                    "type": "tool_use",
+                    "id": self._dsml_call_id(),
+                    "name": name,
+                    "input": arguments or {},
+                }
+                self.blocks.append(tool_block)
+                self._queue_tool_call(tool_block, arguments is None)
+        return []
+
+    def _close_block(self, block: dict, *, truncated: bool = False) -> list[dict]:
+        invalid_input = False
+        for field, pieces in self.pieces.items():
+            joined = "".join(pieces)
+            if field == "input":
+                try:
+                    value = _loads(joined) if joined else block["input"]
+                except ProviderError:
+                    value = None
+                if type(value) is not dict:
+                    # Only client tools can be answered with an is_error result.
+                    _need(block["type"] == "tool_use")
+                    invalid_input = True
+                    value = {}
+                block["input"] = value
+            else:
+                block[field] = block.get(field, "") + joined
+        self.open_index = None
+        self.pieces = {}
+        if block["type"] == "text":
+            return self._close_text(block)
+        if block["type"] == "tool_use":
+            self._queue_tool_call(block, invalid_input)
+        elif not truncated:
+            if block["type"] == "server_tool_use":
+                return [{"type": "server_tool_use", "block": _public_block(block)}]
+            if block["type"] in _SERVER_RESULTS:
+                return [{"type": "server_tool_result", "block": _public_block(block)}]
+        return []
 
     def feed(self, event: dict) -> list[dict]:
         kind = event["type"]
@@ -478,8 +689,9 @@ class _Message:
         if kind == "content_block_start":
             _need(
                 self.open_index is None
-                and event.get("index") == len(self.blocks)
+                and event.get("index") == self._wire_blocks
                 and type(event.get("index")) is int
+                and self._wire_blocks < self.limits.max_blocks
                 and len(self.blocks) < self.limits.max_blocks
             )
             block = event.get("content_block")
@@ -487,7 +699,8 @@ class _Message:
             block = copy.deepcopy(block)
             block_type = block["type"]
             self.blocks.append(block)
-            self.open_index = len(self.blocks) - 1
+            self.open_index = self._wire_blocks
+            self._wire_blocks += 1
             self.pieces = {}
             if block_type in {"tool_use", "server_tool_use"}:
                 _need(
@@ -501,19 +714,24 @@ class _Message:
                 self.tool_ids.add(block["id"])
                 self.tool_json_bytes += len(_json_bytes(block["input"], "provider_protocol_error"))
                 _need(self.tool_json_bytes <= self.limits.max_tool_json_bytes, "provider_tool_json_too_large")
+                if block_type == "tool_use":
+                    self.native_tool_calls = True
             if block_type == "text":
                 _need(type(block.get("text")) is str)
-                return [{"type": "text_delta", "text": block["text"]}] if block["text"] else []
+                self._text_emitted = 0
+                self._text_hold = ""
+                self._dsml_open_pending = self._dsml_detected = False
+                return self._text_delta(block["text"]) if block["text"] else []
             return []
         if kind == "content_block_delta":
-            block = self.blocks[self._index(event)]
+            block = self._open_block(event)
             delta = event.get("delta")
             _need(type(delta) is dict and type(delta.get("type")) is str)
             delta_type = delta.get("type")
             if delta_type == "text_delta":
                 _need(block["type"] == "text" and type(delta.get("text")) is str)
                 self.pieces.setdefault("text", []).append(delta["text"])
-                return [{"type": "text_delta", "text": delta["text"]}]
+                return self._text_delta(delta["text"])
             if delta_type == "input_json_delta":
                 _need(
                     block["type"] in {"tool_use", "server_tool_use"}
@@ -542,51 +760,7 @@ class _Message:
                 raise ProviderError("provider_protocol_error")
             return []
         if kind == "content_block_stop":
-            block = self.blocks[self._index(event)]
-            invalid_input = False
-            for field, pieces in self.pieces.items():
-                if field == "input":
-                    joined = "".join(pieces)
-                    try:
-                        value = _loads(joined) if joined else block["input"]
-                    except ProviderError:
-                        value = None
-                    if type(value) is not dict:
-                        # A truncated, duplicated-key or wrong-shaped tool-argument
-                        # JSON only breaks this one call. Keep the closed block
-                        # protocol-valid and let the runtime answer with an is_error
-                        # tool result instead of killing the run before the wrap-up
-                        # report is written. Server tool inputs stay strict: the
-                        # runtime cannot answer those.
-                        if block["type"] != "tool_use":
-                            raise ProviderError("provider_protocol_error") from None
-                        invalid_input = True
-                        value = {}
-                    block["input"] = value
-                else:
-                    block[field] = block.get(field, "") + "".join(pieces)
-            self.open_index = None
-            self.pieces = {}
-            if block["type"] == "tool_use":
-                call = {
-                    "type": "tool_call",
-                    "id": block["id"],
-                    "name": block["name"],
-                }
-                if invalid_input:
-                    # None is not a tool argument dict, so the runtime's tool
-                    # layer rejects it with invalid_arguments and records one
-                    # is_error tool result without executing anything.
-                    call["arguments"] = None
-                    call["arguments_invalid"] = True
-                else:
-                    call["arguments"] = copy.deepcopy(block["input"])
-                self.pending_calls.append(call)
-            elif block["type"] == "server_tool_use":
-                return [{"type": "server_tool_use", "block": _public_block(block)}]
-            elif block["type"] in _SERVER_RESULTS:
-                return [{"type": "server_tool_result", "block": _public_block(block)}]
-            return []
+            return self._close_block(self._open_block(event))
         if kind == "message_delta":
             delta = event.get("delta")
             _need(type(delta) is dict)
@@ -594,42 +768,15 @@ class _Message:
             if reason is not None:
                 _need(type(reason) is str and reason in _STOP_REASONS)
                 self.stop_reason = reason
+            result = []
             if self.open_index is not None:
                 # Some Anthropic-compatible reasoning providers cut off the stream
                 # at max_tokens without emitting a trailing content_block_stop.
                 # Close the truncated block cleanly instead of failing the whole run.
                 _need(self.stop_reason == "max_tokens")
-                block = self.blocks[self.open_index]
-                invalid_input = False
-                for field, pieces in self.pieces.items():
-                    if field == "input":
-                        joined = "".join(pieces)
-                        try:
-                            value = _loads(joined) if joined else block["input"]
-                        except ProviderError:
-                            value = None
-                        if type(value) is not dict:
-                            if block["type"] != "tool_use":
-                                raise ProviderError("provider_protocol_error") from None
-                            invalid_input = True
-                            value = {}
-                        block["input"] = value
-                    else:
-                        block[field] = block.get(field, "") + "".join(pieces)
-                if block["type"] == "tool_use":
-                    call = {
-                        "type": "tool_call",
-                        "id": block["id"],
-                        "name": block["name"],
-                        "arguments": None if invalid_input else copy.deepcopy(block["input"]),
-                    }
-                    if invalid_input:
-                        call["arguments_invalid"] = True
-                    self.pending_calls.append(call)
-                self.open_index = None
-                self.pieces = {}
+                result = self._close_block(self.blocks[-1], truncated=True)
             usage = event.get("usage", {})
-            result = self._usage(usage)
+            result.extend(self._usage(usage))
             if "output_tokens" in usage:
                 self.final_output_usage = True
             return result
@@ -641,6 +788,16 @@ class _Message:
                 # continuation now contains tool_use blocks, close the turn as
                 # tool_use so the runtime answers every tool_use_id instead of
                 # failing with provider_protocol_error.
+                self.stop_reason = "tool_use"
+            elif (
+                self.dsml_tool_calls
+                and not self.native_tool_calls
+                and self.stop_reason
+                in {
+                    "end_turn",
+                    "stop_sequence",
+                }
+            ):
                 self.stop_reason = "tool_use"
             _need(not self.pending_calls or self.stop_reason == "tool_use")
             self.stopped = True
@@ -655,6 +812,7 @@ class _Message:
                     "type": "done",
                     "stop_reason": self.stop_reason,
                     "content": AssistantContent(public, self.blocks),
+                    "dsml_recovered": self.dsml_tool_calls,
                     "usage_complete": self.usage_seen == {"input_tokens", "output_tokens"}
                     and self.final_output_usage,
                 },
@@ -726,6 +884,14 @@ class AnthropicMessagesProvider:
         }
         body = _json_bytes(payload, "provider_input_error")
         _need(len(body) <= self.limits.max_request_bytes, "provider_input_error")
+        history_tool_ids = {
+            block["id"]
+            for entry in messages
+            if entry["role"] == "assistant" and type(entry["content"]) is list
+            for block in entry["content"]
+            if block["type"] == "tool_use"
+        }
+        message = _Message(self.limits, history_tool_ids)
         client = httpx.AsyncClient(
             transport=_transport(model_cfg, endpoint, self.transport),
             trust_env=False,
@@ -782,7 +948,6 @@ class AnthropicMessagesProvider:
                 == "text/event-stream"
             )
             _need(response.headers.get("content-encoding", "identity").lower() in {"", "identity"})
-            message = _Message(self.limits)
             async for frame in _frames(response, self.limits, deadline):
                 try:
                     events = message.feed(frame)

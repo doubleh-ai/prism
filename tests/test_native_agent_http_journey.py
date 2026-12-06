@@ -297,12 +297,9 @@ def test_real_http_refresh_cancel_reports_sources_and_owner_isolation(live_nativ
     assert saved["text"] == "已保存的合成研究进度，公告节选仍待核验。" * 50
     assert saved["text"].startswith(pending["text"])
     assert saved["refs"] == pending["refs"]
-    reports = owner.get("/api/reports/library").json()["reports"]
-    assert len(reports) == 1
-    report_id = reports[0]["id"]
-    report = owner.get(f"/api/reports/library/{report_id}")
-    assert report.status_code == 200 and "合成" in report.text
-    assert peer.get(f"/api/reports/library/{report_id}").status_code == 404
+    assert owner.get("/api/reports/library").json()["reports"] == []
+    assert owner.post("/api/reports/archive-message", json={"run_id": run_id}).status_code == 409
+    assert peer.post("/api/reports/archive-message", json={"run_id": run_id}).status_code == 404
     assert peer.get("/api/reports/library").json()["reports"] == []
 
 
@@ -344,3 +341,12 @@ def test_responses_http_tool_save_replay_and_usage_leave_private_reasoning_in_ra
     assert indexed_refs[0]["original_verified"] is False
     usage = [e["usage"] for e in persisted if e.get("type") == "model_usage"][-1]
     assert usage["model_calls"] == 2 and usage["usage_complete"] is True
+    assert owner.get("/api/reports/library").json()["reports"] == []
+    archived = owner.post("/api/reports/archive-message", json={"run_id": run_id})
+    assert archived.status_code == 200
+    report_id = archived.json()["report"]["id"]
+    report = owner.get(f"/api/reports/library/{report_id}")
+    assert report.status_code == 200 and "最终合成结论" in report.text
+    assert peer.get(f"/api/reports/library/{report_id}").status_code == 404
+    loaded = json.loads(owner.get(f"/api/convs/{conv}").json()["messages"][-1]["content"])
+    assert loaded["archived_report_id"] == report_id

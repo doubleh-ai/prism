@@ -1,4 +1,4 @@
-"""Tests for platform_guide, Agent trade/shadow tools, ephemeral vision, and bug screenshot attachments."""
+"""Tests for the platform guide, ephemeral vision, and bug screenshot attachments."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import base64
 import json
 from types import SimpleNamespace
 
-from server import ashare_trade, billing_ops, config, feedback, platform_guide
+from server import config, feedback, platform_guide
 from server.agent import api as agent_api
 from server.agent import runtime, vision
 from server.agent import tools as T
@@ -22,45 +22,27 @@ SYNTHETIC_PNG_B64 = (
 SYNTHETIC_DATA_URL = f"data:image/png;base64,{SYNTHETIC_PNG_B64}"
 
 
-def test_platform_guide_lookup_covers_t1_and_all_topics():
-    res_t1 = platform_guide.lookup_platform_guide(query="怎么用这个t+1和同花顺条件单")
-    assert "trade_suite" in res_t1["matched_topics"]
-    serialized = json.dumps(res_t1, ensure_ascii=False)
-    assert "T+1" in serialized and "同花顺" in serialized and len(serialized.encode("utf-8")) < 8000
+def test_platform_guide_lookup_covers_market_and_all_topics():
+    result = platform_guide.lookup_platform_guide(query="如何查看防雷日历")
+    assert result["matched_topics"][0] == "market_kline"
+    serialized = json.dumps(result, ensure_ascii=False)
+    assert "防雷日历" in serialized and len(serialized.encode("utf-8")) < 8000
 
     res_all = platform_guide.lookup_platform_guide(topic="all")
     assert res_all["mode"] == "catalog_summary"
-    assert len(res_all["chapters"]) == len(platform_guide.TOPIC_IDS)
+    assert [chapter["topic"] for chapter in res_all["chapters"]] == list(platform_guide.TOPIC_IDS)
+    assert "copilot_actions" in [chapter["topic"] for chapter in res_all["chapters"]]
 
 
-async def test_native_agent_platform_guide_and_trade_shadow_tools(test_user, monkeypatch):
+async def test_native_agent_platform_guide(test_user, monkeypatch):
     from server import capabilities as cap
 
     runtime.init_runtime_db()
-    ashare_trade.init_ashare_trade_db()
-    billing_ops.init_billing_ops_db()
-
     user = test_user["username"]
-    conv_id = "conv-trade-agent"
-    run_id = "run-trade-agent"
+    conv_id = "conv-platform-guide"
+    run_id = "run-platform-guide"
     with get_db() as db:
         db.execute("INSERT INTO conversations(id, username) VALUES(?, ?)", [conv_id, user])
-
-    async def fake_live_quote(ticker: str):
-        clean = ashare_trade._clean_code6(ticker)
-        return {
-            "ticker": clean,
-            "name": "浪潮信息" if clean == "000977" else "海光信息",
-            "price": 46.80 if clean == "000977" else 112.50,
-            "prev_close": 45.90 if clean == "000977" else 110.00,
-            "change_pct": 1.96,
-        }
-
-    monkeypatch.setattr(ashare_trade, "_resolve_live_quote", fake_live_quote)
-    monkeypatch.setattr(
-        "server.private_agent.fetch_fast_quotes",
-        lambda codes: {c: {"name": "浪潮信息", "price": 47.50, "change_pct": 1.5} for c in codes},
-    )
 
     mgr = Manager()
     try:
@@ -70,43 +52,13 @@ async def test_native_agent_platform_guide_and_trade_shadow_tools(test_user, mon
         tracker = EvidenceTracker(run_id)
         tools = T.NativeTools(ctx, agent_lease, tracker)
 
-        # 1. platform_guide works for every user
-        guide_out = await tools.execute("platform_guide", {"query": "怎么用这个t+1"}, "call-guide-1")
+        guide_spec = next(item for item in tools.definitions() if item["name"] == "platform_guide")
+        enum = guide_spec["input_schema"]["properties"]["topic"]["enum"]
+        assert enum == ["all", *platform_guide.TOPIC_IDS]
+
+        guide_out = await tools.execute("platform_guide", {"query": "指标实验室在哪里"}, "call-guide-1")
         assert guide_out["ok"] is True
-        assert "trade_suite" in guide_out["data"]["matched_topics"]
-
-        # 2. Without sub-feature permission, trade tools return a clean permission hint
-        monkeypatch.setattr(billing_ops, "has_user_feature", lambda u, k: False)
-        denied_ticket = await tools.execute("trade_sizing_ticket", {"ticker": "000977"}, "call-denied-1")
-        assert denied_ticket["ok"] is True and denied_ticket["data"]["permission_required"] is True
-
-        # 3. With permissions granted, sizing ticket + shadow buy + shadow read work end-to-end
-        monkeypatch.setattr(billing_ops, "has_user_feature", lambda u, k: True)
-        ticket_out = await tools.execute(
-            "trade_sizing_ticket",
-            {"ticker": "688041", "entry_mode": "breakout", "broker": "ths"},
-            "call-ticket-688",
-        )
-        assert ticket_out["ok"] is True
-        assert ticket_out["data"]["board"]["board"] == "star"
-        assert ticket_out["data"]["recommended_shares"] >= 200
-        assert ticket_out["call"]["target"]["view"] == "trade"
-
-        order_out = await tools.execute(
-            "shadow_paper_order",
-            {"ticker": "000977", "side": "buy", "quantity": 200, "strategy_tag": "严选启动"},
-            "call-shadow-buy",
-        )
-        assert order_out["ok"] is True
-        assert order_out["data"]["receipt"]["quantity"] == 200
-        assert "T+1" in order_out["data"]["t1_notice"]
-
-        read_out = await tools.execute("shadow_portfolio_read", {}, "call-shadow-read")
-        assert read_out["ok"] is True
-        positions = read_out["data"]["shadow_paper"]["positions"]
-        assert len(positions) == 1
-        assert positions[0]["ticker"] == "000977"
-        assert positions[0]["t1_frozen_qty"] == 200 and positions[0]["avail_qty"] == 0
+        assert "screener_indicators" in guide_out["data"]["matched_topics"]
 
         agent_lease.release()
     finally:

@@ -74,7 +74,7 @@ Object.assign(App, {
         paramChips += '<span>' + esc(params[p].label || params[p].key) + " " + esc(String(params[p].value)) + esc(params[p].unit || "") + "</span>";
       }
       var scanBtnHtml = allowPro ? ('<button type="button" data-mi-act="scan" data-id="' + escAttr(it.id) + '">全市场选股</button>') : "";
-      h += '<article class="indicator-card">' +
+      h += '<article class="indicator-card" data-indicator-id="' + escAttr(it.id) + '">' +
         '<div class="indicator-card-head"><div><span class="mi-tag ' + (isSig ? "sig" : "plot") + '">' + (isSig ? "信号" : "数值") + '</span><b>' + esc(it.name) + '</b></div><span class="mi-source">' + esc(it.source || "custom") + "</span></div>" +
         '<div class="indicator-card-family">' + esc(ui.family_label || "自定义逻辑") + "</div>" +
         '<p>' + esc(it.description || "暂无说明") + "</p>" +

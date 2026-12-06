@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import time
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .auth import require_auth
+from .auth import require_active_account, require_auth
 from .database import get_db
 
 router = APIRouter(prefix="/api")
+MAX_WATCHLIST_ITEMS = 200
 
 
 class WatchItem(BaseModel):
@@ -21,7 +22,7 @@ class WatchItem(BaseModel):
 
 class WatchlistUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    items: list[WatchItem] = Field(max_length=200)
+    items: list[WatchItem] = Field(max_length=MAX_WATCHLIST_ITEMS)
 
 
 def get_watchlist(username: str) -> list[dict]:
@@ -51,6 +52,37 @@ def set_watchlist(username: str, items: list[dict]) -> list[dict]:
             db.execute("RELEASE watchlist_replace")
             raise
     return get_watchlist(username)
+
+
+def add_watchlist_items(username: str, items: list[dict]) -> list[dict]:
+    """Append new items atomically and retain the order of the existing watchlist."""
+    request = WatchlistUpdate(items=items)
+    unique = {item.ticker: item for item in request.items}
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            require_active_account(db, username)
+            current = db.execute(
+                "SELECT ticker,position FROM user_watchlist WHERE username=?", [username]
+            ).fetchall()
+            existing = {row["ticker"] for row in current}
+            added = [item for ticker, item in unique.items() if ticker not in existing]
+            if len(existing) + len(added) > MAX_WATCHLIST_ITEMS:
+                raise HTTPException(409, f"自选列表最多保存 {MAX_WATCHLIST_ITEMS} 只证券")
+            first = max((row["position"] for row in current), default=-1) + 1
+            now = int(time.time())
+            db.executemany(
+                "INSERT INTO user_watchlist(username,ticker,name,position,updated_at) VALUES(?,?,?,?,?)",
+                [
+                    (username, item.ticker, item.name, position, now)
+                    for position, item in enumerate(added, first)
+                ],
+            )
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+    return [item.model_dump() for item in added]
 
 
 @router.get("/watchlist")

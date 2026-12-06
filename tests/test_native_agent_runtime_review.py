@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import sqlite3
 from datetime import datetime
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -511,20 +512,21 @@ def test_assistant_writer_rechecks_enabled_owner(engine):
     with get_db() as db:
         db.execute("UPDATE users SET disabled_at=1 WHERE username=?", [engine.user])
     with pytest.raises(HTTPException) as error:
-        runtime._save_assistant_report(engine.user, engine.run, "{}", {})
+        runtime._save_assistant_message(engine.user, engine.run, "{}")
     assert error.value.status_code == 404
     with get_db() as db:
         assert db.execute("SELECT COUNT(*) FROM messages WHERE role='assistant'").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM saved_reports").fetchone()[0] == 0
 
 
-def test_assistant_and_report_failure_roll_back_together(engine, monkeypatch):
-    def fail(*args):
-        raise RuntimeError("synthetic snapshot failure")
-
-    monkeypatch.setattr("server.reports.save_report_snapshot", fail)
-    with pytest.raises(RuntimeError, match="synthetic snapshot failure"):
-        runtime._save_assistant_report(engine.user, engine.run, "{}", {})
+def test_assistant_and_dialogue_failure_roll_back_together(engine):
+    with get_db() as db:
+        db.execute(
+            "CREATE TRIGGER reject_dialogue_link BEFORE UPDATE OF assistant_message_id ON native_agent_dialogues "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic dialogue failure'); END"
+        )
+    with pytest.raises(sqlite3.IntegrityError, match="synthetic dialogue failure"):
+        runtime._save_assistant_message(engine.user, engine.run, "{}")
     with get_db() as db:
         assert db.execute("SELECT COUNT(*) FROM messages WHERE role='assistant'").fetchone()[0] == 0
         assert (

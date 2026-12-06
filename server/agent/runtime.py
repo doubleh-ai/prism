@@ -13,6 +13,7 @@ import logging
 import re
 import time
 import weakref
+from collections import Counter
 from collections.abc import Awaitable
 from dataclasses import dataclass, fields, replace
 
@@ -32,16 +33,60 @@ from ..research import (
     set_run_status,
     upgrade_candidates,
 )
+from ..research.evidence_gate import claim_involves_financial_number
+from ..research.ledger import read_original_gate_evidence
+from ..research.reconciliation import is_report_body_claim
 from ..research_context import EvidenceTracker, build_research_context
 from ..source_urls import redact_source_text, source_display_payload
 from ..work_lifecycle import Lease, Manager, WorkHandle
 from . import provider, store
 from .prompts import system_prompt
-from .public_text import public_answer_text
+from .public_text import _DSML_TAG, public_answer_text
 
 log = logging.getLogger(__name__)
 
 model_stream = provider.stream
+
+_PLATFORM_GUIDANCE_TOOLS = frozenset(
+    {
+        "platform_guide",
+        "workbench_action",
+        "indicator_list",
+        "indicator_eval",
+        "scan_status",
+        "watchlist_get",
+        "persona_propose_trait",
+        "watchman_create",
+        "circle_intel_search",
+    }
+)
+_EXTERNAL_SOURCE_TOOLS = frozenset({"WebSearch", "WebFetch", "source_find", "source_read", "source_original"})
+
+
+def _run_has_documents(run_id: str) -> bool:
+    with get_db() as db:
+        return (
+            db.execute("SELECT 1 FROM research_documents WHERE run_id=? LIMIT 1", [run_id]).fetchone()
+            is not None
+        )
+
+
+def _should_enforce_original_gate(
+    *, compact_mode: bool, calls: list[dict], refs: list[dict], user: str, run_id: str
+) -> bool:
+    """Keep original-source enforcement for research and explicit financial claims."""
+    if compact_mode:
+        return False
+    if not any(call.get("capability_id") in _PLATFORM_GUIDANCE_TOOLS for call in calls):
+        return True
+    if any(call.get("capability_id") in _EXTERNAL_SOURCE_TOOLS for call in calls) or any(
+        receipt.get("source_kind") == "external_web" for receipt in (*calls, *refs)
+    ):
+        return True
+    documents, claims = read_original_gate_evidence(user, run_id)
+    return any(document.get("source_kind") == "external_web" for document in documents) or any(
+        claim_involves_financial_number(claim) for claim in claims if not is_report_body_claim(claim)
+    )
 
 
 @dataclass(frozen=True)
@@ -233,10 +278,8 @@ def _coalesce_text_chunks(raw_chunks: list[dict]) -> list[dict]:
     return merged
 
 
-def _save_assistant_report(user: str, run: dict, payload: str, report: dict) -> int:
-    """Serialize the full owner check and final dialogue/report writes together."""
-    from ..reports import save_report_snapshot
-
+def _save_assistant_message(user: str, run: dict, payload: str) -> int:
+    """Persist the assistant message and its dialogue link atomically."""
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -256,7 +299,6 @@ def _save_assistant_report(user: str, run: dict, payload: str, report: dict) -> 
             )
             if updated.rowcount != 1:
                 raise RuntimeError("native_dialogue_persistence_unconfirmed")
-            save_report_snapshot(user, report)
             db.execute("COMMIT")
             return cursor.lastrowid
         except BaseException:
@@ -785,7 +827,9 @@ class NativeAgent:
         acquired = claimed = False
         research = None
         full_text, pending = "", ""
-        chunks, refs, calls = [], [], []
+        chunks, refs, calls, ui_intents = [], [], [], []
+        friction_signals = set()
+        tool_failures = Counter()
         review_packet = review_result = review_skip = None
         review_pending = review_attempted = reviewing = False
         review_call_number = None
@@ -807,6 +851,7 @@ class NativeAgent:
 
         def clean(text):
             key = model_cfg.get("api_key", "")
+            text = _DSML_TAG.sub("", text)
             return redact_source_text(text.replace(key, "[redacted]") if key else text)
 
         def emit(kind, ui=None, **fields):
@@ -822,6 +867,9 @@ class NativeAgent:
                 if final
                 else max((m.end() for m in re.finditer(r"[\s。，；！？、]", pending[:-256])), default=0)
             )
+            if not final and cut and (dsml := _DSML_TAG.search(pending)):
+                # Keep the whole stray block together so clean() can remove its payload.
+                cut = min(cut, dsml.start())
             if not cut:
                 return
             text, pending = clean(pending[:cut]), pending[cut:]
@@ -873,11 +921,18 @@ class NativeAgent:
             messages = _history(user, run["conv_id"], anchor["db_message_id"])
             messages.append({"role": "user", "content": run["question"]})
             evidence = EvidenceTracker(run_id)
-            from .tools import NativeTools
+            from .tools import _ERRORS, NativeTools
 
             with native_run_context(user, run["conv_id"], run_id, parent_lease=lease) as context:
                 tools = NativeTools(
-                    context, lease, evidence, allowed_source_hosts=config.RESEARCH_SOURCE_HOSTS
+                    context,
+                    lease,
+                    evidence,
+                    allowed_source_hosts=config.RESEARCH_SOURCE_HOSTS,
+                    emit_intent=lambda intent: (
+                        ui_intents.append(intent),
+                        emit("ui_intent", {"ui_intent": intent}),
+                    ),
                 )
                 search_available = provider.supports_search(model_cfg)
                 definitions = tools.definitions()
@@ -1020,6 +1075,8 @@ class NativeAgent:
                                                 seen_usage.add(key)
                                     elif kind == "done":
                                         completed = event
+                                        if completed.get("dsml_recovered") is True:
+                                            friction_signals.add("dsml_tool_recovered")
                             if completed is None:
                                 raise provider.ProviderError("provider_stream_truncated")
                             current_complete = completed.get("usage_complete") is True and seen_usage == set(
@@ -1353,6 +1410,7 @@ class NativeAgent:
                                 "\n本轮进入收尾阶段，不再调用工具或继续搜索。基于已经取得的资料，"
                                 "直接用简体中文回答用户问题，区分证据、阶段性判断和未知；列出尚未查证的关键缺口。"
                                 "资料不足时明确说明，不编造完整结论，不再描述下一步准备做什么。"
+                                "禁止输出任何工具调用标签（如 <｜DSML｜...>），直接输出简体中文正文。"
                             )
                     if wrap_up and not upgrade_round:
                         # The prompt above is shared with the call/time budget
@@ -1402,6 +1460,7 @@ class NativeAgent:
                                     ):
                                         raise BudgetExceeded("search_calls")
                                     evidence.record_server_call(event["block"])
+                                    calls.append({"capability_id": "WebSearch"})
                                     emit("source_search_started", {"status": "检索外部资料"})
                                 elif kind == "server_tool_result":
                                     normalized = evidence.record_server_result(
@@ -1422,6 +1481,8 @@ class NativeAgent:
                                             seen_usage.add(key)
                                 elif kind == "done":
                                     completed = event
+                                    if completed.get("dsml_recovered") is True:
+                                        friction_signals.add("dsml_tool_recovered")
                         flush(final=True)
                         if completed is None:
                             raise provider.ProviderError("provider_stream_truncated")
@@ -1520,6 +1581,7 @@ class NativeAgent:
                                 reason + "请立即基于已获得的证据输出完整简体中文结论，并标明尚未核实的缺口。",
                             )
                             append_run_gap(user, run_id, gap)
+                            friction_signals.add("concluding_tool_redirected")
                             claim_retry_pending = False
                             report_redirected = True
                             messages.append({"role": "user", "content": results})
@@ -1538,6 +1600,7 @@ class NativeAgent:
                         for call in requested:
                             call_id = _tool_call_id(call)
                             if usage["tool_calls"] >= limits.tool_calls:
+                                friction_signals.add("tool_budget_capped")
                                 if last_model_call:
                                     raise BudgetExceeded("tool_calls")
                                 if not tool_budget_gap_recorded:
@@ -1556,12 +1619,10 @@ class NativeAgent:
                                 results_left -= 1
                                 continue
                             usage["tool_calls"] += 1
-                            if (
-                                usage["tool_calls"] == limits.tool_calls
-                                and not last_model_call
-                                and not upgrade_round
-                            ):
-                                tool_budget_wrap_up = True
+                            if usage["tool_calls"] == limits.tool_calls:
+                                friction_signals.add("tool_budget_capped")
+                                if not last_model_call and not upgrade_round:
+                                    tool_budget_wrap_up = True
                             name, arguments = call.get("name"), call.get("arguments")
                             emit("tool_started", {"tool": name, "n": usage["tool_calls"]}, tool=name)
                             result = await self._wait(
@@ -1572,9 +1633,12 @@ class NativeAgent:
                                 # Failure details are field paths and error types
                                 # only; tool arguments may carry research content.
                                 error = result.get("error") or {}
+                                code = error.get("code")
+                                if isinstance(name, str) and isinstance(code, str) and code in _ERRORS:
+                                    tool_failures[name, code] += 1
                                 failure = {
                                     "tool": name,
-                                    "error_code": error.get("code"),
+                                    "error_code": code,
                                     "error_kind": error.get("kind", "other"),
                                 }
                                 paths = [
@@ -1591,6 +1655,8 @@ class NativeAgent:
                                 calls.append(result["call"])
                                 chunks.append({"t": "platform_call", "call": result["call"]})
                                 emit("tool_completed", {"platform_call": result["call"]}, ok=result["ok"])
+                            elif isinstance(name, str) and name in _EXTERNAL_SOURCE_TOOLS:
+                                calls.append({"capability_id": name})
                             for ref in result.get("refs", []):
                                 refs.append(ref)
                                 chunks.append({"t": "ref", **ref})
@@ -1683,6 +1749,7 @@ class NativeAgent:
                             and usage["tool_calls"] < limits.tool_calls
                             and end - time.monotonic() > model_review.MIN_REMAINING_SECONDS
                             and not cancel.is_set()
+                            and (refs or _run_has_documents(run_id))
                         ):
                             # The report is written; one bounded extra call may add
                             # source pages to the numbers the server registered for
@@ -1806,7 +1873,9 @@ class NativeAgent:
                     full_text,
                     error=outcome.status in {"failed", "partial"},
                     cancelled=outcome.status == "cancelled",
-                    enforce_original_gate=not compact_mode,
+                    enforce_original_gate=_should_enforce_original_gate(
+                        compact_mode=compact_mode, calls=calls, refs=refs, user=user, run_id=run_id
+                    ),
                 )
                 reconciliation = revision.get("claim_reconciliation") or {}
                 research.update(
@@ -1835,6 +1904,13 @@ class NativeAgent:
                     outcome.error_code = revision.get("error_code") or "original_required"
                     research["error_code"] = outcome.error_code
                     research["evidence_gate"] = revision.get("evidence_gate")
+                report_worthy = bool(
+                    not compact_mode
+                    and outcome.status == "completed"
+                    and revision["acceptance_status"] == "completed"
+                    and len(report_text.strip()) >= 600
+                    and (len(refs) >= 1 or len(calls) >= 2 or reconciliation.get("claims_checked", 0) >= 2)
+                )
                 anchor = ensure_dialogue(user, run)
                 payload = json.dumps(
                     source_display_payload(
@@ -1851,44 +1927,51 @@ class NativeAgent:
                             },
                             "history_anchor": anchor,
                             "report_status": revision["acceptance_status"],
+                            "report_worthy": report_worthy,
+                            "ui_intents": ui_intents,
                             "report_files": [],
                         }
                     ),
                     ensure_ascii=False,
                 )
-                outcome.message_id = _save_assistant_report(
-                    user,
-                    run,
-                    payload,
-                    {
-                        "source": "native-agent",
-                        "source_id": run_id,
-                        "conv_id": run["conv_id"],
-                        "title": run["question"][:100],
-                        "summary": report_text[:240],
-                        "report": {
-                            "question": run["question"],
-                            "final_decision": report_text,
-                            "status": revision["acceptance_status"],
-                            "run_id": run_id,
-                            "model": run["model_id"],
-                            "research": research,
-                            "references": refs,
-                            "research_revision_id": revision["revision_id"],
-                        },
-                    },
-                )
+                outcome.message_id = _save_assistant_message(user, run, payload)
                 outcome.message_payload = payload
                 emit(
                     "research_finalized",
                     {
                         "research": research,
                         "report_status": revision["acceptance_status"],
+                        "report_worthy": report_worthy,
                         "report_files": [],
                         "elapsed": round(time.monotonic() - started, 1),
                     },
                     usage=usage,
                 )
+            if claimed:
+                signals = [(signal, "", "") for signal in sorted(friction_signals)]
+                signals.extend(
+                    ("tool_call_conflict" if code == "conflict" else "tool_data_insufficient", name, code)
+                    for (name, code), count in tool_failures.items()
+                    if code in {"conflict", "data_insufficient"} or count >= 2
+                )
+                if signals:
+                    with contextlib.suppress(Exception):
+                        from ..diagnostics import record_agent_friction
+
+                        # Check ownership and write in one SQLite transaction so
+                        # a concurrent account or conversation removal cannot race.
+                        with store._transaction() as db:
+                            store._owned(db, user, run_id)
+                            for signal, name, code in signals:
+                                record_agent_friction(
+                                    username=user,
+                                    signal=signal,
+                                    workflow=run["workflow"],
+                                    response_mode="compact" if compact_mode else "deep",
+                                    tool_count=usage["tool_calls"],
+                                    tool_name=name,
+                                    error_code=code,
+                                )
             return outcome
         except HTTPException as error:
             if error.status_code in {401, 404}:

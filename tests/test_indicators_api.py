@@ -229,7 +229,7 @@ async def test_build_df_falls_back_to_chart_cache_limit(monkeypatch):
     assert fake.kline_limits == [150, 120]
     assert df is not None
     assert df.iloc[-1]["close"] == 11.5
-    assert fund == {}
+    assert fund == {"ticker": "003000"}
 
 
 @pytest.mark.asyncio
@@ -322,6 +322,63 @@ async def test_eval_signal_returns_chart_events_and_params(client, auth_cookies,
     assert data["zones"]
     assert data["visual"]["color"] == "#22c55e"
     assert data["params"]["window"] == 2
+
+
+@pytest.mark.asyncio
+async def test_security_metadata_reaches_chart_and_scan(client, auth_cookies, monkeypatch):
+    from server.indicators import scanner
+    from server.market import router as market_router
+    from server.market.models import KLine, Quote
+
+    bar = {"timestamp": 1, "open": 10, "high": 11, "low": 9, "close": 10, "volume": 1000}
+    quote_calls = []
+
+    class FakeChain:
+        async def get_kline(self, ticker, *, period, limit):
+            return [KLine(**bar)], False
+
+        async def get_quote(self, ticker):
+            quote_calls.append(ticker)
+            return Quote(ticker=ticker, name="示例股份", price=10, timestamp=1, source="fake"), False
+
+    monkeypatch.setattr(market_router, "get_chain", FakeChain)
+    monkeypatch.setattr(scanner, "reference_names", lambda tickers: {})
+    formula = "XG:CODELIKE('600') AND NAMELIKE('股份');"
+    translated = await client.post("/api/indicators/translate", cookies=auth_cookies, json={"input": formula})
+    assert translated.status_code == 200, translated.text
+    created = await client.post("/api/indicators", cookies=auth_cookies, json=translated.json())
+    assert created.status_code == 200, created.text
+    indicator_id = created.json()["id"]
+
+    for kline in ([bar], None):
+        chart = await client.post(
+            f"/api/indicators/{indicator_id}/eval",
+            cookies=auth_cookies,
+            json={"ticker": "SH.600519", "kline": kline},
+        )
+        assert chart.status_code == 200, chart.text
+        assert chart.json()["latest"] is True
+
+    scan = await client.post(
+        f"/api/indicators/{indicator_id}/scan",
+        cookies=auth_cookies,
+        json={
+            "scope": "custom",
+            "tickers": ["600519", "600000"],
+            "ticker_names": {"600519": "示例股份", "600000": "示例银行"},
+        },
+    )
+    assert scan.status_code == 200, scan.text
+    assert [row["ticker"] for row in scan.json()["matches"]] == ["600519"]
+    assert quote_calls == ["SH.600519", "SH.600519"]
+
+
+def test_formula_plan_only_uses_required_code_exclusions():
+    from server.indicators.translator import translate
+
+    draft = translate("XG:NOT CODELIKE('689') AND (0=CODELIKE('301')) AND (NOT CODELIKE('92') OR CLOSE>10);")
+    assert draft["plan"]["boards"] == ["main", "bse"]
+    assert draft["plan"]["markets"] == ["SH", "SZ", "BJ"]
 
 
 def test_market_universe_filters_market_board_and_st():
@@ -570,7 +627,7 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     from server.database import get_db
 
     with get_db() as db:
-        for u in ("regular_viewer", "vip_trader", "admin"):
+        for u in ("regular_viewer", "formula_user", "admin"):
             db.execute(
                 "INSERT OR REPLACE INTO users(username, password_hash) VALUES(?, ?)",
                 [u, hash_password("pass123456")],
@@ -578,22 +635,16 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     reg_cookies = {"token": create_session("regular_viewer")}
     admin_cookies = {"token": create_session("admin")}
 
-    # 1. Default state: regular user is closed across all 5 sub-features; admin is enabled
+    # Research features are disabled by default for regular users and enabled for admins.
     me_reg = (await client.get("/api/me", cookies=reg_cookies)).json()
     assert me_reg["features"] == {
         "quant_screener": False,
         "indicator_lab": False,
-        "exec_ticket": False,
-        "shadow_paper": False,
-        "holdings_ocr": False,
     }
     me_adm = (await client.get("/api/me", cookies=admin_cookies)).json()
     assert me_adm["features"] == {
         "quant_screener": True,
         "indicator_lab": True,
-        "exec_ticket": True,
-        "shadow_paper": True,
-        "holdings_ocr": True,
     }
 
     # Direct URL navigation to /prism?mode=screener redirects regular user to /prism?mode=market
@@ -648,12 +699,12 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
             "daily_calls_limit": 88,
             "monthly_budget_usd": 12.5,
             "preferred_model": "",
-            "feature_flags": {"quant_screener": True, "exec_ticket": False},
+            "feature_flags": {"quant_screener": True, "indicator_lab": False},
         },
     )
     assert grant_res.status_code == 200
     assert grant_res.json()["quota"]["features"]["quant_screener"] is True
-    assert grant_res.json()["quota"]["features"]["exec_ticket"] is False
+    assert grant_res.json()["quota"]["features"]["indicator_lab"] is False
 
     # Immediately unlocked: /api/me reflects grant, seed_version=2 templates backfill, scan & translate return 200
     assert (await client.get("/api/me", cookies=reg_cookies)).json()["features"]["quant_screener"] is True
@@ -673,26 +724,24 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
         "/api/admin/users-batch/quota",
         headers=ops_headers,
         json={
-            "usernames": ["regular_viewer", "vip_trader"],
+            "usernames": ["regular_viewer", "formula_user"],
             "quota_mode": "keep",
             "preferred_model_mode": "keep",
-            "feature_modes": {"quant_screener": "disable", "exec_ticket": "enable", "shadow_paper": "enable"},
+            "feature_modes": {"quant_screener": "disable", "indicator_lab": "enable"},
         },
     )
     assert batch_res.status_code == 200
     users_list = (await client.get("/api/admin/users", headers=ops_headers)).json()
-    assert len(users_list["feature_catalog"]) == 5
+    assert {feature["key"] for feature in users_list["feature_catalog"]} == {
+        "quant_screener",
+        "indicator_lab",
+    }
     by_u = {u["username"]: u for u in users_list["users"]}
     assert by_u["regular_viewer"]["daily_calls_limit"] == 88
     assert by_u["regular_viewer"]["monthly_budget_usd"] == pytest.approx(12.5)
-    assert by_u["regular_viewer"]["features"] == {
-        "quant_screener": False,
-        "indicator_lab": False,
-        "exec_ticket": True,
-        "shadow_paper": True,
-        "holdings_ocr": False,
-    }
-    assert by_u["vip_trader"]["features"]["exec_ticket"] is True
-    assert by_u["vip_trader"]["features"]["holdings_ocr"] is False
-    # Revoked quant_screener immediately returns 403 again!
+    assert by_u["regular_viewer"]["features"] == {"quant_screener": False, "indicator_lab": True}
+    assert by_u["formula_user"]["features"] == {"quant_screener": False, "indicator_lab": True}
+    # Batch changes take effect immediately and independently.
     assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403
+    nav_lab = await client.get("/prism?mode=indicators", cookies=reg_cookies, follow_redirects=False)
+    assert nav_lab.status_code == 200

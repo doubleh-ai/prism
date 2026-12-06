@@ -14,6 +14,7 @@ TOOLS = {
     "import_legacy_history.py",
     "release_candidate.py",
     "smoke_test.py",
+    "summarize_diagnostics.py",
     "verify.sh",
 }
 

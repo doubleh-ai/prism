@@ -691,18 +691,9 @@
     return dlg;
   }
 
-  function syncCopilotPrivatePill() {
+  function syncCopilotPrivateContext() {
     if (paState.hub) {
       window._prismPrivateHubSnapshot = paState.hub;
-    }
-    var pills = [document.getElementById('copilotPrivateBtn'), document.getElementById('futuresPrivateBtn')];
-    if (paState.hub) {
-      var pos = paState.hub.position_state || {};
-      var activeWatches = (paState.hub.watchman_rules || []).filter(function (r) { return r.enabled; }).length;
-      var txt = pos.configured
-        ? ('仓位 ' + pos.position_pct + '%' + (activeWatches > 0 ? ' · 盯' + activeWatches : ''))
-        : (activeWatches > 0 ? ('底牌 · 盯' + activeWatches) : '底牌');
-      pills.forEach(function (pill) { if (pill) pill.textContent = txt; });
     }
     if (window.App && typeof window.App._refreshCopilotContextBar === 'function') {
       window.App._refreshCopilotContextBar();
@@ -756,10 +747,7 @@
         '<div class="pa-field">' +
           '<div class="pa-field-top">' +
             '<label>核心持仓标的（选填，方便 Agent 针对性排雷）</label>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-              ((!window.App || !window.App.hasFeature || window.App.hasFeature('holdings_ocr')) ? '<button type="button" class="market-qc-btn-secondary" onclick="window.PrismPrivateAgent.close();window.PrismTrade&&window.PrismTrade.openOcrSync()">持仓截图识别</button>' : '') +
-              '<button type="button" class="market-qc-btn-secondary" id="paAddHoldingBtn">＋ 添加标的</button>' +
-            '</div>' +
+            '<button type="button" class="market-qc-btn-secondary" id="paAddHoldingBtn">＋ 添加标的</button>' +
           '</div>' +
           '<div id="paHoldingsRows" class="pa-holdings-rows"></div>' +
         '</div>' +
@@ -845,7 +833,7 @@
             window.App._loadPrivateStockAnnotations(window.App._currentTicker);
           }
         }
-        syncCopilotPrivatePill();
+        syncCopilotPrivateContext();
         toast('✓ 私人仓位底牌已更新，后续 Agent 对话立即生效');
       } finally {
         btn.disabled = false;
@@ -923,7 +911,7 @@
       if (!r.ok) { toast(d.detail || '规则解析失败'); return; }
       wInp.value = '';
       paState.hub.watchman_rules = d.rules || [];
-      syncCopilotPrivatePill();
+      syncCopilotPrivateContext();
       toast('✓ 已启动后台守望：' + (d.rule && d.rule.description ? d.rule.description : ''));
       renderPrivateBody();
     };
@@ -933,7 +921,7 @@
       var d = await r.json().catch(function () { return {}; });
       if (r.ok) {
         paState.hub.watchman_rules = d.rules || [];
-        syncCopilotPrivatePill();
+        syncCopilotPrivateContext();
         toast('已完成实时核对（触发 ' + ((d.summary && d.summary.triggered) || 0) + ' 条）');
         renderPrivateBody();
       }
@@ -945,7 +933,7 @@
         var r = await api('/api/private-agent/watchman/' + encodeURIComponent(id), { method: 'DELETE' });
         if (r.ok) {
           paState.hub.watchman_rules = paState.hub.watchman_rules.filter(function (x) { return x.id !== id; });
-          syncCopilotPrivatePill();
+          syncCopilotPrivateContext();
           renderPrivateBody();
         }
       };
@@ -1047,7 +1035,7 @@
         var r = await api('/api/private-agent/hub');
         if (!r.ok) return;
         paState.hub = await r.json();
-        syncCopilotPrivatePill();
+        syncCopilotPrivateContext();
         var dlg = document.getElementById('privateAgentDialog');
         if (dlg && dlg.open) renderPrivateBody();
       } catch (e) {}

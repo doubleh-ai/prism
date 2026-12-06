@@ -13,7 +13,9 @@ Example — "5日线上穿20日线 且 量>5日均量2倍":
 """
 
 import math
+import re
 
+import numpy as np
 import pandas as pd
 
 
@@ -53,6 +55,16 @@ def uses_vol_ratio(node) -> bool:
         return any(uses_vol_ratio(value) for value in node.values())
     if isinstance(node, (list, tuple)):
         return any(uses_vol_ratio(value) for value in node)
+    return False
+
+
+def uses_barslast(node) -> bool:
+    if isinstance(node, dict):
+        if "barslast" in node:
+            return True
+        return any(uses_barslast(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_barslast(value) for value in node)
     return False
 
 
@@ -213,6 +225,19 @@ def _b_macd_dea(df, fund, args):
     return dif.ewm(span=sig, adjust=False).mean()
 
 
+def _b_codelike(df, fund, prefix):
+    ticker = (fund or {}).get("ticker") or df.attrs.get("ticker") or ""
+    code = re.sub(r"^(?:sh|sz|bj)\.?|\.?(?:sh|sz|bj)$", "", str(ticker).strip(), flags=re.I)
+    matched = bool(code) and code.startswith(str(prefix))
+    return pd.Series(matched, index=df.index, dtype="boolean")
+
+
+def _b_namelike(df, fund, substr):
+    name = (fund or {}).get("name") or df.attrs.get("name") or ""
+    matched = bool(name) and str(substr).upper() in str(name).upper()
+    return pd.Series(matched, index=df.index, dtype="boolean")
+
+
 _FUNDS = {"pe", "pb", "roe", "revenue_growth", "market_cap", "dividend_yield"}
 
 _BASE = {
@@ -232,6 +257,8 @@ _BASE = {
     "boll_lower": _boll(-1),
     "macd_dif": _b_macd_dif,
     "macd_dea": _b_macd_dea,
+    "codelike": _b_codelike,
+    "namelike": _b_namelike,
 }
 
 
@@ -252,6 +279,71 @@ def _comparison(a, b, method):
 
 def _truth(value):
     return value.ne(0).astype("boolean").mask(value.isna(), pd.NA)
+
+
+def _barslast(df, cond):
+    truth = _truth(cond).fillna(False).to_numpy(dtype=bool)
+    result = np.full(len(df), np.nan)
+    last_true = None
+    for i, active in enumerate(truth):
+        if active:
+            last_true = i
+        if last_true is not None:
+            result[i] = i - last_true
+    return pd.Series(result, index=df.index)
+
+
+def _ztprice(df, prev, rate):
+    return np.floor(prev.astype(float) * (1.0 + rate.astype(float)) * 100.0 + 0.5 + 1e-9) / 100.0
+
+
+def _dtprice(df, prev, rate):
+    return np.floor(prev.astype(float) * (1.0 - rate.astype(float)) * 100.0 + 0.5 + 1e-9) / 100.0
+
+
+def _if_else(df, cond, a, b):
+    truth = _truth(cond)
+    dtype = "boolean" if is_signal(a) and is_signal(b) else float
+    return a.astype(dtype).where(truth, b.astype(dtype)).mask(truth.isna())
+
+
+def _ref(df, a, n):
+    if isinstance(n, int):
+        if n < 0:
+            raise DSLError("ref offset must be nonnegative")
+        return a.shift(n)
+
+    offsets = np.trunc(n.to_numpy(dtype=float, na_value=np.nan))
+    positions = np.arange(len(df))
+    valid = np.isfinite(offsets) & (offsets >= 0) & (offsets <= positions)
+    take = positions[valid] - offsets[valid].astype(int)
+    result = (
+        pd.Series(pd.NA, index=df.index, dtype="boolean")
+        if is_signal(a)
+        else pd.Series(np.nan, index=df.index)
+    )
+    result.iloc[positions[valid]] = a.iloc[take].array
+    return result
+
+
+def _rolling_extreme(df, a, n, *, highest):
+    if isinstance(n, int):
+        if n < 1:
+            raise DSLError("highest and lowest windows must be positive")
+        rolling = a.rolling(n)
+        return rolling.max() if highest else rolling.min()
+
+    windows = n.to_numpy(dtype=float, na_value=np.nan)
+    values = a.to_numpy(dtype=float, na_value=np.nan)
+    reduce_window = np.nanmax if highest else np.nanmin
+    result = np.full(len(df), np.nan)
+    for i in np.flatnonzero(np.isfinite(windows) & (windows >= 0)):
+        w = int(windows[i])
+        start = max(0, i - w + 1) if w else 0
+        window = values[start : i + 1]
+        if not np.isnan(window).all():
+            result[i] = reduce_window(window)
+    return pd.Series(result, index=df.index)
 
 
 def _to_int(node):
@@ -293,12 +385,18 @@ _OPS = {
     "and": (2, lambda df, a, b: _truth(a) & _truth(b)),
     "or": (2, lambda df, a, b: _truth(a) | _truth(b)),
     "not": (1, lambda df, a: ~_truth(a)),
+    "if_else": (3, _if_else),
     # time-series events
     "cross_up": (2, _cross_up),
     "cross_down": (2, _cross_down),
-    "highest": (2, lambda df, a, n: a.rolling(_to_int(n)).max()),
-    "lowest": (2, lambda df, a, n: a.rolling(_to_int(n)).min()),
-    "ref": (2, lambda df, a, n: a.shift(_to_int(n))),
+    "series_ma": (2, lambda df, a, n: a.rolling(_to_int(n)).mean()),
+    "series_ema": (2, lambda df, a, n: a.ewm(span=_to_int(n), adjust=False).mean()),
+    "highest": (2, lambda df, a, n: _rolling_extreme(df, a, n, highest=True)),
+    "lowest": (2, lambda df, a, n: _rolling_extreme(df, a, n, highest=False)),
+    "ref": (2, _ref),
+    "barslast": (1, _barslast),
+    "ztprice": (2, _ztprice),
+    "dtprice": (2, _dtprice),
     "pct_change": (2, lambda df, a, n: (a / a.shift(_to_int(n)) - 1) * 100),
     "slope": (2, lambda df, a, n: a - a.shift(_to_int(n))),
     "count": (2, lambda df, a, n: _truth(a).rolling(_to_int(n)).sum()),
@@ -310,6 +408,7 @@ _OPS = {
         ),
     ),
 }
+_DYNAMIC_WINDOWS = {"ref", "highest", "lowest"}
 
 
 def _param_value(arg, params):
@@ -380,6 +479,12 @@ def eval_node(node, df, fund, params=None):
             raise DSLError(f"{op!s} expects {arity:d} args, got {arg!r}")
         vals = [eval_node(a, df, fund, params) for a in arg]
         aligned = [_align(df, v) for v in vals]
+        if op in _DYNAMIC_WINDOWS:
+            window = arg[1]
+            if isinstance(window, (int, float)) or (
+                isinstance(window, dict) and window.keys() in ({"const"}, {"param"})
+            ):
+                return fn(df, aligned[0], _to_int(aligned[1]))
         return fn(df, *aligned)
     raise DSLError(f"unknown operator: {op!r}")
 
@@ -418,8 +523,6 @@ def is_signal(dsl_result):
 def validate(dsl, params=None):
     """Dry-run a DSL against synthetic OHLCV + fundamentals. Returns True iff
     it evaluates without DSLError (i.e. only uses whitelisted ops/base)."""
-    import numpy as np
-
     n = 60
     df = pd.DataFrame(
         {
@@ -432,7 +535,7 @@ def validate(dsl, params=None):
         }
     )
     fund = {k: 10.0 for k in _FUNDS}
-    fund["float_shares"] = 1e8
+    fund.update(float_shares=1e8, ticker="600519", name="示例股份")
     try:
         r = evaluate(dsl, df, fund, params or {})
         return isinstance(r, pd.Series)

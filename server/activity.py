@@ -17,7 +17,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import config
 from .database import get_db, record_activity, username_from_request_token
-from .release import client_asset_version
+from .release import APP_VERSION, client_asset_version
 
 log = logging.getLogger("prism.activity")
 
@@ -223,6 +223,8 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
             return ActivityEventSpec("report", "save_analysis_report", "analysis", analysis_id)
         return ActivityEventSpec("analysis", "open", "analysis", analysis_id)
 
+    if path == "/api/reports/archive-message" and method == "POST":
+        return ActivityEventSpec("report", "archive_message")
     if path == "/api/reports/library":
         return ActivityEventSpec("report", "create" if method == "POST" else "list_library")
     if path.startswith("/api/reports/library/"):
@@ -350,25 +352,6 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
             return ActivityEventSpec("lhb", "stock_seats", "ticker", tk, tk)
         return ActivityEventSpec("lhb", "ashare_summary")
 
-    if path.startswith("/api/trade/"):
-        if path == "/api/trade/risk-prefs":
-            return ActivityEventSpec("trade", "save_risk_prefs" if method != "GET" else "get_risk_prefs")
-        if path == "/api/trade/sizing-ticket/push":
-            return ActivityEventSpec("trade", "push_ticket")
-        if path == "/api/trade/sizing-ticket":
-            return ActivityEventSpec("trade", "sizing_ticket")
-        if path == "/api/trade/shadow/state":
-            return ActivityEventSpec("trade", "open_shadow")
-        if path == "/api/trade/shadow/order":
-            return ActivityEventSpec("trade", "shadow_order")
-        if path == "/api/trade/shadow/reset":
-            return ActivityEventSpec("trade", "shadow_reset")
-        if path == "/api/trade/holdings-ocr/parse":
-            return ActivityEventSpec("trade", "ocr_parse")
-        if path == "/api/trade/holdings-ocr/apply":
-            return ActivityEventSpec("trade", "ocr_apply")
-        return ActivityEventSpec("trade", _part(path, 2) or method.lower())
-
     if path == "/api/admin/wecom-callback":
         return ActivityEventSpec("admin", "save_wecom_callback") if method != "GET" else None
     if path.startswith("/api/admin/radar-ops"):
@@ -456,6 +439,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             and response.headers.get("X-Prism-Execution-Policy") == "native-only-analysis-disabled"
             and request.url.path in {"/api/analysis/start", "/api/internal/capabilities/call"}
         )
+        diagnostic_recorded = False
         if response.status_code >= 500 and not expected_policy_rejection:
             try:
                 from .diagnostics import record_diagnostic
@@ -474,6 +458,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                         "request_id": response.headers.get("X-Request-ID", ""),
                     },
                 )
+                diagnostic_recorded = True
             except Exception:
                 log.debug("HTTP diagnostic record failed", exc_info=True)
         if request.url.path.startswith("/api/"):
@@ -493,7 +478,16 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             ):
                 return response
             status = "success" if response.status_code < 400 else "failed"
-            meta = {**spec.meta, "method": request.method.upper(), "status_code": response.status_code}
+            meta = {
+                **spec.meta,
+                "method": request.method.upper(),
+                "status_code": response.status_code,
+                "app_version": APP_VERSION,
+            }
+            if diagnostic_recorded:
+                meta["diagnostic_recorded"] = True
+            if expected_policy_rejection:
+                meta["policy_rejection"] = True
             ops_principal = getattr(request.state, "ops_principal", "")
             if ops_principal:
                 meta["via"] = f"ops_sso:{ops_principal}"

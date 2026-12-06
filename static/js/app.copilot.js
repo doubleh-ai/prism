@@ -7,14 +7,6 @@
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
 
-  var ARCHETYPE_LABELS = {
-    value: '价值基本面派',
-    cycle: '产业周期派',
-    trend: '趋势动量派',
-    defensive: '稳健套利派',
-    custom: '自定义风格'
-  };
-
   var PRESET_NEGATIVE_RULES = [
     '排除 ST 与退市整理风险标的',
     '回避近5年 >85% 分位的单边追高',
@@ -209,7 +201,8 @@
         }
         if ((ev.metaKey || ev.ctrlKey) && String(ev.key || '').toLowerCase() === 'k') {
           ev.preventDefault();
-          self.toggleCopilot();
+          var settings = document.getElementById('copilotSettingsDialog');
+          if (!settings || !settings.open) self.toggleCopilot();
         }
       });
 
@@ -235,6 +228,15 @@
         this._copilotResponseMode = savedMode === 'deep' ? 'deep' : 'compact';
       } catch (e) {
         this._copilotResponseMode = 'compact';
+      }
+      if (window.PrismAgentSettings) {
+        window.PrismAgentSettings.configure({
+          closeCopilot: function () { self.closeCopilot(); },
+          openPersona: function () { self.openPersonaDialog(); },
+          getResponseMode: function () { return self._copilotResponseMode; },
+          setResponseMode: function (mode) { self.setCopilotResponseMode(mode); },
+          getProfile: function () { return self._personaData && self._personaData.profile; }
+        });
       }
       this._syncCopilotSpeedToggle();
       this.loadPersona();
@@ -383,6 +385,7 @@
         appShell.classList.remove('copilot-split', 'copilot-wide', 'copilot-auto-wide');
       }
       try { sessionStorage.setItem('prism_copilot_state', 'closed'); } catch (e) {}
+      this._syncCopilotEntry();
       var self = this;
       setTimeout(function () {
         if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
@@ -392,6 +395,11 @@
     toggleCopilot: function () {
       if (this._copilotState === 'closed') this.openCopilot('docked');
       else this.closeCopilot();
+    },
+
+    openCopilotSettings: function () {
+      this._closeCopilotHistory();
+      if (window.PrismAgentSettings) window.PrismAgentSettings.open();
     },
 
     toggleCopilotWide: function () {
@@ -568,15 +576,6 @@
           summary: (window.PrismLhb && window.PrismLhb.getContextSummary) ? window.PrismLhb.getContextSummary() : '盘后龙虎榜与主力席位中心'
         };
       }
-      if (mode === 'trade') {
-        return {
-          surface: 'ashare_trade',
-          response_mode: rmode,
-          summary: window.PrismTrade && window.PrismTrade.getContextSummary
-            ? window.PrismTrade.getContextSummary()
-            : '实盘与模拟交易中心'
-        };
-      }
       return { surface: mode, response_mode: rmode, summary: 'Prism 投研工作台' };
     },
 
@@ -665,24 +664,6 @@
           }
         ];
       }
-      if (ctx.surface === 'ashare_trade') {
-        return [
-          {
-            title: '核对条件单仓位',
-            sub: '按入场价、止损价和最大亏损计算可买手数',
-            prompt: '请帮我按入场价、止损价和单笔最大亏损核算 A 股条件单手数。缺少参数时先向我确认。',
-            skill: 'prism-research',
-            mode: 'compact'
-          },
-          {
-            title: '复盘 T+1 模拟持仓',
-            sub: '核对可卖数量、成本与持仓风险',
-            prompt: '请读取我的 A 股 T+1 模拟盘，核对可卖数量、持仓成本和风险集中度。',
-            skill: 'prism-research',
-            mode: 'compact'
-          }
-        ];
-      }
       if (ctx.surface === 'dragon_tiger') {
         return [
           {
@@ -737,6 +718,37 @@
       ];
     },
 
+    _copilotModule: function () {
+      if (['lhb', 'radar', 'intel', 'reports'].indexOf(this._mode) >= 0) return this._mode;
+      if (this._marketWorkspaceTab === 'screener' || this._marketWorkspaceTab === 'library') return this._marketWorkspaceTab;
+      return 'quote';
+    },
+
+    _openCopilotModule: function (module) {
+      if (module === 'futures') {
+        if (this._copilotState === 'closed') this.openCopilot('docked', true);
+        window.location.assign('/futures');
+      } else if (['quote', 'screener', 'library'].indexOf(module) >= 0) {
+        this._openMarketNav(module);
+      } else if (['lhb', 'radar', 'intel', 'reports'].indexOf(module) >= 0) {
+        this.switchMode(module);
+      }
+    },
+
+    _syncCopilotEntry: function () {
+      var settings = window.PrismAgentSettings;
+      if (!settings) return;
+      settings.updateEntry({
+        module: this._copilotModule(),
+        open: this._copilotState !== 'closed',
+        topbar: document.getElementById('topbarAgentBtn'),
+        rail: document.getElementById('railAgentBtn'),
+        label: document.getElementById('topbarAgentText'),
+        modTag: document.getElementById('copilotLauncherModTag'),
+        hint: document.getElementById('copilotLauncherHint')
+      });
+    },
+
     showWelcome: function () {
       var list = document.getElementById('msgList');
       if (!list) return;
@@ -748,36 +760,25 @@
       var starters = this._buildContextualStarters ? this._buildContextualStarters(ctx) : [];
       this._welcomeStarters = starters;
 
-      var prof = (this._personaData && this._personaData.profile) || {};
-      var archText = prof.configured ? (ARCHETYPE_LABELS[prof.archetype] || '已定制') : '未定制';
-      var hub = window._prismPrivateHubSnapshot || null;
-      var pos = (hub && hub.position_state) || {};
-      var posText = pos.configured ? ('仓位 ' + pos.position_pct + '%') : '仓位未设';
-      var watchCnt = hub && Array.isArray(hub.watchman_rules)
-        ? hub.watchman_rules.filter(function (r) { return r.enabled; }).length
-        : 0;
+      var self = this;
+      var settings = window.PrismAgentSettings;
+      var welcomeCard = settings ? settings.welcomeMarkup(this._copilotModule(), {
+        canNavigate: function (module) {
+          if (module === 'screener') return self.hasFeature('quant_screener');
+          if (module === 'library') return self.hasFeature('indicator_lab');
+          return true;
+        }
+      }) : '';
       var capErr = this._capabilityError
         ? '<div class="cp-welcome__err" role="status">' + esc(this._capabilityError) + ' <button type="button" class="workbench-inline-retry" data-workbench-retry="capabilities">重试</button></div>'
         : '';
 
       list.innerHTML =
         '<div class="cp-welcome">' +
+          welcomeCard +
           '<div class="cp-welcome__ctx">' +
             '<i class="status-dot live"></i>' +
             '<span>已感知视口 · ' + esc(desc) + '</span>' +
-          '</div>' +
-          '<div class="cp-welcome__mem">' +
-            '<div class="cp-welcome__mem-info">' +
-              '<span class="cp-mem-kicker">私人记忆</span>' +
-              '<span>' + esc(posText) + '</span>' +
-              '<span class="cp-mem-sep">·</span>' +
-              '<span>画像：' + esc(archText) + '</span>' +
-              (watchCnt > 0 ? '<span class="cp-mem-sep">·</span><span>盯盘 ' + watchCnt + ' 条</span>' : '') +
-            '</div>' +
-            '<div class="cp-welcome__mem-acts">' +
-              '<button type="button" onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open(\'position\')">校准底牌</button>' +
-              '<button type="button" onclick="App.openPersonaDialog()">定制画像</button>' +
-            '</div>' +
           '</div>' +
           '<div class="cp-welcome__sec-lbl">针对当前画面的快捷提问</div>' +
           '<div class="cp-starter-list">' +
@@ -796,7 +797,11 @@
           capErr +
         '</div>';
 
-      var self = this;
+      if (settings) {
+        settings.bindWelcome(list, {
+          navigate: function (module) { self._openCopilotModule(module); }
+        });
+      }
       if (typeof list.querySelectorAll === 'function') {
         list.querySelectorAll('[data-cp-starter]').forEach(function (btn, idx) {
           btn.onclick = function () {
@@ -822,6 +827,8 @@
       var desc = ctx.summary || '投研工作台';
       if (subEl) subEl.textContent = '已感知：' + desc;
       if (labelEl) labelEl.textContent = '当前关联：' + desc;
+      this._syncCopilotEntry();
+      if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
 
       var hasMsgs = !!(this.msgs && this.msgs.length > 0);
       if (ctxBar) ctxBar.hidden = !hasMsgs;
@@ -835,6 +842,7 @@
       this._copilotResponseMode = next;
       try { localStorage.setItem('prism-copilot-mode', next); } catch (e) {}
       this._syncCopilotSpeedToggle();
+      if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
       if (this._toast) {
         this._toast(next === 'deep'
           ? '已切换「深度研报模式」：拉取巨潮原文PDF并执行逐条核验'
@@ -855,9 +863,6 @@
 
     intervene: async function (promptText, preferredSkill, responseMode) {
       if (!promptText) return;
-      var prevMode = this._copilotResponseMode === 'deep' ? 'deep' : 'compact';
-      this._copilotResponseMode = responseMode === 'deep' ? 'deep' : 'compact';
-      this._syncCopilotSpeedToggle();
       this.openCopilot('docked', true);
       if (preferredSkill) {
         this.setSkill(preferredSkill);
@@ -865,8 +870,6 @@
       }
       var stream = this.convId ? Streams[this.convId] : null;
       if (stream && stream.active) {
-        this._copilotResponseMode = prevMode;
-        this._syncCopilotSpeedToggle();
         if (this._toast) this._toast('当前会话正在推演中，请稍候或点击停止后再发起新介入');
         return;
       }
@@ -877,9 +880,7 @@
       }
       inp.value = promptText;
       inp.dispatchEvent(new Event('input'));
-      await this.send();
-      this._copilotResponseMode = prevMode;
-      this._syncCopilotSpeedToggle();
+      await this.send({responseMode: responseMode === 'deep' ? 'deep' : 'compact'});
     },
 
     /* ═══ Persona Engine & Human-Confirmed Trait UI ═══ */
@@ -892,27 +893,11 @@
         var prof = (this._personaData && this._personaData.profile) || {};
         this._selectedArchetype = prof.archetype || (prof.configured ? 'custom' : 'cycle');
         this._selectedNegativeRules = Array.isArray(prof.negative_rules) ? prof.negative_rules.slice() : [];
-        this._syncPersonaBadges();
+        if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
         this._renderProposalBanner();
         var dlg = document.getElementById('personaDialog');
         if (dlg && dlg.open) this._renderPersonaDialogBody();
       } catch (e) {}
-    },
-
-    _syncPersonaBadges: function () {
-      var btn = document.getElementById('copilotPersonaBtn');
-      var topBtn = document.getElementById('topbarPersonaBtn');
-      var prof = (this._personaData && this._personaData.profile) || {};
-      var archText = ARCHETYPE_LABELS[prof.archetype] || '已启用';
-      var label = prof.configured ? (archText + ' ▾') : '画像 ▾';
-      if (btn) btn.textContent = label;
-      if (topBtn) {
-        var span = topBtn.querySelector ? topBtn.querySelector('span') : null;
-        if (span) span.textContent = prof.configured ? ('画像 · ' + archText) : '投研画像';
-      }
-      if (!this.msgs || !this.msgs.length) {
-        if (this.showWelcome) this.showWelcome();
-      }
     },
 
     _renderProposalBanner: function () {

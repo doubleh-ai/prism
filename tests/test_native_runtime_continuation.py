@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from server import diagnostics
 from server.agent import provider, runtime, store
 from server.database import get_db
 from server.work_lifecycle import Manager
@@ -65,6 +66,16 @@ def done(reason="end_turn", *, content=None):
 
 def events(engine):
     return store.list_events(engine.user, engine.run["run_id"], limit=200)
+
+
+def friction_events():
+    with get_db() as db:
+        return [
+            json.loads(row["context_json"])
+            for row in db.execute(
+                "SELECT context_json FROM diagnostic_events WHERE kind='agent_quality_friction'"
+            )
+        ]
 
 
 async def test_max_tokens_continues_same_run_then_completes(engine, monkeypatch):
@@ -256,6 +267,8 @@ async def test_tool_budget_caps_parallel_batch_and_wraps_up(engine, monkeypatch,
     assert research["gaps"].count("tool_budget_capped_for_wrap_up") == int(bool(capped))
     completed = [event for event in events(engine) if event["type"] == "model_completed"]
     assert completed[-1]["usage"]["tool_calls"] == 20
+    (friction,) = friction_events()
+    assert friction["gap_code"] == "tool_budget_capped" and friction["tool_count"] == 20
 
 
 @pytest.mark.parametrize("salvage", [False, True])
@@ -291,6 +304,7 @@ async def test_early_tool_free_turn_handles_stray_tool_use(engine, monkeypatch, 
     if salvage:
         assert len(calls) == 2 and outcome.text == streamed
         assert "report_tool_use_salvaged" in research["gaps"]
+        assert friction_events() == []
     else:
         assert len(calls) == 3 and outcome.text == report
         assert "concluding_tool_use_redirected" in research["gaps"]
@@ -299,6 +313,7 @@ async def test_early_tool_free_turn_handles_stray_tool_use(engine, monkeypatch, 
         result = calls[2]["messages"][-1]["content"][0]
         assert result["tool_use_id"] == "stray-read" and result["is_error"] is True
         assert "简体中文结论" in json.loads(result["content"])["error"]["message"]
+        assert [event["gap_code"] for event in friction_events()] == ["concluding_tool_redirected"]
 
 
 async def test_claim_pass_skips_a_mixed_tool_batch_and_writes_the_report(engine, monkeypatch):
@@ -333,6 +348,54 @@ async def test_claim_pass_skips_a_mixed_tool_batch_and_writes_the_report(engine,
     assert all(item["is_error"] is True for item in results)
     research = json.loads(outcome.message_payload)["research"]
     assert "claim_pass_non_claim_tool_skipped" in research["gaps"]
+    assert [event["gap_code"] for event in friction_events()] == ["concluding_tool_redirected"]
+
+
+@pytest.mark.parametrize("sink_available", [True, False])
+async def test_tool_data_and_repeated_failures_record_once_without_affecting_report(
+    engine, monkeypatch, sink_available
+):
+    requested = [_tool_use_turn(f"evaluate-{i}", "indicator_eval") for i in range(7)]
+    errors = ["data_insufficient", "unavailable", "unavailable", "not_found", "PRIVATE_ERROR"]
+    codes = iter([*errors, "PRIVATE_OTHER", "PRIVATE_OTHER"])
+
+    async def fake_execute(self, name, args, call_id):
+        return {"ok": False, "error": {"code": next(codes), "message": "PRIVATE_TOOL_RESULT"}}
+
+    async def script(messages, **kwargs):
+        if not any(message["role"] == "assistant" for message in messages):
+            for call in requested:
+                yield call
+            yield _tool_use_batch(requested)
+        else:
+            yield {"type": "text_delta", "text": "PRIVATE_REPORT"}
+            yield done()
+
+    if not sink_available:
+
+        def fail(**kwargs):
+            raise RuntimeError("PRIVATE_SINK_ERROR")
+
+        monkeypatch.setattr(diagnostics, "record_agent_friction", fail)
+    monkeypatch.setattr(runtime, "model_stream", script)
+    monkeypatch.setattr("server.agent.tools.NativeTools.execute", fake_execute)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed" and outcome.text == "PRIVATE_REPORT"
+    assert store.get_run(engine.user, engine.run["run_id"])["summary"] == "PRIVATE_REPORT"
+    observed = friction_events()
+    if sink_available:
+        assert {event["error_code"] for event in observed} == {"data_insufficient", "unavailable"}
+        assert len(observed) == 2
+        for event in observed:
+            assert event["gap_code"] == "tool_data_insufficient"
+            assert event["tool_name"] == "indicator_eval"
+            assert event["tool_count"] == len(requested)
+    else:
+        assert observed == []
+    with get_db() as db:
+        diagnostics_rows = [dict(row) for row in db.execute("SELECT * FROM diagnostic_events")]
+    assert "PRIVATE_" not in json.dumps(diagnostics_rows)
 
 
 async def test_context_wrap_up_offers_only_the_claim_tool(engine, monkeypatch):

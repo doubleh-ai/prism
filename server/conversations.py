@@ -107,8 +107,8 @@ def _sanitize_json_value(value):
     return _clean_object_artifacts(str(value))
 
 
-def _sanitize_stored_content(content: str) -> str:
-    """Clean legacy DB messages that predate renderer-side artifact stripping."""
+def _sanitize_stored_content(content: str, archived_reports: dict[str, str] | None = None) -> str:
+    """Clean stored messages and attach the current archive state for display."""
     if not isinstance(content, str):
         return _content_to_text(content)
     if not content.lstrip().startswith("{"):
@@ -118,6 +118,13 @@ def _sanitize_stored_content(content: str) -> str:
     except (TypeError, json.JSONDecodeError):
         return _clean_object_artifacts(content)
     cleaned = _sanitize_json_value(payload)
+    if archived_reports is not None and isinstance(cleaned, dict):
+        native = cleaned.get("native_agent")
+        run_id = native.get("run_id") if isinstance(native, dict) else None
+        report_id = archived_reports.get(run_id) if isinstance(run_id, str) else None
+        cleaned.pop("archived_report_id", None)
+        if report_id:
+            cleaned["archived_report_id"] = report_id
     return json.dumps(cleaned, ensure_ascii=False)
 
 
@@ -212,8 +219,20 @@ def get_conv(cid: str, request: Request) -> dict:
         msgs = db.execute(
             "SELECT id, role, content FROM messages WHERE conv_id=? ORDER BY id", [cid]
         ).fetchall()
+        archived_reports = dict(
+            db.execute(
+                "SELECT source_id, id FROM saved_reports WHERE username=? AND conv_id=? AND source='native-agent'",
+                [u, cid],
+            ).fetchall()
+        )
         stored = [
-            {"id": m["id"], "role": m["role"], "content": _sanitize_stored_content(m["content"])}
+            {
+                "id": m["id"],
+                "role": m["role"],
+                "content": _sanitize_stored_content(
+                    m["content"], archived_reports if m["role"] == "assistant" else None
+                ),
+            }
             for m in msgs
         ]
         # A browser refresh can show persisted progress even before the final

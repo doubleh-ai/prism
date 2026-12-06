@@ -1,4 +1,4 @@
-/* Shipped read-only futures panel against finite synthetic replies; no network.
+/* Shipped read-only futures panel and Agent shell against finite synthetic replies; no network.
  *
  * Four required journeys:
  * 1. all four dimensions available render every value, date and source;
@@ -483,7 +483,192 @@ async function datedComparisonStaysBoundToTheVisibleSelection() {
   assert.doesNotMatch(h.context.PrismHub.futuresObservationContext('CU'), /双日比较/);
 }
 
+async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = false) {
+  const nodes = new Map();
+  const requests = [];
+  let finishConversation;
+  let finishReplay;
+  let cancelledRun;
+  const frames = (data) => new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n');
+  const session = new Map([['prism_copilot_state', 'docked'], ['prism_active_conv:synthetic-A', 'shared-conv']]);
+  const persisted = new Map([['prism-copilot-mode', 'deep']]);
+  const template = fs.readFileSync('templates/futures.html', 'utf8');
+  assert.match(template, /id="futuresCopilotModTag">已联动：期货/);
+  assert.match(template, /id="futuresCopilotLauncherSubHint"/);
+  assert.match(template, /class="agent-entry-invoke">立即唤起 <kbd aria-hidden="true">⌘K<\/kbd>/);
+  const location = { assign(path) { this.destination = path; } };
+  const storage = (map) => ({
+    getItem(key) { return map.get(key) ?? null; },
+    setItem(key, value) { map.set(key, value); },
+    removeItem(key) { map.delete(key); },
+  });
+  function makeElement(tag) {
+    const node = el(tag);
+    node.dataset = {};
+    node.style.setProperty = () => {};
+    node.classList.toggle = (name, on) => on ? node.classList.add(name) : node.classList.remove(name);
+    node.appendChild = (child) => node.append(child);
+    node.focus = () => {};
+    node.querySelector = () => null;
+    node.querySelectorAll = () => [];
+    node.showModal = () => { node.open = true; };
+    node.close = () => { node.open = false; };
+    if (tag === 'div') {
+      const prose = el('div');
+      node.querySelector = (selector) => selector === '.fcp-prose-slot' ? prose : null;
+    }
+    return node;
+  }
+  function byId(id) {
+    if (!nodes.has(id)) nodes.set(id, makeElement());
+    return nodes.get(id);
+  }
+  const messages = byId('futuresCopilotMsgs');
+  const card = makeElement('section');
+  const dialog = byId('copilotSettingsDialog');
+  const personaStatus = makeElement('small');
+  dialog.querySelector = (selector) => selector === '[data-agent-status="persona"]' ? personaStatus : null;
+  const speedButtons = ['compact', 'deep'].map((mode) => {
+    const button = makeElement('button');
+    button.setAttribute('data-fcp-speed', mode);
+    return button;
+  });
+  byId('futuresSpeedToggle').querySelectorAll = () => speedButtons;
+  messages.querySelector = (selector) => {
+    if (selector === '.msg') return messages.children[0];
+    if (selector === '.cp-cross-module-card' && messages.innerHTML.includes('cp-cross-module-card')) return card;
+    return null;
+  };
+  const context = {
+    console,
+    location,
+    addEventListener() {},
+    document: {
+      readyState: 'complete',
+      documentElement: makeElement('html'),
+      body: makeElement('body'),
+      getElementById: byId,
+      createElement: makeElement,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    localStorage: storage(persisted),
+    sessionStorage: storage(session),
+    setTimeout: () => {},
+    TextDecoder,
+    fetch(path, opts) {
+      requests.push(path);
+      if (path === '/api/agent/runs/shared-run/stream') {
+        assert.equal(opts.method, undefined, 'handoff follows a read-only stream');
+        let reads = 0;
+        return Promise.resolve({ ok: true, body: { getReader: () => ({
+          async read() {
+            reads += 1;
+            if (reads === 1) return { value: frames({ text: '**同一会话**' }) };
+            if (unexpectedClose) return { done: true };
+            if (reads === 2) return new Promise((resolve) => { finishReplay = resolve; });
+            if (reads === 3) return { value: new TextEncoder().encode('data: [DONE]\n\n') };
+            return { done: true };
+          },
+        }) } });
+      }
+      if (path === '/api/agent/chat/cancel') {
+        assert.equal(opts.method, 'POST');
+        assert.equal(opts.headers['X-Prism-Account'], 'synthetic-A');
+        cancelledRun = JSON.parse(opts.body);
+        finishReplay({ value: frames({ agent: { status: 'cancelled' }, status: '本轮研究已停止，进度已保存' }) });
+        return Promise.resolve({ ok: true });
+      }
+      const payload = {
+        '/api/me': { user: 'synthetic-A', features: { indicator_lab: true } },
+        '/api/preferences/persona': { profile: { configured: true, archetype: 'cycle' } },
+        '/api/models': [],
+        '/api/convs/shared-conv': { messages: [
+          { role: 'user', content: '此前在股票工作区提问' },
+          { role: 'assistant', content: JSON.stringify({
+            text: '**同一会话** <script>alert(1)</script>',
+            native_agent: { engine: 'prism-native', status: 'running', run_id: 'shared-run' },
+          }) },
+        ] },
+      }[path];
+      const reply = { ok: payload !== undefined, json: async () => payload };
+      if (path === '/api/convs/shared-conv') {
+        return new Promise((resolve) => { finishConversation = () => resolve(reply); });
+      }
+      return Promise.resolve(reply);
+    },
+  };
+  context.window = context;
+  vm.createContext(context);
+  for (const file of ['agent-settings.js', 'futures-copilot.js']) {
+    vm.runInContext(fs.readFileSync('static/js/' + file, 'utf8'), context, { filename: file });
+  }
+  await tick();
+  const root = context.document.documentElement.dataset;
+  assert.equal(root.agentEntry, 'spotlight');
+  const launcher = byId('futuresCopilotLauncher');
+  assert.equal(launcher.hidden, true);
+  assert.equal(launcher.getAttribute('aria-expanded'), 'true');
+  assert.equal(byId('futuresCopilotModTag').textContent, '已联动：期货');
+  assert.match(byId('futuresCopilotLauncherSubHint').textContent, /「期货」.*点击提问/);
+  const shell = context.document.body.children.find(node => node.id === 'futuresCopilotShell');
+  assert.match(shell.innerHTML, /class="[^"]*\bagent-header-summary\b/);
+  assert.match(shell.innerHTML, /id="futuresSettingsBtn"/);
+  assert.doesNotMatch(shell.innerHTML, /agent-header-shortcut|data-header-variant/);
+  assert.match(messages.innerHTML, /cp-cross-module-card/);
+  assert.match(messages.innerHTML, /is-current" data-agent-module="futures"/);
+  assert.match(messages.innerHTML, /data-agent-module="library"/);
+  assert.doesNotMatch(messages.innerHTML, /data-agent-module="screener"|cp-entry-picker|体验入口方案/);
+  assert.equal(speedButtons[1].getAttribute('aria-pressed'), 'true');
+  byId('futuresSettingsBtn').onclick();
+  assert.equal(dialog.open, true);
+  assert.equal(personaStatus.textContent, '画像已启用');
+  const press = (dataset) => dialog.listeners.click({ currentTarget: dialog, target: { closest: () => ({ dataset }) } });
+  press({ agentResponse: 'compact' });
+  assert.equal(persisted.get('prism-copilot-mode'), 'compact');
+  press({ agentSettingsAction: 'preview' });
+  assert.equal(dialog.open, false);
+  assert.equal(launcher.getAttribute('aria-expanded'), 'false');
+  assert.equal(launcher.hidden, false);
+  context.PrismFuturesCopilot.toggle();
+  assert.equal(launcher.getAttribute('aria-expanded'), 'true');
+  const navigate = (agentModule) => card.listeners.click({ target: { closest: () => ({
+    dataset: { agentModule }, classList: { contains: () => agentModule === 'futures' },
+  }) } });
+  navigate('screener');
+  assert.equal(location.destination, undefined);
+  navigate('library');
+  assert.equal(location.destination, '/prism?mode=indicators');
+  assert.equal(session.get('prism_copilot_state'), 'docked');
+  assert.equal(session.get('prism_active_conv:synthetic-A'), 'shared-conv');
+  assert.equal(requests.filter((path) => path === '/api/convs/shared-conv').length, 1);
+  finishConversation();
+  await tick();
+  assert.match(messages.children[0].innerHTML, /此前在股票工作区提问/);
+  assert.match(messages.children[1].querySelector('.fcp-prose-slot').innerHTML, /<strong>同一会话<\/strong> &lt;script&gt;/);
+  assert.equal(requests.filter((path) => path === '/api/agent/runs/shared-run/stream').length, 1);
+  const send = byId('futuresCopilotSend');
+  if (unexpectedClose) {
+    const prose = messages.children[1].querySelector('.fcp-prose-slot').innerHTML;
+    assert.match(prose, /研究进度暂时无法同步/);
+    assert.doesNotMatch(prose, /已完成/);
+    assert.equal(send.classList.contains('stop-mode'), false);
+    assert.equal(requests.includes('/api/agent/chat/stream'), false);
+    return;
+  }
+  assert.equal(send.classList.contains('stop-mode'), true);
+  send.onclick();
+  await tick();
+  assert.deepEqual(cancelledRun, { conv_id: 'shared-conv', run_id: 'shared-run' });
+  assert.match(messages.children[1].querySelector('.fcp-prose-slot').innerHTML, /本轮研究已停止，进度已保存/);
+  assert.equal(send.classList.contains('stop-mode'), false);
+  assert.equal(requests.includes('/api/agent/chat/stream'), false, 'handoff never starts a second turn');
+}
+
 (async () => {
+  await futuresCopilotSharesSettingsAndConversation();
+  await futuresCopilotSharesSettingsAndConversation(true);
   await datedComparisonStaysBoundToTheVisibleSelection();
   const race=setup();await activate(race);
   const late=race.context.PrismHub.loadFuturesPanel('CU');
@@ -499,7 +684,7 @@ async function datedComparisonStaysBoundToTheVisibleSelection() {
   await partialCoverageShowsReasonCodesNotZero();
   await noDataProductDoesNotThrow();
   await datesAndSourcesStayBesideNumbers();
-  console.log('futures panel ok: 6 scenarios');
+  console.log('futures panel ok: 6 data scenarios and cross-workspace Agent continuity');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

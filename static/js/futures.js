@@ -1386,7 +1386,7 @@ const OVERVIEW_TOUR_STEPS = [
   {
     sel: '#omniJumpBtn',
     title: '全域速查与秒跳 (/ 或 ⌘P)',
-    text: '在任意页面点击顶栏『速查 /』或直接按 / 与 ⌘P，即可跨市场秒搜沪深北 A 股、个人自选、80 个国内期货主力、16 个全球外盘基准与八大工作区一键直达。',
+    text: '点击顶栏『速查 /』或按 /、⌘P，可跨市场搜索沪深北 A 股、自选股、80 个国内期货主力与 16 个全球外盘基准，也可直达七大工作区。',
     note: null,
   },
   {
@@ -1402,9 +1402,9 @@ const OVERVIEW_TOUR_STEPS = [
     note: null,
   },
   {
-    sel: '#futuresCopilotLauncher, #accountMenuWrap',
-    title: '私人投研助理、瞬时识图与问题反馈',
-    text: '按 ⌘K 呼出随行 Agent（自动关联当前品种分位与你的私人仓位底牌，支持 Ctrl+V 阅后即焚识图与零上下文污染的问题上报）；右上角个人菜单可配置投研画像、0-Token 价格盯盘或默认模型。',
+    sel: '#futuresTopbarAgentBtn',
+    title: '跨模块随行 Agent',
+    text: '点击顶栏随行 Agent 或按 ⌘K，期货与股票工作区共享当前会话，Agent 会关联当前品种。打开 Agent 设置，切换入口与顶栏方案，配置投研画像、仓位盯盘和模型偏好。',
     note: '随时点击右上角「?」可再次打开本指引。',
   },
 ];
@@ -1452,6 +1452,7 @@ const DETAIL_TOUR_STEPS = [
     text: '页面底部集中沉淀你的历史判断与自动对账记录；如需单独核验某项细分指标或查看历史回放时点，展开「自定义单项指标查证」即可。',
     note: '随时点击顶栏右上角「?」可重看本页指引。',
   },
+  OVERVIEW_TOUR_STEPS.at(-1),
 ];
 
 let tourState = null;

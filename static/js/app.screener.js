@@ -53,8 +53,9 @@ Object.assign(App, {
     for (var j = 0; j < views.length; j++) {
       views[j].classList.toggle("active", views[j].getAttribute("data-market-view") === tab);
     }
+    var load;
     if (tab === "library") {
-      this._loadIndicators();
+      load = this._loadIndicators();
     } else if (tab === "screener") {
       this._syncScannerIndicators();
       this._refreshUniverseSummary();
@@ -62,6 +63,7 @@ Object.assign(App, {
     }
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     this._closeMobileSidebar();
+    return load;
   },
 
   _setScanSegment: function(kind, value) {
@@ -639,6 +641,12 @@ Object.assign(App, {
     return b ? (mCn + "·" + b) : (mCn || "A股");
   },
 
+  _scanScopeLabel: function(config) {
+    config = config || {};
+    if (config.scope === 'custom') return config.candidate_label || '候选股池';
+    return config.scope === 'market' ? '全市场' : '自选';
+  },
+
   _renderScanJob: function(job) {
     if (!job) return;
     if (this._scanJobId && this._scanJobId !== job.id) return;
@@ -648,7 +656,8 @@ Object.assign(App, {
     var labels = {queued:"等待执行",running:"扫描中",cancelling:"正在停止 · 已有结果保留",completed:"扫描完成",partial:"部分完成 · 覆盖不完整",failed:"扫描失败",cancelled:"已取消",interrupted:"任务已中断"};
     this._setScanStatus(labels[job.status] || job.status, job.status);
     var status = document.getElementById("marketScanStatus");
-    if (status) status.textContent = (job.error || (this._shortScanIndName(job.indicator_name) + " · " + (labels[job.status] || job.status))) +
+    var scope = job.config && job.config.scope === 'custom' ? ' · ' + this._scanScopeLabel(job.config) : '';
+    if (status) status.textContent = (job.error || (this._shortScanIndName(job.indicator_name) + scope + " · " + (labels[job.status] || job.status))) +
       ' · 有效评估 '+Number(job.evaluated || 0)+' / 资料不足 '+Number(job.insufficient || 0)+' / 条件排除 '+Number(job.excluded || 0)+' / 调用失败 '+Number(job.failed || 0);
     var progress = Number(job.progress || 0);
     var progressText = document.getElementById("marketScanProgressText");
@@ -684,11 +693,7 @@ Object.assign(App, {
       el.innerHTML = '<div class="market-scan-empty">' + (pending ? "正在扫描，命中结果会实时出现在这里" : incomplete ? "当前没有已取得的命中结果；覆盖不完整，不能据此判断全部股票均不满足条件" : "在已有效评估的范围内，当前条件暂无命中结果") + "</div>";
       return;
     }
-    var hasTkt = !this.hasFeature || this.hasFeature("exec_ticket");
-    var hasShd = !this.hasFeature || this.hasFeature("shadow_paper");
-    var actCount = 2 + (hasTkt ? 1 : 0) + (hasShd ? 1 : 0);
-    var actColW = actCount === 4 ? "204px" : (actCount === 3 ? "150px" : "96px");
-    var html = '<div class="market-scan-table" style="--scan-act-w:' + actColW + '"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>信号与量价指标</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
+    var html = '<div class="market-scan-table"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>信号与量价指标</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
     for (var i = 0; i < matches.length; i++) {
       var row = matches[i];
       var tickerArg = JSON.stringify(row.ticker || "").replace(/"/g, "&quot;");
@@ -709,12 +714,8 @@ Object.assign(App, {
       var reasonSubHtml = hasExtraReason ? ('<em>' + esc(rawReason) + '</em>') : '';
 
       var amtCell = esc(this._fmtScanTurnover(row.turnover)) + (row.float_market_cap != null ? ('<em class="scan-fcap">流通 ' + esc(String(row.float_market_cap)) + '亿</em>') : '');
-      var pxArg = row.price != null ? Number(row.price) : "null";
-      var tagArg = JSON.stringify(row.formula_tag || "选股命中").replace(/"/g, "&quot;");
-      var tktAct = hasTkt ? ('<button type="button" class="scan-row-btn" onclick="window.PrismTrade && window.PrismTrade.openTicketFor(' + tickerArg + "," + nameArg + "," + pxArg + ')">条件单</button>') : "";
-      var shdAct = hasShd ? ('<button type="button" class="scan-row-btn" onclick="window.PrismTrade && window.PrismTrade.openShadowBuyFor(' + tickerArg + "," + nameArg + "," + pxArg + "," + tagArg + ')">模拟买</button>') : "";
       var boardCn = this._fmtScanBoardLabel(row.market, row.board);
-      html += '<div class="market-scan-row"><span class="market-scan-stock"><b>' + esc(row.ticker || "") + "</b><em>" + esc(row.name || "") + '</em></span><span class="market-scan-board"><i class="market-board-tag">' + esc(boardCn) + '</i></span><span class="market-scan-price mono">' + (row.price == null ? "-" : Number(row.price).toFixed(2)) + '</span><span class="market-scan-signal"><div class="scan-sig-tags">' + sigChips + '</div>' + reasonSubHtml + '</span><span class="market-scan-turnover">' + amtCell + '</span><span class="market-scan-row-actions"><button type="button" class="scan-row-btn" onclick="App._openScanTicker(' + tickerArg + "," + nameArg + ')">行情</button>' + tktAct + shdAct + '<button type="button" class="scan-row-btn primary-soft" onclick="App._analyzeScanTicker(' + tickerArg + "," + nameArg + ')">分析</button></span></div>';
+      html += '<div class="market-scan-row"><span class="market-scan-stock"><b>' + esc(row.ticker || "") + "</b><em>" + esc(row.name || "") + '</em></span><span class="market-scan-board"><i class="market-board-tag">' + esc(boardCn) + '</i></span><span class="market-scan-price mono">' + (row.price == null ? "-" : Number(row.price).toFixed(2)) + '</span><span class="market-scan-signal"><div class="scan-sig-tags">' + sigChips + '</div>' + reasonSubHtml + '</span><span class="market-scan-turnover">' + amtCell + '</span><span class="market-scan-row-actions"><button type="button" class="scan-row-btn" onclick="App._openScanTicker(' + tickerArg + "," + nameArg + ')">行情</button><button type="button" class="scan-row-btn primary-soft" onclick="App._analyzeScanTicker(' + tickerArg + "," + nameArg + ')">分析</button></span></div>';
     }
     el.innerHTML = html + "</div>";
   },
@@ -755,7 +756,7 @@ Object.assign(App, {
       for (var i = 0; i < jobs.length; i++) {
         var job = jobs[i];
         var jobArg = JSON.stringify(job.id).replace(/"/g, "&quot;");
-        html += '<div class="market-scan-history-item' + (job.id === this._scanJobId ? " active" : "") + '" data-job-id="' + escAttr(job.id) + '"><button type="button" class="market-scan-history-open" onclick="App._openScanJob(' + jobArg + ')"><b>' + esc(this._shortScanIndName(job.indicator_name)) + '</b><span>' + esc((job.config || {}).scope === "market" ? "全市场" : "自选") + " · " + esc(String(job.processed || 0)) + "/" + esc(String(job.total || 0)) + " · 命中 " + esc(String(job.matched || 0)) + '</span></button><button type="button" class="market-scan-history-del" title="删除任务" onclick="App._deleteScanJob(' + jobArg + ',event)">×</button></div>';
+        html += '<div class="market-scan-history-item' + (job.id === this._scanJobId ? " active" : "") + '" data-job-id="' + escAttr(job.id) + '"><button type="button" class="market-scan-history-open" onclick="App._openScanJob(' + jobArg + ')"><b>' + esc(this._shortScanIndName(job.indicator_name)) + '</b><span>' + esc(this._scanScopeLabel(job.config)) + " · " + esc(String(job.processed || 0)) + "/" + esc(String(job.total || 0)) + " · 命中 " + esc(String(job.matched || 0)) + '</span></button><button type="button" class="market-scan-history-del" title="删除任务" onclick="App._deleteScanJob(' + jobArg + ',event)">×</button></div>';
       }
       el.innerHTML = html;
       if (!this._scanJobId) {
@@ -771,12 +772,13 @@ Object.assign(App, {
     } catch (e) {}
   },
 
-  _openScanJob: async function(id) {
+  _openScanJob: async function(id, candidateLabel) {
     clearTimeout(this._scanPollTimer);
     var sequence = this._scanSelectionSeq = (this._scanSelectionSeq || 0) + 1;
     this._scanJobId = id;
     this._scanReadFailures = 0;
-    this._setScanBusy(true);
+    this._renderScanJob({id: id, status: 'queued', indicator_name: '选股任务',
+      config: candidateLabel ? {scope: 'custom', candidate_label: candidateLabel} : {}});
     this._setScanStatus('正在读取任务…', 'loading');
     await this._pollScanJob();
     if (sequence !== this._scanSelectionSeq) return;

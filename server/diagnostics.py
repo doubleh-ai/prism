@@ -7,15 +7,19 @@ import json
 import re
 import time
 from contextlib import nullcontext
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
+from .agent.provider import _ERROR_CODES as _PROVIDER_ERROR_CODES
 from .auth import require_admin, require_auth
 from .database import check_rate_limit, get_db
+from .iteration_digest import build_iteration_digest as _build_iteration_digest
 from .models import DiagnosticEventRequest, validation_error_message
 from .release import APP_VERSION, _read_deployed_revision, release_payload
 from .repair_scopes import normalize_scope, scope_from_api_route
+from .request_validation import ClosedModel, read_model_body
 
 router = APIRouter()
 
@@ -33,7 +37,23 @@ _ALLOWED_CONTEXT_KEYS = {
     "viewport",
     "client_asset_version",
     "server_revision",
+    "workflow",
+    "response_mode",
+    "tool_count",
+    "gap_code",
+    "tool_name",
+    "error_code",
 }
+_FRICTION_SIGNALS = frozenset(
+    {
+        "dsml_tool_recovered",
+        "tool_budget_capped",
+        "concluding_tool_redirected",
+        "tool_data_insufficient",
+        "tool_call_conflict",
+    }
+)
+_FRICTION_CONTEXT_KEYS = ("workflow", "response_mode", "tool_count", "gap_code", "tool_name", "error_code")
 _TOKEN_RE = re.compile(
     r"(?i)(?:bearer\s+)?(?:sk-[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|password|secret)\s*[:=]\s*[^\s,;]+)"
 )
@@ -52,7 +72,11 @@ def _safe_context(context: dict | None) -> dict[str, Any]:
     for key, value in (context or {}).items():
         if key not in _ALLOWED_CONTEXT_KEYS:
             continue
-        if isinstance(value, str):
+        if key in _FRICTION_CONTEXT_KEYS:
+            value = _safe_friction_value(key, value)
+            if value is not None:
+                out[key] = value
+        elif isinstance(value, str):
             out[key] = _redact(value, 240)
         elif isinstance(value, (int, float, bool)) or value is None:
             out[key] = value
@@ -62,6 +86,26 @@ def _safe_context(context: dict | None) -> dict[str, Any]:
     if scope != "unknown":
         out["repair_scope"] = scope
     return out
+
+
+def _safe_friction_value(key: str, value: Any) -> str | int | None:
+    if key == "tool_count":
+        return value if type(value) is int and 0 <= value <= 10000 else None
+    if type(value) is not str or not value:
+        return None
+    if key == "gap_code":
+        return value if value in _FRICTION_SIGNALS else None
+    if key == "response_mode":
+        return value if value in {"deep", "compact"} else None
+    if key == "workflow":
+        from .agent.prompts import WORKFLOWS
+
+        return value if value in WORKFLOWS else None
+    from .agent.tools import _CUSTOM, _ERRORS, PLATFORM_TOOLS
+
+    if key == "tool_name":
+        return value if value in PLATFORM_TOOLS or value in _CUSTOM else None
+    return value if value in _ERRORS else None
 
 
 def record_diagnostic(
@@ -85,6 +129,8 @@ def record_diagnostic(
     clean_message = _redact(message, 2000) or "Unknown anomaly"
     clean_stack = _redact(stack, 8000)
     clean_context = _safe_context(context)
+    if _origin == "server" and kind in {"agent_quality_friction", "server_native_evidence_blocked"}:
+        clean_context["repair_scope"] = "agent"
     recorded_revision = _read_deployed_revision()
     origin_revision = ""
     if re.fullmatch(r"[0-9a-f]{40}", recorded_revision or ""):
@@ -112,6 +158,10 @@ def record_diagnostic(
     )
     if clean_context.get("repair_scope"):
         signature += "\n" + clean_context["repair_scope"]
+    if kind == "agent_quality_friction":
+        signature += "\n" + "\n".join(
+            clean_context.get(key, "") for key in _FRICTION_CONTEXT_KEYS if key != "tool_count"
+        )
     if clean_context.get("recorded_revision"):
         signature += "\n" + clean_context["recorded_revision"]
         signature += "\n" + (origin_revision or "unattributed_origin")
@@ -167,24 +217,26 @@ def record_diagnostic(
         return int(cur.lastrowid)
 
 
-_NATIVE_ERROR_CODES = frozenset(
+_NATIVE_ERROR_CODES = _PROVIDER_ERROR_CODES | frozenset(
     {
-        "provider_auth_error",
-        "provider_rate_limited",
-        "provider_timeout",
-        "provider_stream_truncated",
-        "provider_protocol_error",
-        "provider_upstream_error",
-        "provider_connection_error",
         "budget_exceeded",
         "output_incomplete",
         "research_unavailable",
         "execution_interrupted_unknown",
+        "original_required",
     }
 )
 
 
 def native_outcome_fields(status: str, error_code: str | None) -> dict | None:
+    if status in {"completed", "blocked"} and error_code == "original_required":
+        return {
+            "kind": "server_native_evidence_blocked",
+            "severity": "warning",
+            "component": "prism-native",
+            "message": "Native outcome: original_required",
+            "context": {"mode": status, "source": "prism-native", "repair_scope": "agent"},
+        }
     if error_code == "interrupted_execution_unknown":
         error_code = "execution_interrupted_unknown"
     interrupted = status == "cancelled" and error_code == "execution_interrupted_unknown"
@@ -205,7 +257,7 @@ def record_native_outcome(username: str, status: str, error_code: str | None, *,
     """Record terminal execution failure, even when the delivery HTTP succeeded.
 
     Never ingest questions, answers, tool payloads or raw provider error text.
-    User cancellation and a completed run are not incidents.
+    Ordinary completion and user cancellation produce no incident.
     """
     if run_id is not None:
         from .agent.diagnostic_delivery import deliver_pending
@@ -215,6 +267,38 @@ def record_native_outcome(username: str, status: str, error_code: str | None, *,
     fields = native_outcome_fields(status, error_code)
     if fields is not None:
         record_diagnostic(username=username, **fields)
+
+
+def record_agent_friction(
+    *,
+    username: str,
+    signal: str,
+    workflow: str = "",
+    response_mode: str = "",
+    tool_count: int = 0,
+    tool_name: str = "",
+    error_code: str = "",
+) -> None:
+    """Record only known runtime signals and allowlisted structural context."""
+    if _safe_friction_value("gap_code", signal) is None:
+        return
+    record_diagnostic(
+        username=username,
+        kind="agent_quality_friction",
+        severity="warning",
+        component="prism-native",
+        message="Agent friction: " + signal,
+        version=APP_VERSION,
+        context={
+            "source": "prism-native",
+            "gap_code": signal,
+            "workflow": workflow,
+            "response_mode": response_mode,
+            "tool_count": tool_count,
+            "tool_name": tool_name,
+            "error_code": error_code,
+        },
+    )
 
 
 def _diagnostic_rows(status: str = "open", limit: int = 100) -> list[dict[str, Any]]:
@@ -260,6 +344,22 @@ def _request_classification(item: dict) -> str:
     if isinstance(status, int) and status >= 500:
         return "server_failure"
     return "needs_review"
+
+
+def build_iteration_digest(*, include_historical: bool = False, limit: int = 200) -> dict:
+    with get_db() as db:
+        return _build_iteration_digest(connection=db, include_historical=include_historical, limit=limit)
+
+
+class _IterationDigestQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    include_historical: bool = False
+    limit: int = Field(default=200, ge=1, le=500)
+
+
+class _ResolveBatchRequest(ClosedModel):
+    ids: list[Annotated[int, Field(gt=0, le=2**63 - 1)]] = Field(min_length=1, max_length=500)
 
 
 @router.post("/api/diagnostics/client")
@@ -325,6 +425,25 @@ async def resolve_diagnostic(event_id: int, request: Request):
     return {"ok": True}
 
 
+@router.get("/api/admin/diagnostics/iteration-digest")
+async def iteration_digest(request: Request, query: Annotated[_IterationDigestQuery, Query()]):
+    require_admin(request)
+    return build_iteration_digest(include_historical=query.include_historical, limit=query.limit)
+
+
+@router.post("/api/admin/diagnostics/resolve-batch")
+async def resolve_diagnostics_batch(request: Request):
+    require_admin(request)
+    payload = await read_model_body(request, _ResolveBatchRequest)
+    placeholders = ",".join("?" for _ in payload.ids)
+    with get_db() as db:
+        cur = db.execute(
+            f"UPDATE diagnostic_events SET resolved_at=? WHERE id IN ({placeholders}) AND resolved_at IS NULL",
+            [int(time.time()), *payload.ids],
+        )
+    return {"ok": True, "resolved": cur.rowcount}
+
+
 @router.get("/api/admin/diagnostics/bundle")
 async def diagnostic_bundle(request: Request, limit: int = 100):
     require_admin(request)
@@ -374,4 +493,5 @@ async def diagnostic_bundle(request: Request, limit: int = 100):
         },
         "open_anomalies": anomalies,
         "recent_failed_requests": failed_requests,
+        "iteration_digest": build_iteration_digest(),
     }
