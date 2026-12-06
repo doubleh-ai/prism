@@ -6,6 +6,16 @@
   var AUTO_WIDE_COPILOT_W = 700;
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
+  var WORKSPACE_PATHS = {
+    quote: '/prism?mode=market',
+    lhb: '/prism?mode=lhb',
+    radar: '/prism?mode=radar',
+    intel: '/prism?mode=intel',
+    screener: '/prism?mode=screener',
+    library: '/prism?mode=indicators',
+    reports: '/prism?mode=reports&tab=journal'
+  };
+  var WORKSPACE_FEATURES = { screener: 'quant_screener', library: 'indicator_lab' };
 
   var ARCHETYPE_NAMES = {
     value: '价值基本面派',
@@ -68,14 +78,17 @@
     userWidth: 0,
     autoWidened: false,
     convId: '',
+    restoringConv: null,
     model: '',
     models: [],
     persona: null,
+    features: {},
+    responseMode: 'compact',
     selectedArchetype: 'cycle',
     selectedNegativeRules: [],
     streaming: false,
     abortCtrl: null,
-    lastHtml: '',
+    replayingRun: null,
     lastQuestion: '',
     pendingImageDataUrl: '',
     pendingImageMeta: '',
@@ -192,13 +205,30 @@
     return fetch(url, opts);
   }
 
-  function setFuturesSpeedMode(mode) {
-    var next = mode === 'deep' ? 'deep' : 'compact';
-    state.pageContext.response_mode = next;
+  function syncFuturesSpeedMode() {
     var wrap = document.getElementById('futuresSpeedToggle');
     if (!wrap) return;
     wrap.querySelectorAll('[data-fcp-speed]').forEach(function (b) {
-      b.classList.toggle('active', b.getAttribute('data-fcp-speed') === next);
+      var selected = b.getAttribute('data-fcp-speed') === state.responseMode;
+      b.classList.toggle('active', selected);
+      b.setAttribute('aria-pressed', String(selected));
+    });
+  }
+
+  function setFuturesSpeedMode(mode) {
+    state.responseMode = mode === 'deep' ? 'deep' : 'compact';
+    try { localStorage.setItem('prism-copilot-mode', state.responseMode); } catch (e) {}
+    syncFuturesSpeedMode();
+  }
+
+  function syncEntry() {
+    window.PrismAgentSettings.updateEntry({
+      module: 'futures',
+      open: state.openState !== 'closed',
+      topbar: document.getElementById('futuresTopbarAgentBtn'),
+      rail: document.getElementById('futuresRailAgentBtn'),
+      label: document.getElementById('futuresTopbarAgentText'),
+      hint: document.getElementById('futuresCopilotLauncherHint')
     });
   }
 
@@ -207,9 +237,12 @@
     var launcher = document.getElementById('futuresCopilotLauncher');
     var fShell = document.getElementById('futuresShell');
     if (!shell || !launcher) return;
+    var open = state.openState !== 'closed';
     shell.setAttribute('data-copilot-state', state.openState);
-    launcher.hidden = state.openState !== 'closed';
-    var splitOn = state.openState !== 'closed' && state.split;
+    launcher.hidden = open;
+    launcher.setAttribute('aria-expanded', String(open));
+    syncEntry();
+    var splitOn = open && state.split;
     document.body.classList.toggle('copilot-split', splitOn);
     document.body.classList.toggle('copilot-wide', state.openState === 'expanded');
     if (fShell) {
@@ -219,6 +252,18 @@
     try {
       sessionStorage.setItem('prism_copilot_state', state.openState);
     } catch (e) {}
+  }
+
+  function canNavigate(module) {
+    var feature = WORKSPACE_FEATURES[module];
+    return !feature || !!state.features[feature];
+  }
+
+  function navigateWorkspace(module) {
+    var path = WORKSPACE_PATHS[module];
+    if (!path || !canNavigate(module)) return;
+    if (state.openState === 'closed') openCopilot('docked');
+    window.location.assign(path);
   }
 
   function maybeAutoWiden(accText) {
@@ -282,27 +327,11 @@
       ? ((ctx.name || '') + ' ' + ctx.symbol + (ctx.summary ? ' · ' + ctx.summary : '')).trim()
       : '全市场期货极值与对账雷达';
     var starters = buildFuturesStarters(ctx);
-    var p = (state.persona && state.persona.profile) || {};
-    var arch = p.configured ? (ARCHETYPE_NAMES[p.archetype] || '已定制') : '未定制';
-    var hub = window._prismPrivateHubSnapshot || null;
-    var pos = (hub && hub.position_state) || {};
-    var posText = pos.configured ? ('仓位 ' + pos.position_pct + '%') : '仓位未设';
 
     list.innerHTML =
       '<div class="fcp-empty cp-welcome">' +
+        window.PrismAgentSettings.welcomeMarkup('futures', { canNavigate: canNavigate }) +
         '<div class="cp-welcome__ctx"><i class="status-dot live"></i><span>已感知视口 · ' + esc(desc) + '</span></div>' +
-        '<div class="cp-welcome__mem">' +
-          '<div class="cp-welcome__mem-info">' +
-            '<span class="cp-mem-kicker">私人记忆</span>' +
-            '<span>' + esc(posText) + '</span>' +
-            '<span class="cp-mem-sep">·</span>' +
-            '<span>画像：' + esc(arch) + '</span>' +
-          '</div>' +
-          '<div class="cp-welcome__mem-acts">' +
-            '<button type="button" id="fcpMemPosBtn">校准底牌</button>' +
-            '<button type="button" id="fcpMemPersonaBtn">定制画像</button>' +
-          '</div>' +
-        '</div>' +
         '<div class="cp-welcome__sec-lbl">针对当前品种的快捷提问</div>' +
         '<div class="cp-starter-list">' +
           starters.map(function (st, idx) {
@@ -316,37 +345,31 @@
         '</div>' +
       '</div>';
 
-    var posBtn = list.querySelector('#fcpMemPosBtn');
-    if (posBtn) posBtn.onclick = function () { if (window.PrismPrivateAgent) window.PrismPrivateAgent.open('position'); };
-    var perBtn = list.querySelector('#fcpMemPersonaBtn');
-    if (perBtn) perBtn.onclick = openFuturesPersonaDialog;
-
+    window.PrismAgentSettings.bindWelcome(list, { navigate: navigateWorkspace, closeCopilot: closeCopilot });
     list.querySelectorAll('[data-fcp-starter]').forEach(function (btn, idx) {
       btn.onclick = function () {
         var st = starters[idx];
         if (!st) return;
-        setFuturesSpeedMode(st.mode || 'compact');
         if (!state.model) {
           var inp = document.getElementById('futuresCopilotInput');
           if (inp) { inp.value = st.prompt; inp.focus(); }
           return;
         }
         openCopilot('docked');
-        sendPrompt(st.prompt);
+        sendPrompt(st.prompt, st.mode);
       };
     });
   }
 
   function renderContextBar() {
     var ctx = state.pageContext || {};
-    var sub = document.getElementById('futuresCopilotLauncherSub');
     var label = document.getElementById('futuresCopilotCtxLabel');
     var ctxBar = document.getElementById('futuresCopilotCtxBar');
     var list = document.getElementById('futuresCopilotMsgs');
     var text = ctx.symbol
       ? ('已感知：' + (ctx.name || '') + ' ' + ctx.symbol + (ctx.summary ? ' · ' + ctx.summary : ''))
       : '已感知：全市场期货极值与对账雷达';
-    if (sub) sub.textContent = text;
+    syncEntry();
     if (label) label.textContent = text.replace(/^已感知：/, '当前关联：');
     var hasMsgs = !!(list && list.querySelector('.msg'));
     if (ctxBar) ctxBar.hidden = !hasMsgs;
@@ -363,6 +386,7 @@
       var sp = topBtn.querySelector('span');
       if (sp) sp.textContent = p.configured ? ('画像 · ' + arch) : '投研画像';
     }
+    window.PrismAgentSettings.syncStatus();
     renderFuturesWelcome();
   }
 
@@ -709,10 +733,65 @@
     body.scrollTop = 0;
   }
 
+  function activeConversationKey() {
+    return 'prism_active_conv:' + state.account;
+  }
+
+  function savedConversation() {
+    if (!state.account) return '';
+    try { return sessionStorage.getItem(activeConversationKey()) || ''; } catch (e) { return ''; }
+  }
+
+  function renderSavedMessages(messages) {
+    var list = document.getElementById('futuresCopilotMsgs');
+    if (!list) return;
+    list.replaceChildren();
+    var question = '';
+    var replay = null;
+    messages.forEach(function (message) {
+      if (message.role === 'user') {
+        question = message.content;
+        appendUserBubble(question);
+      } else if (message.role === 'assistant') {
+        var text = message.content;
+        var native = null;
+        try {
+          var payload = JSON.parse(message.content);
+          if (payload && typeof payload.text === 'string') text = payload.text;
+          native = payload && payload.native_agent;
+        } catch (e) {}
+        var row = appendAssistantCard(question);
+        var prose = row && row.querySelector('.fcp-prose-slot');
+        if (prose) prose.innerHTML = renderSimpleMarkdown(text) || '<p class="muted">暂无可显示的分析正文。</p>';
+        if (row && native && native.engine === 'prism-native' &&
+            ['queued', 'running', 'awaiting_user'].includes(native.status) &&
+            typeof native.run_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(native.run_id)) {
+          replay = { id: native.run_id, row: row, snapshot: text };
+        }
+      }
+    });
+    renderContextBar();
+    list.scrollTop = list.scrollHeight;
+    if (replay && !state.streaming) followSavedRun(replay);
+  }
+
+  function restoreSavedConversation() {
+    if (state.restoringConv || state.convId) return state.restoringConv;
+    var saved = savedConversation();
+    if (!saved) return null;
+    state.restoringConv = api('/api/convs/' + encodeURIComponent(saved)).then(async function (r) {
+      if (!r.ok) return;
+      var conv = await r.json();
+      if (savedConversation() !== saved || state.convId) return;
+      state.convId = saved;
+      renderSavedMessages(Array.isArray(conv.messages) ? conv.messages : []);
+    }).catch(function () {}).finally(function () { state.restoringConv = null; });
+    return state.restoringConv;
+  }
+
   async function ensureConv() {
     if (state.convId) return state.convId;
-    var saved = '';
-    try { saved = sessionStorage.getItem('prism_active_conv:' + state.account) || ''; } catch (e) {}
+    var saved = savedConversation();
     if (saved) {
       var check = await api('/api/convs/' + encodeURIComponent(saved));
       if (check.ok) {
@@ -728,7 +807,7 @@
     if (!r.ok) throw new Error('无法创建随行会话');
     var data = await r.json();
     state.convId = data.id;
-    try { sessionStorage.setItem('prism_active_conv:' + state.account, state.convId); } catch (e) {}
+    try { if (state.account) sessionStorage.setItem(activeConversationKey(), state.convId); } catch (e) {}
     return state.convId;
   }
 
@@ -793,14 +872,145 @@
     } catch (e) {}
   }
 
-  async function sendPrompt(overrideText) {
+  async function readFuturesResponse(res, cardRow, snapshot) {
+    var toolsSlot = cardRow.querySelector('.fcp-tools-slot');
+    var proseSlot = cardRow.querySelector('.fcp-prose-slot');
+    var msgList = document.getElementById('futuresCopilotMsgs');
+    var reader = res.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = '';
+    var accText = '';
+    var toolNames = [];
+    var hasNotice = false;
+    var terminal = false;
+
+    function updateToolsFold(running) {
+      if (!toolNames.length || !toolsSlot) return;
+      var wasOpen = !!(toolsSlot.querySelector('details') && toolsSlot.querySelector('details').open);
+      var lead = running ? ('正在调取：' + toolNames[toolNames.length - 1] + ' (' + toolNames.length + ')') : ('已调取实证数据 · ' + toolNames.length + ' 项');
+      var preview = !running ? toolNames.slice(0, 3).join(' · ') : '';
+      if (toolsSlot.style && toolsSlot.style.setProperty) {
+        toolsSlot.style.setProperty('--stream-delay', '-' + (Date.now() % 2400) + 'ms');
+      }
+      toolsSlot.innerHTML =
+        '<details class="platform-call-fold' + (running ? ' is-running' : ' is-settled') + '"' + (wasOpen ? ' open' : '') + '>' +
+          '<summary><span class="pcf-indicator" aria-hidden="true"></span><span class="platform-call-fold__lead">' + esc(lead) + '</span>' +
+            (preview ? '<span class="platform-call-fold__preview">' + esc(preview) + '</span>' : '') +
+            '<span class="platform-call-fold__toggle">明细</span></summary>' +
+          '<div class="platform-call-fold__body">' +
+            toolNames.map(function (t) {
+              return '<div class="platform-call-mini-row"><span class="platform-call-status completed">已调用</span><strong>' + esc(t) + '</strong></div>';
+            }).join('') +
+          '</div>' +
+        '</details>';
+    }
+
+    while (true) {
+      var step = await reader.read();
+      if (step.done) break;
+      buffer += decoder.decode(step.value, { stream: true });
+      var lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (!line.startsWith('data:')) continue;
+        var raw = line.slice(5).trim();
+        if (!raw) continue;
+        if (raw === '[DONE]') {
+          terminal = true;
+          continue;
+        }
+        var ev;
+        try { ev = JSON.parse(raw); } catch (e) { continue; }
+        if (ev.stream_error) throw new Error('本轮结果仍待确认');
+        if (typeof ev.tool === 'string' && ev.tool) {
+          if (toolNames.indexOf(ev.tool) < 0) toolNames.push(ev.tool);
+          updateToolsFold(!accText);
+          if (ev.tool === 'persona_propose_trait') setTimeout(loadPersona, 600);
+        }
+        if (typeof ev.text === 'string' && ev.text) {
+          accText += ev.text;
+          updateToolsFold(false);
+          // The saved snapshot can be ahead of the first replayed chunk.
+          if (!snapshot || !snapshot.startsWith(accText)) proseSlot.innerHTML = renderSimpleMarkdown(accText);
+          maybeAutoWiden(accText);
+          if (msgList) msgList.scrollTop = msgList.scrollHeight;
+        }
+        var status = ev.agent && ev.agent.status;
+        if (['completed', 'partial', 'failed', 'cancelled'].includes(status)) terminal = true;
+        var notice = ev.error || ((status === 'cancelled' || status === 'failed') && ev.status);
+        if (typeof notice === 'string' && notice) {
+          appendRunNotice(proseSlot, notice);
+          hasNotice = true;
+        }
+      }
+    }
+    updateToolsFold(false);
+    if (!terminal) throw new Error('研究结果仍待确认');
+    if (!accText && !snapshot && !hasNotice) {
+      proseSlot.textContent = '已完成工具核查，可展开上方明细或继续追问。';
+    }
+  }
+
+  function appendRunNotice(prose, message) {
+    prose.innerHTML += '<p class="research-status-notice">' + esc(message) + '</p>';
+  }
+
+  function setFuturesStreaming(streaming) {
+    state.streaming = streaming;
+    var sendBtn = document.getElementById('futuresCopilotSend');
+    var launcher = document.getElementById('futuresCopilotLauncher');
+    if (sendBtn) {
+      sendBtn.classList.toggle('stop-mode', streaming);
+      sendBtn.title = streaming ? '停止生成' : '发送 (Enter)';
+      sendBtn.setAttribute('aria-label', streaming ? '停止生成' : '发送');
+    }
+    if (launcher) launcher.classList.toggle('is-running', streaming);
+  }
+
+  async function followSavedRun(run) {
+    state.replayingRun = run;
+    setFuturesStreaming(true);
+    var prose = run.row.querySelector('.fcp-prose-slot');
+    if (!run.snapshot) prose.textContent = '正在同步本轮推演…';
+    try {
+      var res = await api('/api/agent/runs/' + encodeURIComponent(run.id) + '/stream');
+      if (!res.ok || !res.body) throw new Error('无法继续读取当前研究');
+      await readFuturesResponse(res, run.row, run.snapshot);
+    } catch (e) {
+      appendRunNotice(prose, '研究进度暂时无法同步，已保留已读取的内容。');
+    } finally {
+      state.replayingRun = null;
+      setFuturesStreaming(false);
+    }
+  }
+
+  async function stopSavedRun(run) {
+    if (run.cancelPending) return;
+    run.cancelPending = true;
+    try {
+      var response = await api('/api/agent/chat/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ conv_id: state.convId, run_id: run.id })
+      });
+      if (!response.ok) throw new Error('停止请求未完成');
+    } catch (e) {
+      if (state.replayingRun === run) appendRunNotice(run.row.querySelector('.fcp-prose-slot'), '停止请求未确认，请稍后重试。');
+      run.cancelPending = false;
+    }
+  }
+
+  async function sendPrompt(overrideText, responseMode) {
     if (state.streaming) return;
     var input = document.getElementById('futuresCopilotInput');
     var attachedImg = overrideText == null ? (state.pendingImageDataUrl || '') : '';
     var question = (overrideText != null ? overrideText : (input ? input.value : '')).trim();
     if (!question && attachedImg) question = '请识别并分析这张期货图表或数据的核心要点';
     if (!question) return;
+    if (state.restoringConv) await state.restoringConv;
     if (!state.model) await loadModels();
+    if (state.streaming) return;
     if (!state.model) {
       var fallbackCard = appendAssistantCard(question);
       if (fallbackCard) fallbackCard.querySelector('.fcp-prose-slot').textContent = '当前尚未配置可用研究模型，请先检查模型路由。';
@@ -818,14 +1028,8 @@
     state.lastQuestion = question;
     appendUserBubble(attachedImg ? ('[附图 · 阅后即焚瞬时识别]\n' + question) : question);
     var cardRow = appendAssistantCard(question);
-    var toolsSlot = cardRow.querySelector('.fcp-tools-slot');
     var proseSlot = cardRow.querySelector('.fcp-prose-slot');
-    var msgList = document.getElementById('futuresCopilotMsgs');
-    var sendBtn = document.getElementById('futuresCopilotSend');
-    var launcher = document.getElementById('futuresCopilotLauncher');
-    state.streaming = true;
-    if (sendBtn) sendBtn.classList.add('stop-mode');
-    if (launcher) launcher.classList.add('is-running');
+    setFuturesStreaming(true);
 
     try {
       var cid = await ensureConv();
@@ -838,7 +1042,7 @@
         model: state.model,
         skill: 'futures-research',
         workflow: 'futures',
-        page_context: state.pageContext
+        page_context: Object.assign({}, state.pageContext, { response_mode: responseMode || state.responseMode })
       };
       if (attachedImg) fcpReqBody.image_data_url = attachedImg;
       var res = await api('/api/agent/chat/stream', {
@@ -852,88 +1056,25 @@
         proseSlot.textContent = errBody.error || errBody.detail || ('请求未完成 (' + res.status + ')');
         return;
       }
-      var reader = res.body.getReader();
-      var decoder = new TextDecoder();
-      var buffer = '';
-      var accText = '';
-      var toolNames = [];
-
-      function updateToolsFold(running) {
-        if (!toolNames.length || !toolsSlot) return;
-        var wasOpen = !!(toolsSlot.querySelector('details') && toolsSlot.querySelector('details').open);
-        var lead = running ? ('正在调取：' + toolNames[toolNames.length - 1] + ' (' + toolNames.length + ')') : ('已调取实证数据 · ' + toolNames.length + ' 项');
-        var preview = !running ? toolNames.slice(0, 3).join(' · ') : '';
-        if (toolsSlot.style && toolsSlot.style.setProperty) {
-          toolsSlot.style.setProperty('--stream-delay', '-' + (Date.now() % 2400) + 'ms');
-        }
-        toolsSlot.innerHTML =
-          '<details class="platform-call-fold' + (running ? ' is-running' : ' is-settled') + '"' + (wasOpen ? ' open' : '') + '>' +
-            '<summary><span class="pcf-indicator" aria-hidden="true"></span><span class="platform-call-fold__lead">' + esc(lead) + '</span>' +
-              (preview ? '<span class="platform-call-fold__preview">' + esc(preview) + '</span>' : '') +
-              '<span class="platform-call-fold__toggle">明细</span></summary>' +
-            '<div class="platform-call-fold__body">' +
-              toolNames.map(function (t) {
-                return '<div class="platform-call-mini-row"><span class="platform-call-status completed">已调用</span><strong>' + esc(t) + '</strong></div>';
-              }).join('') +
-            '</div>' +
-          '</details>';
-      }
-
-      while (true) {
-        var step = await reader.read();
-        if (step.done) break;
-        buffer += decoder.decode(step.value, { stream: true });
-        var lines = buffer.split('\n');
-        buffer = lines.pop() || '';
-        for (var i = 0; i < lines.length; i++) {
-          var line = lines[i].trim();
-          if (!line.startsWith('data:')) continue;
-          var raw = line.slice(5).trim();
-          if (!raw || raw === '[DONE]') continue;
-          try {
-            var ev = JSON.parse(raw);
-            if (ev.tool) {
-              if (toolNames.indexOf(ev.tool) < 0) toolNames.push(ev.tool);
-              updateToolsFold(!accText);
-              if (ev.tool === 'persona_propose_trait') setTimeout(loadPersona, 600);
-            }
-            if (typeof ev.text === 'string' && ev.text) {
-              accText += ev.text;
-              updateToolsFold(false);
-              proseSlot.innerHTML = renderSimpleMarkdown(accText);
-              state.lastHtml = cardRow.querySelector('.bubble').innerHTML;
-              maybeAutoWiden(accText);
-              if (msgList) msgList.scrollTop = msgList.scrollHeight;
-            } else if (typeof ev.error === 'string' && ev.error) {
-              proseSlot.innerHTML = renderSimpleMarkdown(accText) + '<p class="research-status-notice">提示：' + esc(ev.error) + '</p>';
-            }
-          } catch (e) {}
-        }
-      }
-      updateToolsFold(false);
-      if (!accText) {
-        proseSlot.textContent = '已完成工具核查，可展开上方明细或继续追问。';
-      }
-      state.lastHtml = cardRow.querySelector('.bubble').innerHTML;
+      await readFuturesResponse(res, cardRow);
       await loadPersona();
     } catch (err) {
       if (err && err.name === 'AbortError') {
         proseSlot.innerHTML += '<p class="muted">[已停止本轮推演]</p>';
       } else {
-        proseSlot.textContent = '连接中断：' + (err && err.message ? err.message : '请重试');
+        proseSlot.querySelector('.research-progress')?.remove();
+        appendRunNotice(proseSlot, '连接中断：' + (err && err.message ? err.message : '请重试'));
       }
     } finally {
-      state.streaming = false;
       state.abortCtrl = null;
-      state.pageContext.response_mode = 'compact';
-      if (sendBtn) sendBtn.classList.remove('stop-mode');
-      if (launcher) launcher.classList.remove('is-running');
+      setFuturesStreaming(false);
     }
   }
 
   function openCopilot(nextState) {
     state.openState = nextState || 'docked';
     syncBodyLayout();
+    restoreSavedConversation();
     var inp = document.getElementById('futuresCopilotInput');
     if (inp) setTimeout(function () { inp.focus(); }, 60);
   }
@@ -941,6 +1082,15 @@
   function closeCopilot() {
     state.openState = 'closed';
     syncBodyLayout();
+  }
+
+  function toggleCopilot() {
+    if (state.openState === 'closed') openCopilot('docked');
+    else closeCopilot();
+  }
+
+  function openSettings() {
+    window.PrismAgentSettings.open();
   }
 
   function wireShellChrome() {
@@ -1051,19 +1201,6 @@
     var vMatch = cssLink && cssLink.getAttribute('href') ? cssLink.getAttribute('href').match(/\?v=([^&#]+)/) : null;
     var agentMarkSrc = '/static/agent-mark.svg' + (vMatch ? '?v=' + vMatch[1] : '');
 
-    var launcher = document.createElement('button');
-    launcher.type = 'button';
-    launcher.id = 'futuresCopilotLauncher';
-    launcher.className = 'copilot-launcher';
-    launcher.innerHTML =
-      '<span class="copilot-launcher__spark"><img src="' + agentMarkSrc + '" width="30" height="30" alt="" aria-hidden="true"></span>' +
-      '<span class="copilot-launcher__meta">' +
-        '<span>随行投研 Agent</span>' +
-        '<span class="copilot-launcher__sub" id="futuresCopilotLauncherSub">感知当前期货盘面…</span>' +
-      '</span>' +
-      '<span class="copilot-launcher__kbd">⌘K</span>';
-    launcher.onclick = function () { openCopilot('docked'); };
-
     var shell = document.createElement('aside');
     shell.id = 'futuresCopilotShell';
     shell.className = 'copilot-shell';
@@ -1074,11 +1211,16 @@
       '<div class="copilot-hd">' +
         '<div class="copilot-hd__left">' +
           '<span class="copilot-brand"><img src="' + agentMarkSrc + '" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>' +
-          '<button type="button" class="copilot-pill-btn" id="futuresPrivateBtn" title="管理私人仓位底牌与盯盘守望">底牌</button>' +
-          '<button type="button" class="copilot-pill-btn" id="futuresPersonaBtn" title="配置我的投研画像与风控约束">画像 ▾</button>' +
+          '<button type="button" class="copilot-pill-btn agent-header-summary" id="futuresUnifiedSummaryBtn" title="打开 Agent 控制中心" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">全域随行</button>' +
+          '<button type="button" class="copilot-pill-btn agent-header-shortcut" id="futuresPrivateBtn" title="管理私人仓位底牌与盯盘守望">底牌</button>' +
+          '<button type="button" class="copilot-pill-btn agent-header-shortcut" id="futuresPersonaBtn" title="配置我的投研画像与风控约束">画像 ▾</button>' +
         '</div>' +
         '<div class="copilot-hd__right">' +
           '<button type="button" class="copilot-icon-btn" id="futuresNewConvBtn" title="新建会话">＋</button>' +
+          '<button type="button" class="copilot-icon-btn copilot-settings-btn" id="futuresSettingsBtn" title="Agent 控制中心与全局设置" aria-label="Agent 设置" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">' +
+            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
+            '<span>设置</span>' +
+          '</button>' +
           '<button type="button" class="copilot-icon-btn" id="futuresWideBtn" title="宽屏/标准切换">⇔</button>' +
           '<button type="button" class="copilot-icon-btn" id="futuresCloseCopilot" title="收起 (⌘K)">✕</button>' +
         '</div>' +
@@ -1150,13 +1292,24 @@
       '</header>' +
       '<div class="reader-dialog__body" id="futuresReaderBody"></div>';
 
-    document.body.append(launcher, shell, personaDlg, readerDlg);
+    document.body.append(shell, personaDlg, readerDlg);
+    try { state.responseMode = localStorage.getItem('prism-copilot-mode') === 'deep' ? 'deep' : 'compact'; } catch (e) {}
+    syncFuturesSpeedMode();
+    window.PrismAgentSettings.configure({
+      closeCopilot: closeCopilot,
+      openPersona: openFuturesPersonaDialog,
+      getResponseMode: function () { return state.responseMode; },
+      setResponseMode: setFuturesSpeedMode,
+      getProfile: function () { return state.persona && state.persona.profile; }
+    });
 
     personaDlg.onclick = function (ev) { if (ev.target === personaDlg) personaDlg.close(); };
     readerDlg.onclick = function (ev) { if (ev.target === readerDlg) readerDlg.close(); };
     document.getElementById('futuresPersonaClose').onclick = function () { personaDlg.close(); };
     document.getElementById('futuresReaderClose').onclick = function () { readerDlg.close(); };
     document.getElementById('futuresPersonaBtn').onclick = openFuturesPersonaDialog;
+    document.getElementById('futuresSettingsBtn').onclick = openSettings;
+    document.getElementById('futuresUnifiedSummaryBtn').onclick = openSettings;
     var fPrivBtn = document.getElementById('futuresPrivateBtn');
     if (fPrivBtn) {
       fPrivBtn.onclick = function () {
@@ -1177,13 +1330,13 @@
       }
     };
     function resetFuturesConv() {
+      if (state.replayingRun) return;
       state.convId = '';
-      state.lastHtml = '';
       if (state.autoWidened && !state.userWidth) {
         state.autoWidened = false;
         setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
       }
-      try { sessionStorage.removeItem('prism_active_conv:' + state.account); } catch (e) {}
+      try { if (state.account) sessionStorage.removeItem(activeConversationKey()); } catch (e) {}
       var list = document.getElementById('futuresCopilotMsgs');
       if (list) list.innerHTML = '';
       renderFuturesWelcome();
@@ -1192,7 +1345,8 @@
     var fResetBtn = document.getElementById('futuresCtxResetBtn');
     if (fResetBtn) fResetBtn.onclick = resetFuturesConv;
     document.getElementById('futuresCopilotSend').onclick = function () {
-      if (state.streaming && state.abortCtrl) state.abortCtrl.abort();
+      if (state.replayingRun) stopSavedRun(state.replayingRun);
+      else if (state.streaming && state.abortCtrl) state.abortCtrl.abort();
       else sendPrompt();
     };
     var inp = document.getElementById('futuresCopilotInput');
@@ -1239,20 +1393,20 @@
     document.addEventListener('keydown', function (ev) {
       if ((ev.metaKey || ev.ctrlKey) && String(ev.key || '').toLowerCase() === 'k') {
         ev.preventDefault();
-        if (state.openState === 'closed') openCopilot('docked');
-        else closeCopilot();
+        if (!document.querySelector('dialog[open]')) toggleCopilot();
       }
     });
 
     api('/api/me').then(function (r) { return r.ok ? r.json() : null; }).then(function (me) {
       if (me && me.user) state.account = me.user;
-      var feats = (me && me.features && typeof me.features === 'object') ? me.features : {};
+      state.features = (me && me.features && typeof me.features === 'object') ? me.features : {};
       var gated = document.querySelectorAll('[data-feature-gate]');
       for (var gi = 0; gi < gated.length; gi++) {
         var gk = String(gated[gi].getAttribute('data-feature-gate') || '');
-        var anyOn = gk.split(',').some(function (k) { return !!feats[k.trim()]; });
+        var anyOn = gk.split(',').some(function (k) { return !!state.features[k.trim()]; });
         gated[gi].hidden = !anyOn;
       }
+      renderFuturesWelcome();
       loadPersona();
       loadModels();
       try {
@@ -1267,20 +1421,22 @@
   window.PrismFuturesCopilot = {
     open: openCopilot,
     close: closeCopilot,
+    toggle: toggleCopilot,
+    openSettings: openSettings,
     openPersona: openFuturesPersonaDialog,
     intervene: function (promptText) {
       openCopilot('docked');
       sendPrompt(promptText);
     },
     setContext: function (ctx) {
-      state.pageContext = Object.assign({ surface: 'futures_detail', response_mode: 'compact' }, ctx || {});
+      state.pageContext = Object.assign({ surface: 'futures_detail' }, ctx || {});
       renderContextBar();
     },
     setModel: function (mid) {
       if (mid) state.model = mid;
     },
     refreshMemory: function () {
-      renderFuturesWelcome();
+      window.PrismAgentSettings.syncStatus();
     }
   };
 

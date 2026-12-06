@@ -1,0 +1,62 @@
+<dialog id="copilotSettingsDialog" class="persona-dialog agent-settings-dialog" aria-labelledby="agentSettingsTitle">
+  <header class="persona-dialog__hd">
+    <h2 id="agentSettingsTitle">Prism Agent 控制中心与偏好设置</h2>
+    <button type="button" class="copilot-icon-btn" data-agent-settings-action="close" aria-label="关闭 Agent 设置" autofocus>✕</button>
+  </header>
+  <div class="persona-dialog__body agent-settings-body">
+    <section class="agent-settings-section" aria-labelledby="agentAutomationTitle">
+      <h3 id="agentAutomationTitle">工作台自动操作与跟随</h3>
+      <p>适用于桌面 Prism 工作台的多视图联动，两端共享偏好。</p>
+      <div class="agent-settings-row">
+        <div><strong>自动操作模式</strong><small id="copilotExecModeHint">虚拟鼠标逐步演示每次点击</small></div>
+        <div class="copilot-exec-toggle" id="copilotExecModeToggle" role="group" aria-label="工作台自动操作模式">
+          <button type="button" class="exec-opt active" data-exec-mode="guided" aria-pressed="true">慢速演示</button>
+          <button type="button" class="exec-opt" data-exec-mode="fast" aria-pressed="false">极速直达</button>
+        </div>
+      </div>
+      <div class="agent-settings-row">
+        <div><strong id="agentFollowLabel">自动跟随</strong><small>随 Agent 操作切换工作区并定位结果</small></div>
+        <button type="button" class="agent-settings-btn" id="copilotFollowSwitch" role="switch" aria-labelledby="agentFollowLabel" aria-checked="true" data-agent-settings-action="follow">暂停自动跟随</button>
+      </div>
+    </section>
+    <section class="agent-settings-section" id="agentSettingsSchemes" aria-labelledby="agentSchemesTitle">
+      <h3 id="agentSchemesTitle">入口呈现与顶栏布局</h3>
+      <div class="agent-settings-row agent-settings-row--schemes">
+        <strong>跨模块入口方案</strong>
+        <button type="button" class="agent-settings-btn" data-agent-settings-action="preview">收起面板查看入口效果 ↗</button>
+      </div>
+      <div class="agent-settings-options" role="group" aria-label="跨模块入口方案">
+        <button type="button" class="agent-settings-option" data-entry-variant="edge" aria-pressed="true"><strong>方案一 · 右侧分屏拉手</strong><small>从右侧边缘唤起分屏</small></button>
+        <button type="button" class="agent-settings-option" data-entry-variant="spotlight" aria-pressed="false"><strong>方案二 · 底部居中唤起岛</strong><small>指令浮岛显示当前联动模块</small></button>
+        <button type="button" class="agent-settings-option" data-entry-variant="rail" aria-pressed="false"><strong>方案三 · 左栏置顶席位</strong><small>从主导航进入，工作区零悬浮</small></button>
+      </div>
+      <div class="agent-settings-row agent-settings-row--schemes"><strong>Agent 顶栏布局</strong></div>
+      <div class="agent-settings-options" role="group" aria-label="Agent 顶栏布局">
+        <button type="button" class="agent-settings-option" data-header-variant="unified" aria-pressed="true"><strong>方案 A · 极简聚合顶栏</strong><small>显示一个状态摘要，设置从齿轮打开</small></button>
+        <button type="button" class="agent-settings-option" data-header-variant="hybrid" aria-pressed="false"><strong>方案 B · 保留快捷胶囊</strong><small>保留底牌与投研画像快捷按钮</small></button>
+      </div>
+    </section>
+    <section class="agent-settings-section" aria-labelledby="agentResponseTitle">
+      <h3 id="agentResponseTitle">默认推演深度</h3>
+      <div class="agent-settings-options" role="group" aria-label="默认推演深度">
+        <button type="button" class="agent-settings-option" data-agent-response="compact" aria-pressed="true"><strong>敏捷随行</strong><small>结合当前盘面，直接给出核心结论</small></button>
+        <button type="button" class="agent-settings-option" data-agent-response="deep" aria-pressed="false"><strong>深度核验</strong><small>追溯原文与数据，逐条核验关键判断</small></button>
+      </div>
+    </section>
+    <section class="agent-settings-section" aria-labelledby="agentPreferencesTitle">
+      <h3 id="agentPreferencesTitle">个人记忆、盯盘与模型配置</h3>
+      <div class="agent-settings-row">
+        <div><strong>私人仓位底牌与盯盘守望</strong><small data-agent-status="position">状态待读取</small></div>
+        <button type="button" class="agent-settings-btn" data-agent-settings-action="position" aria-label="配置私人仓位底牌与盯盘守望">配置 →</button>
+      </div>
+      <div class="agent-settings-row">
+        <div><strong>独立投研画像与排雷清单</strong><small data-agent-status="persona">状态待读取</small></div>
+        <button type="button" class="agent-settings-btn" data-agent-settings-action="persona" aria-label="配置独立投研画像与排雷清单">配置 →</button>
+      </div>
+      <div class="agent-settings-row">
+        <div><strong>研究模型偏好与配额用量</strong><small data-agent-status="model">状态待读取</small></div>
+        <button type="button" class="agent-settings-btn" data-agent-settings-action="model" aria-label="配置研究模型偏好与配额用量">配置 →</button>
+      </div>
+    </section>
+  </div>
+</dialog>

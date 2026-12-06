@@ -362,6 +362,7 @@ def render_template(name: str) -> str:
     if path.exists():
         markup = path.read_text(encoding="utf-8").replace("__APP_VERSION__", APP_VERSION)
         for marker, fragment in (
+            ("__AGENT_SETTINGS__", "partials/agent-settings.html"),
             ("__RESEARCH_KNOWLEDGE__", "partials/research-knowledge.html"),
             ("__RESEARCH_PREFERENCES__", "partials/research-preferences.html"),
         ):

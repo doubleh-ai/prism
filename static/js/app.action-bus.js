@@ -67,7 +67,7 @@
     ];
   }
 
-  function indicatorPlan({params}, current) {
+  function indicatorPlan({params}, current, animated) {
     const id = params.indicator_id;
     const steps = [{
       target: railTarget('indicators'),
@@ -80,13 +80,21 @@
     if (typeof id === 'string' && ID.test(id)) {
       steps.push({
         target: () => [indicatorCard(id), byId('indicatorList')],
-        scroll: true,
+        scroll: 'nearest',
         label: '选中指标' + (params.indicator_name ? '「' + params.indicator_name + '」' : ''),
         run() {
           if (current() && App._marketWorkspaceTab === 'library') App._openIndicatorEditor(id);
         }
       }, {
-        target: () => [byId('indicatorPreview'), indicatorCard(id)],
+        target: () => [query('.indicator-editor'), byId('indicatorPreview'), indicatorCard(id)],
+        focus: () => [query('.indicator-editor') || byId('indicatorPreview'), byId('indicatorPreview')],
+        scroll: 'start',
+        click: false,
+        run() {
+          if (animated()) return;
+          const editor = query('.indicator-editor') || byId('indicatorPreview');
+          editor?.scrollIntoView?.({block: 'start', inline: 'nearest', behavior: 'instant'});
+        },
         label: '已展开公式与参数面板'
       });
     } else {
@@ -123,7 +131,7 @@
     }
     steps.push({
       target: () => [byId('marketScanIndicator'), query('#marketScanAdvFold > summary'), byId('screenerPanel')],
-      scroll: true,
+      scroll: 'nearest',
       label: '载入指标与板块筛选范围',
       async run() {
         if (App._marketWorkspaceTab !== 'screener') return;
@@ -135,7 +143,7 @@
     }, {
       target: () => [byId('marketScanStart'), byId('screenerPanel')],
       focus: () => [byId('screenerPanel')],
-      scroll: true,
+      scroll: 'nearest',
       label: '查看后台扫描并实时刷新进度',
       run() {
         if (App._marketWorkspaceTab === 'screener') return opening || openJob();
@@ -391,7 +399,7 @@
   async function animateStep(execution, step, time) {
     const targets = step.target().filter(Boolean);
     const target = targets.find(item => rectFor(item)) || targets[0];
-    if (step.scroll) target?.scrollIntoView?.({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+    if (step.scroll) target?.scrollIntoView?.({block: step.scroll, inline: 'nearest', behavior: 'instant'});
     const rect = rectFor(target);
     const bounds = cursorBounds();
     const cursor = byId('agentVirtualCursor');
@@ -445,7 +453,7 @@
         if (step.run) await step.run();
         if (!current()) return;
         if (index === plan.length - 1) {
-          (step.focus || step.target)().forEach(pulse);
+          new Set((step.focus || step.target)()).forEach(pulse);
           if (!animated()) return;
           completedStatus = '✓ 已完成：' + intent.label;
           stepLabel(execution, index, plan.length, completedStatus);
@@ -539,6 +547,7 @@
   function setFollowEnabled(enabled) {
     followEnabled = enabled;
     try { sessionStorage.setItem(FOLLOW_KEY, enabled ? '1' : '0'); } catch (error) {}
+    window.PrismAgentSettings?.syncControls?.();
     if (!enabled) stopActive('pause');
     if (enabled && waiting?.reason === 'pause') {
       pending.unshift(waiting.intent);
@@ -663,6 +672,6 @@
     get lastManualWorkbenchInputAt() { return lastManualWorkbenchInputAt; },
     get execMode() { return execMode; },
     get isControlling() { return Boolean(active?.controlling); },
-    apply, handleIntent, openReceipt, renderReceipts, replayReceipts, setExecMode, setTimings
+    apply, handleIntent, openReceipt, renderReceipts, replayReceipts, setExecMode, setFollowEnabled, setTimings
   };
 })();

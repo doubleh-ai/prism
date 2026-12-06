@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '228',
+  _clientAssetVersion: '229',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -211,12 +211,16 @@ var App = {
       this._mode = '';
       this.switchMode('market');
     }
+    var linkedConversation = params.get('conv');
     if (params.get('copilot') === 'persona' && this.openPersonaDialog) {
       this.openPersonaDialog();
-    } else if ((params.get('copilot') === 'open' || params.get('conv')) && this.openCopilot) {
+    } else if ((params.get('copilot') === 'open' || linkedConversation) && this.openCopilot) {
       this.openCopilot('docked');
-      if (params.get('conv')) this.openConv(params.get('conv'));
     }
+    if (!linkedConversation && this._copilotState && this._copilotState !== 'closed') {
+      try { linkedConversation = sessionStorage.getItem('prism_active_conv:' + this.user); } catch (e) {}
+    }
+    if (linkedConversation) this.openConv(linkedConversation);
     if (params.get('run_id') && this._openResearchRun) {
       this._openResearchRun(params.get('run_id'));
     }
@@ -506,7 +510,11 @@ var App = {
     if (r.ok) {
       this._bulkChecked = {};
       // If current conversation was deleted, reset
-      if (ids.indexOf(this.convId) >= 0) { this.convId = ''; this.msgs = []; this.showWelcome(); }
+      if (ids.indexOf(this.convId) >= 0) {
+        this.convId = ''; this.msgs = [];
+        this._rememberCopilotConversation('');
+        this.showWelcome();
+      }
       this.loadConvs();
     }
   },
@@ -530,6 +538,15 @@ var App = {
     if (gl) gl.style.display = this.convId ? '' : 'none';
   },
 
+  _rememberCopilotConversation: function(id) {
+    if (!this.user) return;
+    try {
+      var key = 'prism_active_conv:' + this.user;
+      if (id) sessionStorage.setItem(key, id);
+      else sessionStorage.removeItem(key);
+    } catch (e) {}
+  },
+
   newConv: async function(skipWelcome) {
     if (this._closeCopilotHistory) this._closeCopilotHistory();
     var requestId = this._convRequestId = (this._convRequestId || 0) + 1;
@@ -538,7 +555,7 @@ var App = {
     if (!r.ok) return false; var c = await r.json();
     if (requestId !== this._convRequestId) return false;
     this.convId = c.id; this.msgs = [];
-    try { if (this.user) sessionStorage.setItem('prism_active_conv:' + this.user, c.id); } catch(e) {}
+    this._rememberCopilotConversation(c.id);
     if (this._syncChatStreamControls) this._syncChatStreamControls();
     if (this.openCopilot && !skipWelcome) this.openCopilot('docked', true);
     if (!skipWelcome) this.showWelcome();
@@ -556,6 +573,7 @@ var App = {
     var s = Streams[id];
     if (s && s.active) {
       this.msgs = s.msgs; this.skill = s.skill || 'prism-research';
+      this._rememberCopilotConversation(id);
       this.renderAll(); this.loadConvs();
       this._reattachStream();
       this._closeMobileSidebar();
@@ -591,6 +609,7 @@ var App = {
     var c = await r.json();
     if (requestId !== this._convRequestId || this.convId !== id) return;
     this.msgs = c.messages; this.skill = c.skill || 'prism-research';
+    this._rememberCopilotConversation(id);
     // Cache in IndexedDB for next time
     if (_idb) _idb.putConv(id, c).catch(function(){});
     if (cached) this.renderAll(); // re-render with fresh data
@@ -609,7 +628,11 @@ var App = {
         try { var b = await r.json(); err = b.detail || b.error || err; } catch(e) {}
         alert(err); return;
       }
-      if (this.convId===id) { this.convId=''; this.msgs=[]; this.showWelcome(); }
+      if (this.convId===id) {
+        this.convId=''; this.msgs=[];
+        this._rememberCopilotConversation('');
+        this.showWelcome();
+      }
     } catch(e) {
       console.error('delConv error:', e);
       alert('删除失败：网络异常，请检查网络后重试');

@@ -1436,7 +1436,7 @@ Object.assign(App, {
     }
   },
 
-  send: async function() {
+  send: async function(options) {
     if (this._sendStarting || (Streams[this.convId] && Streams[this.convId].active)) {
       if (this._toast) this._toast(Streams[this.convId] && Streams[this.convId].saveUnconfirmed ? '本轮研究的保存状态尚未确认，请先核对会话记录' : '当前会话仍在生成，请等待完成或先停止');
       return;
@@ -1459,6 +1459,7 @@ Object.assign(App, {
     }
     if (this._workflowsUnavailable) { this._toast('研究方式暂不可用，请刷新后重试'); return; }
     var self = this;
+    var responseMode = (options && options.responseMode) || this._copilotResponseMode;
     var skillForReq = ['prism-research','bottleneck-hunter','serenity','futures-research'].indexOf(this.skill) >= 0 ? this.skill : 'prism-research';
     var requestId;
     try { requestId = this._newAgentRequestId(); }
@@ -1515,7 +1516,10 @@ Object.assign(App, {
       if (attachedImg) reqBody.image_data_url = attachedImg;
       if (self._currentPageContext) {
         var pctx = self._currentPageContext();
-        if (pctx) reqBody.page_context = pctx;
+        if (pctx) {
+          if (responseMode) pctx.response_mode = responseMode;
+          reqBody.page_context = pctx;
+        }
       }
       var resp = await fetch('/api/agent/chat/stream', {
         method: 'POST',

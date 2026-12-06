@@ -810,7 +810,7 @@
   };
 
   /* ── Global Per-User Model Preference, Quota & Spend Dialog (shared by /prism & /futures) ── */
-  var umState = { data: null, saving: false };
+  var umState = { data: null, saving: false, status: '状态待读取' };
 
   function ensureUserModelDialog() {
     var dlg = document.getElementById('userModelDialog');
@@ -914,6 +914,16 @@
   }
 
   window.PrismUserModel = {
+    settingsStatus: function () {
+      if (!umState.data) return umState.status;
+      var data = umState.data;
+      var model = (data.available_models || []).find(function (item) { return item.id === data.effective_model; });
+      var name = model ? (model.name || model.id) : '模型待配置';
+      var quota = data.quota;
+      if (!quota) return name;
+      return name + (quota.unlimited ? ' · 配额无上限' :
+        ' · 今日 ' + quota.daily_calls_used + ' / ' + quota.effective_daily_calls_limit + ' 次');
+    },
     open: async function () {
       setFuturesAccountMenuOpen(false);
       var dlg = ensureUserModelDialog();
@@ -927,12 +937,18 @@
       if (dlg && dlg.open) dlg.close();
     },
     refresh: async function () {
+      umState.status = '正在读取…';
       try {
         var r = await api('/api/user/model-settings');
-        if (!r.ok) return;
+        if (!r.ok) {
+          umState.status = '状态暂不可用';
+          return;
+        }
         umState.data = await r.json();
         renderUserModelBody();
-      } catch (e) {}
+      } catch (e) {
+        umState.status = '状态暂不可用';
+      }
     },
     selectModel: async function (modelId) {
       if (umState.saving) return;

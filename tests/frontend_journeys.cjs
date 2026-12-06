@@ -28,6 +28,72 @@ const tick=()=>new Promise(setImmediate);
 function delayed(app){const queue=[];app.api=(url,options)=>new Promise(resolve=>queue.push({url,options,resolve}));return queue;}
 const bar=close=>({ts:Date.parse('2026-10-21T00:00:00+08:00')/1000,open:close,close,low:close,high:close,volume:1});
 
+async function sharedAgentSettingsSwitchLive() {
+  const local = new Map(), session = new Map();
+  const withStorage = context => {
+    for (const [scope, store] of [[context.localStorage, local], [context.sessionStorage, session]]) {
+      scope.getItem = key => store.get(key) ?? null;
+      scope.setItem = (key, value) => store.set(key, value);
+    }
+  };
+  const {app, ctx, doc} = env(withStorage);
+  const hub = doc.getElementById('copilotSettingsDialog');
+  let click;
+  hub.addEventListener = (type, listener) => { if (type === 'click') click = listener; };
+  app._trackUiEvent = () => {};
+  ctx.PrismUserModel.refresh = async () => {};
+  app._initCopilot();
+  const entry = doc.getElementById('topbarAgentBtn');
+  const label = doc.getElementById('topbarAgentText');
+  const hint = doc.getElementById('copilotLauncherHint');
+  const root = doc.documentElement.dataset;
+  assert.equal(root.agentEntry, 'edge');
+  assert.equal(root.agentHeader, 'unified');
+  assert.equal(label.textContent, '随行 Agent · 已联动行情');
+  app._mode = 'lhb';
+  app._refreshCopilotContextBar();
+  assert.equal(label.textContent, '随行 Agent · 已联动龙虎榜');
+  app._mode = 'market';
+  app._marketWorkspaceTab = 'library';
+  app._refreshCopilotContextBar();
+  assert.equal(label.textContent, '随行 Agent · 已联动指标库');
+  assert.match(hint.textContent, /当前已接入「指标库」/);
+  app.openCopilot('docked', true);
+  assert(entry.classList.contains('is-active'));
+  assert.equal(entry.getAttribute('aria-expanded'), 'true');
+  assert.match(doc.getElementById('msgList').innerHTML, /is-current" data-agent-module="library"/);
+  app.openCopilotSettings();
+  assert(hub.open);
+  const press = dataset => {
+    const button = {dataset};
+    click({currentTarget: hub, target: {closest: () => button}});
+  };
+  for (const variant of ['spotlight', 'edge', 'rail']) {
+    press({entryVariant: variant});
+    assert.equal(root.agentEntry, variant);
+    assert.equal(local.get('prism_agent_entry_variant'), variant);
+  }
+  for (const variant of ['hybrid', 'unified', 'hybrid']) {
+    press({headerVariant: variant});
+    assert.equal(root.agentHeader, variant);
+    assert.equal(local.get('prism_agent_header_variant'), variant);
+  }
+  press({agentSettingsAction: 'follow'});
+  assert.equal(ctx.PrismActionBus.followEnabled, false);
+  assert.equal(doc.getElementById('copilotFollowSwitch').getAttribute('aria-checked'), 'false');
+  press({agentResponse: 'deep'});
+  assert.equal(app._copilotResponseMode, 'deep');
+  assert.equal(local.get('prism-copilot-mode'), 'deep');
+  press({agentSettingsAction: 'preview'});
+  assert.equal(hub.open, false);
+  assert.equal(app._copilotState, 'closed');
+  assert.equal(entry.getAttribute('aria-expanded'), 'false');
+  const restored = env(withStorage);
+  assert.equal(restored.doc.documentElement.dataset.agentEntry, 'rail');
+  assert.equal(restored.doc.documentElement.dataset.agentHeader, 'hybrid');
+  assert.equal(restored.ctx.PrismActionBus.followEnabled, false);
+}
+
 async function actualChartOrder() {
   assert(scripts.indexOf('app.indicator-chart.js')>scripts.indexOf('app.market.js'));
   assert(scripts.indexOf('app.copilot.js')>scripts.indexOf('app.chat.js'));
@@ -277,6 +343,45 @@ async function copilotHistoryClosesAndSyncsTrigger() {
     const pending = close();
     assertOpen(false);
     await pending;
+  }
+}
+
+async function copilotRestoresAccountConversationAcrossWorkbenches() {
+  for (const [openState, linked, expected] of [
+    ['expanded', '', 'from-futures'],
+    ['docked', 'explicit', 'explicit'],
+    ['closed', '', '']
+  ]) {
+    const {app, ctx, doc} = env();
+    const storage = new Map([
+      ['prism_copilot_state', openState],
+      ['prism_active_conv:test-owner', 'from-futures'],
+      ['prism_active_conv:other-owner', 'foreign-conversation']
+    ]);
+    ctx.sessionStorage.getItem = key => storage.get(key) ?? null;
+    ctx.sessionStorage.setItem = (key, value) => storage.set(key, value);
+    ctx.location.search = '?mode=library' + (linked ? '&conv=' + linked : '');
+    doc.documentElement.style.setProperty = () => {};
+    const read = [];
+    app.api = async url => {
+      if (url === '/api/me') return response({user: 'test-owner', features: {indicator_lab: true}});
+      if (!url.startsWith('/api/convs/')) return {ok: false};
+      const id = url.split('/').at(-1);
+      read.push(id);
+      return response({id, skill: 'futures-research', messages: [{role: 'user', content: '继续研究铜'}]});
+    };
+    await app.init();
+    await tick();
+
+    assert.equal(app._copilotState, openState);
+    assert.equal(app._marketWorkspaceTab, 'library');
+    assert.equal(app.convId, expected);
+    assert.deepEqual(read, expected ? [expected] : []);
+    if (expected) {
+      assert.equal(app.msgs[0].content, '继续研究铜');
+      assert.equal(storage.get('prism_active_conv:test-owner'), expected);
+    }
+    assert.equal(storage.get('prism_active_conv:other-owner'), 'foreign-conversation');
   }
 }
 
@@ -668,6 +773,8 @@ async function dualModeGuidedCursorAndChangeManifest() {
   const main = element(), railButton = element(), indicatorCard = element();
   indicatorCard.dataset.indicatorId = 'breakout';
   let now = 10000, nextTimer = 0, scrolled = false;
+  let settingsClick;
+  const settingsMarkup = fs.readFileSync('templates/partials/agent-settings.html', 'utf8');
   indicatorCard.scrollIntoView = () => { scrolled = true; };
 
   function place(node, left, top, width, height) {
@@ -679,6 +786,8 @@ async function dualModeGuidedCursorAndChangeManifest() {
     const stage = document.getElementById('agentCursorStage');
     const cursor = document.getElementById('agentVirtualCursor');
     const toggle = document.getElementById('copilotExecModeToggle');
+    const dialog = document.getElementById('copilotSettingsDialog');
+    dialog.addEventListener = (type, handler) => { if (type === 'click') settingsClick = handler; };
     stage.hidden = true;
     stage.appendChild = node => {
       rippleNodes.add(node);
@@ -687,11 +796,12 @@ async function dualModeGuidedCursorAndChangeManifest() {
     };
     cursor.style.setProperty = (name, value) => { cursor.style[name] = value; };
 
-    for (const [markup, mode] of template.matchAll(/<button\b[^>]*\bdata-exec-mode="(guided|fast)"[^>]*>/g)) {
+    for (const [, mode] of settingsMarkup.matchAll(/<button\b[^>]*\bdata-exec-mode="(guided|fast)"[^>]*>/g)) {
       const button = element();
-      const onclick = markup.match(/onclick="([^"]+)"/)[1];
       button.dataset.execMode = mode;
-      button.onclick = vm.runInContext(`(function () { ${onclick}; })`, context);
+      button.setAttribute('data-exec-mode', mode);
+      button.closest = selector => selector === 'button' ? button : null;
+      button.onclick = () => settingsClick({target: button, currentTarget: dialog});
       modeButtons[mode] = button;
     }
     toggle.querySelectorAll = () => Object.values(modeButtons);
@@ -730,6 +840,7 @@ async function dualModeGuidedCursorAndChangeManifest() {
     assert(predicate(), `Did not reach ${description}`);
   }
 
+  ctx.PrismAgentSettings.configure({});
   const actionBus = ctx.PrismActionBus;
   const stage = doc.getElementById('agentCursorStage');
   const cursor = doc.getElementById('agentVirtualCursor');
@@ -873,4 +984,4 @@ async function dualModeGuidedCursorAndChangeManifest() {
   assert.deepEqual(effects, []);
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

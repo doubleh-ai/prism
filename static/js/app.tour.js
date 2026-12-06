@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"可请 Agent 创建指标、扫描候选股或打开个股 K 线。桌面用「慢速演示」观看虚拟鼠标逐步操作，或用「极速直达」直接完成后查看回复末尾的修改清单。手机可从操作回执打开现场。"},
+      {sel:"#topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"顶栏随时可以唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。打开 Agent 的设置按钮可试用入口与顶栏方案，选择慢速演示或极速直达。手机可从操作回执打开现场。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},
@@ -29,20 +29,20 @@ Object.assign(App, {
     indicators: [
       {sel:"#indicatorInput",title:"生成量化指标",text:"输入中文条件或通达信、同花顺公式，也可让随行 Agent 代为编译并保存指标。"},
       {sel:".library-presets",title:"实战量价口诀模板",text:"一键套用严选启动、启动信号、行情加速或虚涨诱多等常用量价口诀，快速生成基准指标。"},
-      {sel:"#indicatorList",title:"已保存指标库",text:"集中管理内置与自定义指标，点击任意条目即可在右侧打开参数面板修改阈值并保存。"},
-      {sel:"#indicatorPreview",title:"参数调优与单股/全市场联动",text:"实时调整周期、阈值与绘线样式，保存后可直接用于个股 K 线回测或全市场条件选股叠加。"},
+      {sel:"#indicatorList",title:"已保存指标库",text:"集中管理内置与自定义指标，点击任意条目即可打开参数面板修改阈值并保存。"},
+      {sel:".indicator-editor",title:"参数调优与单股/全市场联动",text:"实时调整周期、阈值与绘线样式，保存后可直接用于个股 K 线回测或全市场条件选股叠加。"},
     ],
     radar: [
       {sel:"#radarTopbarPill",title:"顶栏实时风向哨兵",text:"无论在哪个模块看盘，一旦出现 T0 顶层重磅或 T1 产业强催化，顶栏胶囊会第一时间变色提醒。"},
       {sel:"#radarSidebarInner",title:"重要性分级与全球一手源筛选",text:"按 T0 顶层重磅、T1 强催化、GLOBAL 全球一手源或命中自选池一键过滤噪音。"},
       {sel:".radar-warroom__top",title:"24h 外盘资金锚与全球作战简报",text:"顶部实时展示离岸人民币、沪深300、恒科、纳指及 24h WTI油/布油/美黄金/伦铜涨跌（点击直跳外盘详情），每个交易日自动汇总早/午/晚作战简报。"},
-      {sel:"#copilotLauncher",title:"一键交由私人 Agent 推演",text:"在任意事件剧本底部点击「交给随行 Agent 结合画像推演」，即可结合你当前的真实仓位给出应对纪律。"},
+      {sel:"#topbarAgentBtn",title:"一键交由随行 Agent 推演",text:"在事件剧本底部点击「交给随行 Agent 结合画像推演」，可结合当前真实仓位整理应对纪律。切换到行情或期货后可继续查看同一会话。"},
     ],
     intel: [
       {sel:".intel-composer-card",title:"零门槛粘贴与微信自动去噪",text:"直接粘贴群聊策略或调研线索（自动剥离微信转发人昵称与时间戳），系统自动拆解空仓/底仓/重仓应对分支并核验当前盘口冷热。"},
       {sel:"#intelWechatBtn",title:"微信原生转发与手机快捷指令秒传",text:"点击配置企业微信「微信插件」转发或复制专属 Webhook 绑定手机轻点背面快捷指令：默认按「圈内共享·匿名」入库，开头带 #私 自动存为仅自己可见。"},
       {sel:"#intelFilterTabs",title:"保鲜期自动淘汰与行情对账",text:"每条情报均带智能保鲜期，过期自动归档不污染 Agent 判断；随时可点击卡片上的「按最新行情对账」检验历史准度。"},
-      {sel:"#copilotLauncher",title:"结合本人底牌对号入座",text:"点击任意情报卡片上的「结合我的仓位底牌推演」，私人 Agent 会按你保密的真实仓位成数直接给出贴身建议。"},
+      {sel:"#topbarAgentBtn",title:"结合私人仓位推演",text:"点击情报卡片上的「结合我的仓位底牌推演」，可请随行 Agent 按真实仓位分析。仓位和研究偏好可在 Agent 设置中配置。"},
     ],
     reports: [
       {sel:".icon-rail-btn[data-workbench-view='reports']",title:"研报归档",text:"在 Agent 回答上点击「收藏研报」，即可在这里回看。符合归档条件的深度回答会在正文下方提示。"},

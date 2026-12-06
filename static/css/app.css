@@ -1535,12 +1535,13 @@ html.dark .quote-chip--down .quote-chip__pct,html.dark .market-qv-chg--down,html
 .indicator-card-actions button:hover{border-color:var(--accent-dim);color:var(--accent)}
 .indicator-card-actions button.danger{margin-left:auto;width:28px;padding:0;font-size:15px;color:var(--text3)}
 .indicator-card-actions button.danger:hover{color:#ef4444;border-color:rgba(239,68,68,.3)}
-.indicator-editor{position:sticky;top:0;border:1px solid var(--border);background:var(--bg2);border-radius:var(--r);padding:12px;max-height:calc(100vh - 190px);overflow-y:auto}
+.indicator-editor{position:sticky;top:0;border:1px solid var(--border);background:var(--bg2);border-radius:var(--r);padding:16px;max-height:calc(100vh - 190px);overflow-y:auto}
 .indicator-editor-empty{min-height:220px;display:flex;align-items:center;justify-content:center;text-align:center;font-size:11px;color:var(--text3);padding:20px}
+.indicator-editor .indicator-preview{margin-bottom:0}
 .indicator-editor .mi-prev{background:transparent;color:var(--text2);padding:0}
 .indicator-editor .mi-prev-hd b{color:var(--text)}
 .indicator-editor .mi-prev-desc,.indicator-editor .mi-plan-grid span,.indicator-editor .mi-visual-grid span{color:var(--text3)}
-.indicator-editor .mi-param{border-color:var(--border);background:var(--bg)}
+.indicator-editor .mi-param{border-color:var(--border);background:var(--bg);padding:10px 12px}
 .indicator-editor .mi-param-top{color:var(--text2)}
 .indicator-editor .mi-plan-grid input,.indicator-editor .mi-plan-grid select,.indicator-editor .mi-visual-grid input,.indicator-editor .mi-visual-grid select,.indicator-editor .mi-param-row input[type=number]{border-color:var(--border);background:var(--bg);color:var(--text)}
 .indicator-editor select option{background:#fff;color:#111}
