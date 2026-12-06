@@ -19,6 +19,7 @@ from server import (
     futures_spot_history,
     futures_workspace,
     internal_tokens,
+    market_breadth,
     market_thermometer,
     mcp_provider,
     release,
@@ -31,6 +32,7 @@ from server.market.chain import ProviderChain
 from server.market.clock import MARKET_TZ, market_timestamp
 from server.market.models import Fundamentals, KLine
 from server.market.provider import NoProviderAvailable, ProviderUnavailable
+from server.market.series_store import latest_settled_weekday, market_now
 from server.market.tencent_provider import TencentProvider
 from server.private_agent import init_private_agent_db
 
@@ -43,6 +45,10 @@ TOOL_NAMES = {
     "ashare_observations",
     "ashare_quotes",
     "ashare_kline",
+    "ashare_kline_batch",
+    "market_breadth_sentiment",
+    "margin_and_capital_flows",
+    "futures_term_structure",
     "ashare_fundamentals",
     "ashare_calendar",
     "etf_share_flows",
@@ -122,7 +128,11 @@ def market_fixtures(monkeypatch):
         assert include_basis
         return universe
 
+    async def breadth_summary():
+        return market_breadth.summarize_breadth(None)
+
     monkeypatch.setattr(market_thermometer, "_CACHE", {})
+    monkeypatch.setattr(market_breadth, "fetch_breadth_summary", breadth_summary)
     monkeypatch.setattr(market_thermometer, "_fetch_quotes", quotes)
     monkeypatch.setattr(market_thermometer.futures_workspace, "universe", futures_universe)
     monkeypatch.setattr(
@@ -162,7 +172,7 @@ async def rpc_request(client, headers, method, params=None, request_id=1):
 
 def assert_read_only_tools(tools):
     assert {tool["name"] for tool in tools} == TOOL_NAMES
-    assert len(tools) == len(TOOL_NAMES)
+    assert len(tools) == len(TOOL_NAMES) == 22
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True
         assert tool["annotations"]["destructiveHint"] is False
@@ -323,6 +333,114 @@ async def test_kline_without_providers_is_explicitly_unavailable(client, mcp_hea
     data = await call_tool(client, mcp_headers, "ashare_kline", {"symbol": "600519"})
     assert data["status"] == "unavailable"
     assert data["data_as_of"] is None and data["bars"] == []
+
+
+@pytest.mark.parametrize("adjustment", ["qfq", "hfq"])
+async def test_index_adjustment_fallback_for_single_and_batch(client, mcp_headers, monkeypatch, adjustment):
+    calls = []
+    last = latest_settled_weekday(market_now())
+    dates = [
+        last - timedelta(days=i) for i in reversed(range(10)) if (last - timedelta(days=i)).weekday() < 5
+    ]
+
+    async def upstream(ticker, **kwargs):
+        calls.append((ticker, kwargs["adjustment"]))
+        if ticker == "600000":
+            raise ProviderUnavailable("fixture missing")
+        return [
+            KLine(
+                timestamp=market_timestamp(day.isoformat()),
+                open=10,
+                high=10,
+                low=10,
+                close=10,
+                volume=100,
+                adjustment=kwargs["adjustment"],
+            )
+            for day in dates
+        ][-kwargs["limit"] :]
+
+    chain = ProviderChain([SimpleNamespace(name="fixture", get_kline=upstream)], MarketCache())
+    monkeypatch.setattr(factory, "_chain", chain)
+    indexes = ["sh000300", "sh000001", "sz399006"]
+    for symbol in indexes:
+        item = await call_tool(
+            client,
+            mcp_headers,
+            "ashare_kline",
+            {"symbol": symbol.upper(), "adjustment": adjustment, "limit": 5},
+        )
+        assert item["symbol"] == symbol
+        assert item["adjustment"] == adjustment and item["effective_adjustment"] == "none"
+        assert len(item["bars"]) == 5 and item["cache_hit"] is False
+
+    result = await call_tool(
+        client,
+        mcp_headers,
+        "ashare_kline_batch",
+        {
+            "symbols": [*indexes, "600519", "600000"],
+            "limit": 5,
+            "adjustment": adjustment,
+        },
+    )
+    assert result["symbol_count"] == 5
+    assert result["cache_hit_count"] == 3
+    assert result["unavailable_symbols"] == ["600000"]
+    assert result["status"] == "partial"
+    assert [row["effective_adjustment"] for row in result["items"]] == ["none"] * 3 + [adjustment] * 2
+    assert [row["cache_hit"] for row in result["items"]] == [True] * 3 + [False] * 2
+    assert calls[:3] == [(symbol, "none") for symbol in indexes]
+    assert [symbol for symbol, _ in calls].count("sh000300") == 1
+
+    warm = await call_tool(
+        client, mcp_headers, "ashare_kline_batch", {"symbols": indexes, "limit": 5, "adjustment": adjustment}
+    )
+    assert warm["cache_hit_count"] == 3
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    telemetry = {row["name"]: row for row in probe["tools"]}
+    assert telemetry["ashare_kline_batch"]["status"] == "cache_hit"
+    assert telemetry["ashare_kline_batch"]["calls"] == 2
+
+
+async def test_largest_batch_has_at_most_eight_pending_reads(client, mcp_headers, monkeypatch):
+    from server.market import kline_reads
+
+    current = maximum = 0
+
+    async def unavailable(symbol, period, limit, adjustment):
+        nonlocal current, maximum
+        current += 1
+        maximum = max(current, maximum)
+        await asyncio.sleep(0)
+        current -= 1
+        return {"symbol": symbol, "status": "unavailable", "cache_hit": False, "provenance": {"stale": False}}
+
+    symbols = [str(600000 + index) for index in range(30)]
+    monkeypatch.setattr(kline_reads, "ashare_kline", unavailable)
+    result = await call_tool(client, mcp_headers, "ashare_kline_batch", {"symbols": symbols})
+    assert result["unavailable_symbols"] == symbols
+    assert result["status"] == "unavailable"
+    assert maximum == 8
+
+
+async def test_kline_batch_retains_ready_items_when_one_read_times_out(client, mcp_headers, monkeypatch):
+    from server.market import kline_reads
+
+    async def read(symbol, period, limit, adjustment):
+        if symbol == "sh000300":
+            await asyncio.Event().wait()
+        return {"symbol": symbol, "status": "available", "cache_hit": True, "provenance": {"stale": False}}
+
+    monkeypatch.setattr(kline_reads, "_BATCH_SECONDS", 0.01)
+    monkeypatch.setattr(kline_reads, "ashare_kline", read)
+    batch = await call_tool(
+        client, mcp_headers, "ashare_kline_batch", {"symbols": ["sh000300", "600519"], "adjustment": "hfq"}
+    )
+    assert batch["status"] == "partial" and batch["cache_hit_count"] == 1
+    assert batch["unavailable_symbols"] == ["sh000300"]
+    assert batch["items"][0]["error_code"] == "source_timeout"
+    assert batch["items"][0]["effective_adjustment"] == "none"
 
 
 async def test_fundamentals_preserve_order_nulls_and_partial_availability(client, mcp_headers, monkeypatch):
@@ -844,6 +962,16 @@ async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_heade
         ("ashare_kline", {"symbol": "600519", "period": "60m"}),
         ("ashare_kline", {"symbol": "600519", "limit": 501}),
         ("ashare_kline", {"symbol": "600519", "adjustment": "adjusted"}),
+        ("ashare_kline_batch", {"symbols": []}),
+        ("ashare_kline_batch", {"symbols": ["600519"] * 31}),
+        ("ashare_kline_batch", {"symbols": ["600519"], "limit": 4}),
+        ("ashare_kline_batch", {"symbols": ["600519"], "period": "1d"}),
+        ("market_breadth_sentiment", {"include_sectors": "true"}),
+        ("margin_and_capital_flows", {"symbols": []}),
+        ("margin_and_capital_flows", {"symbols": ["600519"] * 31}),
+        ("margin_and_capital_flows", {"days": 61}),
+        ("futures_term_structure", {"symbols": []}),
+        ("futures_term_structure", {"symbols": ["AU"] * 21}),
         ("ashare_fundamentals", {"symbols": []}),
         ("ashare_fundamentals", {"symbols": ["600519"] * 21}),
         ("futures_wind_vane", {"limit": "5"}),
@@ -949,3 +1077,25 @@ async def test_stdio_read_token_routes_to_actual_standalone_endpoints(client, mc
     assert circle["result"]["isError"] is False
     assert len(circle["result"]["structuredContent"]["data"]) == 25
     assert len(circle["result"]["content"][0]["text"].encode()) > capabilities_mcp.MAX_RESPONSE
+
+
+def test_stdio_large_kline_batch_uses_bounded_standalone_budget(monkeypatch):
+    bars = [
+        {"timestamp": index, "provenance": {"source_url": "https://finance.sina.com.cn/" + "x" * 160}}
+        for index in range(500)
+    ]
+    items = [{"symbol": str(600000 + index), "bars": bars} for index in range(30)]
+    payload = json.dumps({"ok": True, "data": {"items": items}}).encode()
+    assert (
+        capabilities_mcp.MAX_MCP_READ_RESPONSE < len(payload) < capabilities_mcp.MAX_MCP_KLINE_BATCH_RESPONSE
+    )
+
+    def open_request(request, timeout):
+        return io.BytesIO(payload)
+
+    monkeypatch.setattr(capabilities_mcp, "build_opener", lambda *_: SimpleNamespace(open=open_request))
+    bridge = capabilities_mcp.Bridge("http://127.0.0.1:8088", TOKEN, capabilities_mcp.MCP_READ_PREFIX)
+    result = bridge.request("call", {"name": "ashare_kline_batch"})
+    assert result["data"]["items"] == items
+    with pytest.raises(capabilities_mcp.BridgeUnavailable):
+        bridge.request("call", {"name": "ashare_kline"})

@@ -1,12 +1,13 @@
 """Shared input contracts for the read-only A-share sensors."""
 
 from datetime import date, datetime, timedelta
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, model_validator
 
 from ..request_validation import ClosedModel
 from .clock import MARKET_TZ
+from .models import PriceAdjustment
 
 
 def ashare_code(symbol: str) -> str:
@@ -23,6 +24,36 @@ def calendar_date(value: str) -> str:
 AShareCode = Annotated[str, Field(pattern=r"^[0-9]{6}$"), AfterValidator(ashare_code)]
 CalendarDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), AfterValidator(calendar_date)]
 AShareSymbols = Annotated[list[AShareCode], Field(min_length=1, max_length=30)]
+
+
+def _quote_code(symbol: str) -> str:
+    from .series_store import is_index_symbol
+
+    lowered = symbol.lower()
+    return lowered if is_index_symbol(lowered) else ashare_code(lowered)
+
+
+QuoteCode = Annotated[str, Field(pattern=r"^(?:[sS][hHzZ]|[bB][jJ])?[0-9]{6}$"), AfterValidator(_quote_code)]
+
+
+class KlineBatchArgs(ClosedModel):
+    symbols: list[QuoteCode] = Field(min_length=1, max_length=30)
+    period: Literal["daily", "weekly", "monthly"] = "daily"
+    limit: int = Field(default=250, ge=5, le=500)
+    adjustment: PriceAdjustment = "none"
+
+
+class BreadthSentimentArgs(ClosedModel):
+    include_sectors: bool = True
+
+
+class MarginCapitalFlowsArgs(ClosedModel):
+    symbols: AShareSymbols | None = None
+    days: int = Field(default=20, ge=5, le=60)
+
+
+class AShareObservationArgs(ClosedModel):
+    symbols: AShareSymbols
 
 
 class SensorDateRange(ClosedModel):

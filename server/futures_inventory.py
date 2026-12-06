@@ -108,6 +108,7 @@ SHFE_UNIT_CODES = {"1": "千克", "2": "吨", "3": "桶"}
 CZCE_SEGMENTS = {
     "MA": "MA",
     "CF": "CF",
+    "CY": "CY",
     "SR": "SR",
     "FG": "FG",
     "TA": "PTA",
@@ -168,7 +169,7 @@ UNCOVERED_REASONS = {
         "该品种仓库仓单分项映射尚未接入核验",
     ),
     **dict.fromkeys(
-        ("CY", "PX", "PR", "SF", "SM", "RS"),
+        ("PX", "PR", "SF", "SM", "RS"),
         "该品种郑商所仓单分项映射尚未接入核验",
     ),
     "IH": "中国金融期货交易所股指期货不设交易所仓单库存",

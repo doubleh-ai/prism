@@ -335,6 +335,12 @@ def test_catalogue_requires_no_lease_and_matches_real_definition_schema(native, 
     catalogue = T.native_catalog()
     assert type(catalogue) is list
     assert {row["id"] for row in catalogue} == {row["name"] for row in expected}
+    assert {
+        "ashare_kline_batch",
+        "market_breadth_sentiment",
+        "margin_and_capital_flows",
+        "futures_term_structure",
+    } <= {row["id"] for row in catalogue if row["read_only"]}
     assert {r["id"]: r["input_schema"] for r in catalogue} == {r["name"]: r["input_schema"] for r in expected}
     assert all(
         {"label", "description", "source_kind", "read_only", "target_view"} <= set(row) for row in catalogue
@@ -533,6 +539,60 @@ async def test_unavailable_inventory_is_reported_without_a_snapshot(native, monk
     assert "data_snapshot" not in result
     stored = read_research_run(native.context["username"], native.context["run_id"])
     assert stored["documents"] == []
+
+
+async def test_native_ashare_observations_dispatches_one_full_batch_and_preserves_provenance(
+    native, monkeypatch
+):
+    from server import market_thermometer
+    from server.source_urls import HIDDEN_SOURCE_URL
+
+    symbols = ["510300", "000001", "600519", *[str(600000 + offset) for offset in range(27)]]
+    first = {
+        "symbol": symbols[0],
+        "status": "available",
+        "source_url": "https://qt.gtimg.cn/q=sh510300",
+        "kline_source_url": "http://127.0.0.1/quote-history",
+        "data_as_of": "2026-11-20T14:30:00+08:00",
+        "price": 4.05,
+        "change_pct": 2.01,
+        "turnover_yi": 3.24,
+        "ma20": 3.96,
+        "ma20_dist_pct": 2.273,
+        "vol_ratio_5d": 1.41,
+        "drawdown_20d_pct": 0.15,
+    }
+    stale = {
+        "symbol": symbols[1],
+        "status": "stale",
+        "source_url": "https://qt.gtimg.cn/q=sz000001",
+        "data_as_of": "2026-11-18T15:00:00+08:00",
+        "price": 12.38,
+    }
+    missing = [
+        {"symbol": symbol, "status": "unavailable", "price": None, "ma20": None} for symbol in symbols[2:]
+    ]
+    fetch = AsyncMock(return_value=[first, stale, *missing])
+    monkeypatch.setattr(market_thermometer, "fetch_symbol_observations", fetch)
+
+    tool = next(item for item in native.tools.definitions() if item["name"] == "ashare_observations")
+    schema = tool["input_schema"]
+    assert schema["properties"]["symbols"]["minItems"] == 1
+    assert schema["properties"]["symbols"]["maxItems"] == 30
+    rejected = await native.tools.execute("ashare_observations", {"symbols": []}, "invalid-stock-batch")
+    assert rejected["error"]["code"] == "invalid_arguments"
+    fetch.assert_not_awaited()
+
+    result = await native.tools.execute("ashare_observations", {"symbols": symbols}, "stock-batch")
+    fetch.assert_awaited_once_with(symbols)
+    assert result["ok"] and result["source_kind"] == "platform_market"
+    assert result["evidence_status"] == "platform_result_not_external_verification"
+    assert result["call"]["target"] == {"view": "market"}
+    assert result["call"]["result_summary"] == "已批量读取 30 个标的的实时量价与均线强弱"
+    assert result["data"] == {
+        "symbol_count": 30,
+        "items": [{**first, "kline_source_url": HIDDEN_SOURCE_URL}, stale, *missing],
+    }
 
 
 async def test_platform_dispatch_is_durable_idempotent_and_not_external_evidence(native):

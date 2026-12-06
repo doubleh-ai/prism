@@ -189,6 +189,8 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("market", action, "ticker", tickers)
     if path == "/api/market/etf-flows":
         return ActivityEventSpec("market", "etf_flows")
+    if path == "/api/market/thermometer":
+        return ActivityEventSpec("market", "thermometer")
     if path == "/api/data-providers":
         return ActivityEventSpec("market", "provider_health")
 

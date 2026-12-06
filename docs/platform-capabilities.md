@@ -15,6 +15,19 @@ Native tools can read market data, indicators, industry context, owned reports, 
 
 Astock remains a third-party Python engine outside the owned research runtime; only its owned saved history is available. The retired Vibe feature has been removed from the application, including its routes, frontend assets and write paths; its historical rows are retained but no longer read.
 
+## Quantitative market reads
+
+| Read-only tool | When to use it |
+|---|---|
+| `ashare_kline_batch` | Compare OHLCV for up to 30 stocks, ETFs or indexes. Fields identify the requested and effective adjustment, data date, provenance, and cache status. Native may shorten each series for the model context. |
+| `market_breadth_sentiment` | Read market participation, ordinary limit-up and limit-down statistics, failed limit-up rate, relative turnover, and sentiment derived from documented weights. The Panorama thermometer displays the summary. |
+| `margin_and_capital_flows` | Compare Shanghai and Shenzhen financing balances and per-security financing behavior. The daily buy-share denominator is same-day turnover. A dated exchange list establishes non-eligibility. |
+| `futures_term_structure` | Compare near and deferred contract prices using exchange settlements or a same-session Sina quote fallback. Assess warehouse receipt coverage against dominant-contract open interest when dates and units can be aligned. |
+
+These tools also appear in the 22-tool [standalone MCP catalog](API.md#standalone-read-only-mcp).
+The MCP batch returns the requested series windows. Both interfaces retain observation dates,
+the source where available, and explicit missing or stale data.
+
 ## Execution contract
 
 Each tool has a closed input schema, explicit read/write semantics and real account, conversation and Native parent-run authorization. Model arguments cannot select another user or provide arbitrary Shell, SQL, filesystem paths, administrator or deployment commands. Runtime budgets, per-run call identifiers and parameter-conflict checks bound execution. New platform entries do not automatically become Agent tools.

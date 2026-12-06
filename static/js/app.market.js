@@ -129,6 +129,9 @@ Object.assign(App, {
   _showMarketEmpty: function() {
     var inner = document.getElementById('marketPanelInner');
     if (!inner || this._currentTicker) return;
+    var thermometerHtml = '<section id="marketThermometer" class="market-thermometer" aria-labelledby="marketThermometerTitle">' +
+      '<h3 id="marketThermometerTitle">市场情绪温度计</h3>' +
+      '<div class="market-thermometer__body" aria-live="polite"><p class="market-sensor-note">市场广度同步中…</p></div></section>';
     var flowsHtml = '<section id="marketEtfFlowsBox" class="market-etf-flows" aria-labelledby="marketEtfFlowsTitle">' +
       '<h3 id="marketEtfFlowsTitle">核心 ETF <span tabindex="0" data-prism-tip-term="份额净申赎">份额申赎流向</span> · <span tabindex="0">聪明钱底背离</span>观测</h3>' +
       '<div class="market-etf-flows__body" aria-live="polite"><p class="market-sensor-note">份额披露同步中…</p></div></section>';
@@ -153,8 +156,9 @@ Object.assign(App, {
                 return '<button type="button" class="qa-chip" onclick="App._selectStock(\'' + s[0] + '\',\'' + s[1] + '\')">' + s[1] + ' <small style="opacity:.65;font-family:var(--mono);">' + s[0] + '</small></button>';
               }).join('') +
             '</div>' +
-          '</div>' + flowsHtml +
+          '</div>' + thermometerHtml + flowsHtml +
         '</div>';
+      this._loadMarketThermometer(inner.querySelector('#marketThermometer'));
       this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
       return;
     }
@@ -179,8 +183,9 @@ Object.assign(App, {
             '<a href="/futures" class="market-futures-jump">期货全品种极值 ↗</a>' +
           '</div>' +
         '</div>' +
-        watchHtml + flowsHtml +
+        watchHtml + thermometerHtml + flowsHtml +
       '</div>';
+    this._loadMarketThermometer(inner.querySelector('#marketThermometer'));
     this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
   },
 
@@ -203,6 +208,46 @@ Object.assign(App, {
     var url = publicSourceUrl(row.source_url);
     var label = esc(row.source || '公开来源');
     return url ? '<a href="' + escAttr(url) + '" target="_blank" rel="noopener noreferrer">' + label + '</a>' : esc(row.source);
+  },
+
+  _loadMarketThermometer: async function(box) {
+    var body = box && box.querySelector('.market-thermometer__body');
+    if (!body) return;
+    var owner = this.user;
+    var read = this._marketThermometerRead;
+    if (!read || read.owner !== owner || Date.now() >= read.expires) {
+      read = {
+        owner: owner,
+        expires: Date.now() + 120000,
+        result: this._readMarketSensor('/api/market/thermometer?bg=1')
+      };
+      this._marketThermometerRead = read;
+    }
+    var data = await read.result;
+    if (box.isConnected === false || this._currentTicker || this.user !== owner) return;
+    var breadth = data && data.breadth_summary;
+    if (!breadth || ![breadth.advancers, breadth.decliners, breadth.limit_up_count, breadth.limit_down_count,
+      breadth.broken_limit_rate_pct, breadth.sentiment_score].some(Number.isFinite)) {
+      body.innerHTML = '<p class="market-sensor-note">市场广度暂不可用</p>';
+      return;
+    }
+    var count = function(value) { return Number.isInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'; };
+    var score = Number.isFinite(breadth.sentiment_score) ? breadth.sentiment_score + ' 分' : '—';
+    var pills = [
+      ['涨跌家数', '涨跌家数比', '涨 ' + count(breadth.advancers) + ' / 跌 ' + count(breadth.decliners)],
+      ['涨跌停', '涨跌停', '涨 ' + count(breadth.limit_up_count) + ' / 跌 ' + count(breadth.limit_down_count)],
+      ['炸板率', '炸板率', Number.isFinite(breadth.broken_limit_rate_pct) ? breadth.broken_limit_rate_pct.toFixed(1) + '%' : '—'],
+      ['情绪温度', '情绪温度', score + (breadth.sentiment_regime ? ' · ' + esc(breadth.sentiment_regime) : '')]
+    ];
+    var observed = typeof breadth.data_as_of === 'string' ? breadth.data_as_of.slice(0, 16).replace('T', ' ') : '';
+    var note = breadth.status === 'stale' ? '行情已延迟' : breadth.status === 'partial' ? '部分指标暂缺' : '';
+    body.innerHTML = '<dl class="market-thermometer__pills">' + pills.map(function(pill) {
+      return '<div><dt tabindex="0" data-prism-tip-term="' + escAttr(pill[1]) + '">' + esc(pill[0]) +
+        '</dt><dd>' + pill[2] + '</dd></div>';
+    }).join('') + '</dl>' + (observed || note ? '<p class="market-sensor-note">' + esc(
+      [observed && observed + '（上海时间）', note].filter(Boolean).join(' · ')
+    ) + '</p>' : '');
+    this._scanMarketGlossary(box);
   },
 
   _loadMarketEtfFlows: async function(box) {

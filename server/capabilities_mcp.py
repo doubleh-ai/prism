@@ -21,6 +21,7 @@ VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18"}
 MAX_MESSAGE = 65536
 MAX_RESPONSE = 262144
 MAX_MCP_READ_RESPONSE = 2 * 1024 * 1024
+MAX_MCP_KLINE_BATCH_RESPONSE = 16 * 1024 * 1024
 CAPABILITY_PREFIX = "/api/internal/capabilities/"
 MCP_READ_PREFIX = "/api/internal/mcp/"
 
@@ -84,10 +85,17 @@ class Bridge:
             },
             method="POST" if operation == "call" else "GET",
         )
+        response_limit = self._max_response
+        if (
+            self._endpoint_prefix == MCP_READ_PREFIX
+            and payload
+            and payload.get("name") == "ashare_kline_batch"
+        ):
+            response_limit = MAX_MCP_KLINE_BATCH_RESPONSE
         try:
             with self._opener.open(request, timeout=65) as response:
-                raw = response.read(self._max_response + 1)
-            if len(raw) > self._max_response:
+                raw = response.read(response_limit + 1)
+            if len(raw) > response_limit:
                 raise BridgeUnavailable("平台结果过大，请打开对应页面查看")
             value = json.loads(raw)
             if not isinstance(value, dict):

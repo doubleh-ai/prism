@@ -13,7 +13,7 @@ config/claude-settings.json
 __pycache__/
 *.pyc
 *.pyo
-.venv/
+.venv
 
 # IDE
 .vscode/

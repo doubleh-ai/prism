@@ -61,7 +61,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
         ),
         "sections": [
             f"全域速查：在行情或期货工作区点击顶栏『速查 /』，或按 /、⌘P（Ctrl+P），可直达 A 股、自选、{DOMESTIC_FUTURES_COUNT} 个国内期货品种、{GLOBAL_FUTURES_COUNT} 个全球外盘基准及工作区。",
-            "1. 行情工作区 (/prism?mode=market)：A 股实时盘口、多周期 K 线、量价体检和产业链传导。市场全景展示 ETF 份额与净申赎，个股详情提供防雷日历与五年估值和股息率分位。",
+            "1. 行情工作区 (/prism?mode=market)：A 股实时盘口、多周期 K 线、量价体检和产业链传导。市场全景展示涨跌家数、涨跌停、炸板率、情绪温度及 ETF 份额申赎，个股详情提供防雷日历与五年估值和股息率分位。",
             "2. 盘后龙虎榜 (/prism?mode=lhb)：每日收盘汇总沪深北交易所公开龙虎榜与上期/上期能源/郑商所期货主力持仓龙虎榜，提炼机构专用席位净买入榜、知名游资动向、拉萨散户集中营风险预警及个股买五/卖五席位拆解。",
             f"3. 期货研究 (/futures)：覆盖国内六大交易所 {DOMESTIC_FUTURES_COUNT} 个活跃品种与 {GLOBAL_FUTURES_COUNT} 个全球外盘基准（共 {TOTAL_FUTURES_COUNT} 品种）。可查看内外盘比价、期现基差、仓单、技术指标、会员席位及细分产业链画布上的龙头和中盘弹性联动标的。",
             "4. 风向雷达 (/prism?mode=radar)：7×24h 宏观/政策/大宗催化三级分级（T0核弹/T1强催化/T2快讯）、24h跨市场资金锚（含WTI油/布油/美黄金/伦铜）、Gemini 全球联网早午晚作战简报、新风向右下角淡入提醒及 T0 浏览器桌面通知。",
@@ -186,6 +186,9 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "期现对齐",
             "supply_chain_bridge",
             "futures_spot_history",
+            "futures_term_structure",
+            "展期收益率",
+            "近强远弱贴水",
         ],
         "summary": (
             f"全覆盖国内六大期货交易所全部 {DOMESTIC_FUTURES_COUNT} 个活跃交易品种（上期所19、上期能源5、大商所23、郑商所20、广期所5、中金所8）"
@@ -197,6 +200,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "3. 五大技术指标矩阵与前 20 会员持仓对决：『技术面』卡直接输出均线系统(MA5/10/20/60)、MACD(12,26,9)、KDJ(9,3,3)、BOLL布林通道(20,2)与RSI(14)/ATR波幅风控五维信号与中文实战解读；『交易所会员排名』全面覆盖上期所、上期能源及郑商所前 20 名多空持仓力量对比条与买五/卖五主力期货席位增减明细。",
             "4. 买卖方基本面研究与近 30 日机构观点演化：内置买方 vs 卖方主流观点对比卡（支持 AI 深度提炼分歧）与近 30 日公开期货研报演化轨迹。",
             "5. 细分产业链画布：跟踪集运物流、芳烃聚酯、纯碱玻璃、林浆纸和生猪禽蛋等链条。链上 A 股包括龙头与中盘弹性标的，从期货详情点击标的进入个股研究。调用 supply_chain_bridge 可按品种或链条核查映射；futures_spot_history 可核对同日同单位的期现基差及缺失披露日。",
+            "6. 期限结构：随行 Agent 可调用 futures_term_structure 查询多个品种的近月、主力、远月合约价格、价差和年化展期收益率。交易所结算日报受限或未覆盖时可使用新浪同日合约行情。仓单按品种换算，新浪曲线采用较早仓单时会标明两个日期。",
         ],
     },
     "radar_intel": {
@@ -269,6 +273,14 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "估值分位",
             "股息率",
             "ashare_calendar",
+            "ashare_observations",
+            "ashare_kline_batch",
+            "market_breadth_sentiment",
+            "margin_and_capital_flows",
+            "炸板率",
+            "涨跌家数比",
+            "融资买入占成交比",
+            "杠杆拥挤预警",
             "etf_share_flows",
             "equity_valuation_percentiles",
         ],
@@ -280,6 +292,9 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "4. 单股指标回测船坞：在个股右侧切换『量化体检与回测』，可一键回测均线/MACD或自定义口诀在该股历史上的触发次数、5日/10日/20日胜率与盈亏比。",
             "5. 防雷日历与五年估值：在个股核心估值区核对 PE、PB 与股息率分位，向下查看财报预约及改期、限售解禁和分红除权。Agent 可用 ashare_calendar 和 equity_valuation_percentiles 指定 as_of，只读该日已披露数据；亏损 PE、ETF 成分估值缺失与样本不足均会注明。",
             "6. ETF 份额申赎：市场全景列出最新净申赎、单位净值及披露滞后。价格回落、成交量未明显放大且份额持续净申购时标记底背离。Agent 可用 etf_share_flows 核查逐日份额、净值和信号。",
+            "7. 多股强弱对比：Agent 可用 ashare_observations 一次读取最多 30 个 A 股或 ETF 代码的现价、涨跌幅、成交额、MA20 乖离率、5 日量比及近 20 日高点回撤，并核对来源、行情时点和缺数状态。",
+            "8. 批量 K 线：Agent 可用 ashare_kline_batch 查询最多 30 个 A 股、ETF 和指数的日、周、月 K 线。指数请求前复权或后复权时返回不复权行情，实际口径见 effective_adjustment。已收盘日线跨重启复用，首次查询和刷新依赖公开行情源。",
+            "9. 全市场广度与情绪：市场全景显示涨跌家数、涨跌停、炸板率和情绪温度。用 market_breadth_sentiment 核对各板限幅、20 日成交额和评分权重，可选行业强弱。用 margin_and_capital_flows 查询沪深融资余额变化、个股融资净买入、融资买入占成交比及可用的主力净流入。",
         ],
     },
     "screener_indicators": {

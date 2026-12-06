@@ -10,6 +10,7 @@ the lifecycle manager retains its original future until the SDK returns.
 import asyncio
 import datetime
 import logging
+import re
 import threading
 import time
 
@@ -108,6 +109,8 @@ class BaostockProvider:
         """Convert '600519' → 'sh.600519', '000001' → 'sz.000001'."""
         if "." in code:
             return code
+        if re.fullmatch(r"(?:sh|sz)[0-9]{6}", code, re.IGNORECASE):
+            return f"{code[:2].lower()}.{code[2:]}"
         if code.startswith("6"):
             return f"sh.{code}"
         return f"sz.{code}"

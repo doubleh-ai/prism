@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '221',
+  _clientAssetVersion: '224',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -708,10 +708,28 @@ document.getElementById('msgList').addEventListener('scroll', function() { App._
 window.addEventListener('resize', function() { App._buildTOC(); });
 document.addEventListener('click', function(e) {
   if (!e.target.closest('#acDropdown')&&!e.target.closest('#input')) App.hideAC();
-  // 技能抽屉：点击外部（非抽屉、非 工具按钮）关闭
   var sd = document.getElementById('skillDrawer');
-  if (sd && sd.style.display==='block' && !e.target.closest('#skillDrawer') && !e.target.closest('#cmpTools')) sd.style.display='none';
+  if (sd && sd.style.display === 'block' && !e.target.closest('#skillDrawer, #composerChips, .cmp-chip, #cmpTools')) {
+    if (App._closeSkillDrawer) App._closeSkillDrawer();
+    else sd.style.display = 'none';
+  }
 });
+document.addEventListener('keydown', function(e) {
+  if (e.key !== 'Escape' || e.isComposing) return;
+  var tt = document.getElementById('tourTip');
+  if (tt && tt.style.display === 'flex' && App._closeTour) {
+    e.preventDefault();
+    e.stopPropagation();
+    App._closeTour();
+    return;
+  }
+  var sd = document.getElementById('skillDrawer');
+  if (!sd || sd.style.display !== 'block') return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (App._closeSkillDrawer) App._closeSkillDrawer(sd.contains(document.activeElement));
+  else sd.style.display = 'none';
+}, true);
 (function bindComposerKeys(input) {
   var composing = false;
   var imeEnterDown = false;

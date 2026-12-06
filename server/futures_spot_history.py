@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import math
 import re
+import sqlite3
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -32,8 +34,10 @@ import httpx
 
 from . import futures, futures_basis, public_network
 from .data_availability import source_failure
+from .market.series_store import SeriesStore
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+log = logging.getLogger("stock-app")
 
 SOURCE_NAME = futures_basis.SOURCE_NAME
 SOURCE_KIND = "spot_price_history"
@@ -71,7 +75,7 @@ NOTICE = (
 _CACHE_TTL = futures_basis._CACHE_TTL
 _CACHE_PARTIAL_TTL = futures_basis._CACHE_PARTIAL_TTL
 _STATIC_TTL = futures_basis._STATIC_TTL
-_CACHE: dict[tuple[str, str, str], tuple[float, int, dict]] = {}
+_CACHE: dict[tuple[str, str, str, str], tuple[float, int, dict]] = {}
 
 #: Spot unit printed for each mapped product. The daily table's ``单位:元/吨``
 #: banner is not reliable (gold is 元/克, silver 元/千克, glass 元/平方米), so
@@ -200,11 +204,13 @@ def _identity(symbol: str, requested: str) -> dict:
     }
 
 
-def _remember(key: tuple[str, str, str], ttl: int, value: dict) -> None:
+def _remember(key: tuple[str, str, str, str], ttl: int, value: dict) -> None:
+    if len(_CACHE) >= 128:
+        _CACHE.pop(next(iter(_CACHE)))
     _CACHE[key] = (time.monotonic(), ttl, copy.deepcopy(value))
 
 
-def _cached(key: tuple[str, str, str]) -> dict | None:
+def _cached(key: tuple[str, str, str, str]) -> dict | None:
     cached = _CACHE.get(key)
     if cached is None:
         return None
@@ -229,6 +235,7 @@ def _unavailable(
     gaps: list[str] | None = None,
     ttl: int = _CACHE_PARTIAL_TTL,
     extra: dict | None = None,
+    cache_hit: bool = False,
 ) -> dict:
     return {
         **identity,
@@ -260,7 +267,8 @@ def _unavailable(
         "notice": NOTICE,
         "gaps": gaps or ["未取得现货价序列；不估算、不插值、不换算"],
         "cache_ttl_seconds": ttl,
-        "cached": False,
+        "cached": cache_hit,
+        "cache_hit": cache_hit,
         **(extra or {}),
     }
 
@@ -351,6 +359,19 @@ def _positive(value) -> bool:
     return math.isfinite(float(value)) and float(value) > 0
 
 
+def _verified_prices(row: dict, plan: dict, symbol: str) -> tuple[float, float] | None:
+    if not _positive(row.get("futures")):
+        return None
+    try:
+        spot = convert_price(row["spot"], plan["source_unit"], plan["unit"], symbol=symbol)
+    except ValueError:
+        return None
+    close = float(row["futures"])
+    if _RATIO_TOLERANCE[0] <= spot / close <= _RATIO_TOLERANCE[1]:
+        return spot, close
+    return None
+
+
 def _attempts(results: list[dict]) -> list[dict]:
     return [
         {
@@ -426,7 +447,8 @@ async def history(
     start = start_requested or end - timedelta(days=MIN_SPAN_DAYS)
     if start > end:
         raise ValueError("开始日期不能晚于结束日期")
-    cache_key = (variety or requested.strip().upper(), start.isoformat(), end.isoformat())
+    store = SeriesStore()
+    cache_key = (str(store.path), requested.strip().upper(), start.isoformat(), end.isoformat())
     cached = _cached(cache_key)
     if cached is not None:
         return cached
@@ -537,14 +559,24 @@ async def history(
         _remember(cache_key, _STATIC_TTL, value)
         return value
 
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + TOTAL_SECONDS
-    semaphore = asyncio.Semaphore(_FETCH_SLOTS)
+    # A dated source page today can still be published or amended. Save it
+    # only when the date has passed in Shanghai, including genuine empty days.
     try:
-        async with public_network.async_client(timeout=CLIENT_TIMEOUT) as client:
-            results = await asyncio.gather(
-                *(_read_day(client, semaphore, variety, day, deadline) for day in days)
-            )
+        retained = {row["date"]: row for row in store.read_spot_days(variety, start, end)}
+    except (OSError, sqlite3.Error, ValueError):
+        log.debug("spot history cache read failed", exc_info=True)
+        retained = {}
+    missing = [day for day in days if day.isoformat() not in retained]
+    cache_hit = bool(days) and not missing
+    try:
+        fetched = []
+        if missing:
+            deadline = asyncio.get_running_loop().time() + TOTAL_SECONDS
+            semaphore = asyncio.Semaphore(_FETCH_SLOTS)
+            async with public_network.async_client(timeout=CLIENT_TIMEOUT) as client:
+                fetched = await asyncio.gather(
+                    *(_read_day(client, semaphore, variety, day, deadline) for day in missing)
+                )
     except (TimeoutError, httpx.HTTPError) as error:
         coverage = {
             "calendar_days": (end - start).days + 1,
@@ -563,9 +595,28 @@ async def history(
             plan=plan,
             coverage=coverage,
         )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
+    collected_at = datetime.now(UTC).isoformat(timespec="seconds") if fetched else None
+    for row in fetched:
+        row["retrieved_at"] = collected_at
+    today_iso = today.isoformat()
+    finalized = [
+        row
+        for row in fetched
+        if row["date"] < today_iso
+        and (
+            row["status"] in {"no_publication", "not_listed"}
+            or (row["status"] == "row" and _verified_prices(row, plan, variety) is not None)
+        )
+    ]
+    if finalized:
+        try:
+            store.write_spot_days(variety, finalized)
+        except (OSError, sqlite3.Error, ValueError):
+            log.debug("spot history cache write failed", exc_info=True)
+    retained.update((row["date"], row) for row in fetched)
+    results = [retained[day.isoformat()] for day in days]
     attempts = _attempts(results)
     missing_dates = [
         {
@@ -597,7 +648,6 @@ async def history(
             coverage=coverage,
             gaps=["任一日期的读取失败即整次不可用，不返回部分序列、不用其他日期替代"],
         )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     if coverage["published_days"] == 0:
@@ -612,6 +662,7 @@ async def history(
                 attempts=attempts,
                 missing_dates=missing_dates,
                 coverage=coverage,
+                cache_hit=cache_hit,
             )
         else:
             value = _unavailable(
@@ -624,8 +675,8 @@ async def history(
                 attempts=attempts,
                 missing_dates=missing_dates,
                 coverage=coverage,
+                cache_hit=cache_hit,
             )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     rows = [result for result in results if result["status"] == "row"]
@@ -640,8 +691,8 @@ async def history(
             attempts=attempts,
             missing_dates=missing_dates,
             coverage=coverage,
+            cache_hit=cache_hit,
         )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     observations: list[dict] = []
@@ -649,16 +700,12 @@ async def history(
     ratios: list[float] = []
     unverified: list[str] = []
     for result in rows:
-        try:
-            price = convert_price(result["spot"], plan["source_unit"], plan["unit"], symbol=variety)
-        except ValueError:
+        prices = _verified_prices(result, plan, variety)
+        if prices is None:
             unverified.append(result["date"])
             continue
-        close = float(result["futures"])
+        price, close = prices
         ratio = price / close
-        if not (_RATIO_TOLERANCE[0] <= ratio <= _RATIO_TOLERANCE[1]):
-            unverified.append(result["date"])
-            continue
         ratios.append(ratio)
         observations.append(
             {
@@ -699,7 +746,6 @@ async def history(
                 f"[{_RATIO_TOLERANCE[0]}, {_RATIO_TOLERANCE[1]}]，按单位不可核对处理"
             ],
         )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
     if not observations:
         value = _unavailable(
@@ -713,7 +759,6 @@ async def history(
             missing_dates=missing_dates,
             coverage=coverage,
         )
-        _remember(cache_key, _CACHE_PARTIAL_TTL, value)
         return value
 
     observations.sort(key=lambda item: item["date"])
@@ -766,13 +811,13 @@ async def history(
             "kind": SOURCE_KIND,
         },
         "access_method": ACCESS_METHOD,
-        "collected_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "collected_at": max(row["retrieved_at"] for row in rows),
         "notice": NOTICE,
         "gaps": _gap_notes(coverage),
         "cache_ttl_seconds": _CACHE_TTL,
-        "cached": False,
+        "cached": cache_hit,
+        "cache_hit": cache_hit,
     }
-    _remember(cache_key, _CACHE_TTL, value)
     return value
 
 

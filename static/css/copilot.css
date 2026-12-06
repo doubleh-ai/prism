@@ -567,12 +567,33 @@ body.copilot-resizing .futures-shell-main {
 .dark .copilot-hd {
   background: var(--bg2, #18191e);
 }
-.copilot-hd__left,
-.copilot-hd__right {
+.copilot-hd__left {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.copilot-hd__right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+@media (max-width: 600px) {
+  .copilot-hd {
+    padding: 0 10px;
+    gap: 6px;
+  }
+  #copilotPersonaBtn {
+    max-width: 78px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .copilot-hd__right button[onclick*="toggleCopilotWide"] {
+    display: none;
+  }
 }
 .copilot-brand {
   display: inline-flex;
@@ -897,13 +918,16 @@ html.dark .copilot-history-pop,
 }
 .copilot-shell .input-zone {
   position: relative;
-  z-index: 10;
+  z-index: 45;
+  overflow: visible !important;
   max-width: 100% !important;
   padding: 8px 10px 10px !important;
   border-top: 1px solid var(--border, #dfe5da);
   background: var(--bg2, #f0f3ed);
 }
 .copilot-shell .composer {
+  position: relative !important;
+  overflow: visible !important;
   padding: 9px 11px !important;
 }
 
@@ -4184,7 +4208,7 @@ html.dark .radar-global-tag,
   max-width: 176px !important;
   min-width: 68px !important;
   flex: 1 1 82px !important;
-  padding: 0 22px 0 10px !important;
+  padding: 0 26px 0 10px !important;
   line-height: 26px !important;
   box-sizing: border-box !important;
   border-radius: 999px !important;
@@ -7329,6 +7353,8 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
   }
   .copilot-shell .composer-bar__left {
     flex: 1 1 100%;
+    flex-wrap: wrap !important;
+    row-gap: 6px !important;
   }
   .copilot-shell .composer-bar__right {
     flex: 1 1 100%;
@@ -7337,8 +7363,10 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
   }
   .copilot-shell .composer-bar select,
   #futuresCopilotModel {
+    flex: 1 1 142px !important;
     max-width: none !important;
-    min-width: 96px !important;
+    min-width: 142px !important;
+    padding: 0 30px 0 11px !important;
   }
 }
 
@@ -9054,7 +9082,7 @@ html[data-theme="dark"] .futures-copilot-launcher {
 .copilot-hd,
 .futures-copilot-hd {
   position: relative;
-  z-index: 40;
+  z-index: 50;
   -webkit-backdrop-filter: saturate(165%) blur(14px);
   backdrop-filter: saturate(165%) blur(14px);
 }
@@ -9078,6 +9106,7 @@ html[data-theme="dark"] .futures-copilot-composer:focus-within {
 .futures-tour-tip,
 .topbar-account-menu:not([hidden]),
 .copilot-history-pop:not([hidden]),
+.skill-drawer,
 .persona-dialog[open],
 .workbench-dialog[open],
 .fb-dialog[open],

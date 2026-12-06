@@ -168,6 +168,12 @@ class _EtfFlowQuery(BaseModel):
     bg: Literal["1", "true"] | None = Field(default=None, exclude=True)
 
 
+class _MarketThermometerQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bg: Literal["1", "true"] | None = None
+
+
 async def _read_sensor(read, contract, query, ticker=None):
     values = query.model_dump()
     symbols = values.pop("symbols", None)
@@ -192,6 +198,13 @@ async def api_etf_share_flows(query: Annotated[_EtfFlowQuery, Query()]):
     from ..etf_flows import fetch_etf_share_flows
 
     return await _read_sensor(fetch_etf_share_flows, EtfShareFlowArgs, query)
+
+
+@router.get("/market/thermometer")
+async def api_market_thermometer(query: Annotated[_MarketThermometerQuery, Query()]):
+    from ..market_breadth import fetch_breadth_summary
+
+    return source_display_payload({"breadth_summary": await fetch_breadth_summary()})
 
 
 @router.get("/valuation-percentiles")
