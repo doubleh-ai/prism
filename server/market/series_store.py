@@ -7,9 +7,13 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
+from pydantic import TypeAdapter
+
 from .. import config
 from .clock import MARKET_TZ
 from .models import KLine, PriceAdjustment
+
+_KLINE_LIST = TypeAdapter(list[KLine])
 
 _DIRECT_INDEX_CODE = re.compile(r"(?:sh000|sz399)[0-9]{3}\Z")
 _CLOSE_SETTLED = time(15, 35)
@@ -87,7 +91,10 @@ class SeriesStore:
                    ORDER BY trade_date DESC LIMIT ?""",
                 (*key, limit),
             ).fetchall()
-        return [KLine.model_validate_json(row[0]) for row in reversed(rows)], revision
+        if not rows:
+            return [], revision
+        payload = "[" + ",".join(row[0] for row in reversed(rows)) + "]"
+        return _KLINE_LIST.validate_json(payload), revision
 
     def write_bars(
         self,
