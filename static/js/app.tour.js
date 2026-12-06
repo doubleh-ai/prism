@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-workbench-view='trade']",gate:"exec_ticket,shadow_paper,holdings_ocr",title:"实盘算仓与 T+1 模拟舱",text:"按稳健风控算准 A 股合法手数与双创 ±2% 笼子保护价，生成同花顺/东方财富条件单配方，并在 T+1 影子模拟盘中对账真实税费净值，亦可在随行 Agent 中直接自然语言调用。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"按 ⌘K 呼出伴随助理：支持平台功能全问答、A股算仓与 T+1 模拟记账、Ctrl+V 阅后即焚识图，以及零上下文污染的独立问题反馈通道。"},
+      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"打开随行 Agent，在输入框下方点「综合研究」即可选择工作流。研究板块或概念时，可让 Agent 批量比较候选股的量价强弱。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},

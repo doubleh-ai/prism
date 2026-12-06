@@ -25,6 +25,10 @@ CalendarDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), Af
 AShareSymbols = Annotated[list[AShareCode], Field(min_length=1, max_length=30)]
 
 
+class AShareObservationArgs(ClosedModel):
+    symbols: AShareSymbols
+
+
 class SensorDateRange(ClosedModel):
     start_date: CalendarDate | None = None
     end_date: CalendarDate | None = None

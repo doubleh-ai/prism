@@ -21,14 +21,39 @@ Object.assign(App, {
   },
 
   /* ═══ Skills (composer chips + drawer) ═══ */
+  _currentSkillOption: function() {
+    var current = this.skill;
+    return this.skills.find(function(s) { return s.id === current; }) ||
+      this.skills.find(function(s) { return s.id === 'prism-research'; });
+  },
   renderSkillsBar: function() {
     var box = document.getElementById('composerChips');
     if (!box) return;
-    if (!this.skills.length) { box.innerHTML = ''; return; }
-    var self = this;
-    var selected = ['prism-research','bottleneck-hunter','serenity','futures-research'].indexOf(self.skill) >= 0 ? self.skill : 'prism-research';
-    box.innerHTML = this.skills.filter(function(s){ return s.id === selected; })
-      .map(function(s){ return '<button type="button" class="cmp-chip" onclick="App._toggleSkillDrawer()" aria-label="切换研究方式" title="切换专业研究视角">'+esc(s.name)+' ▾</button>'; }).join('');
+    var skill = this._currentSkillOption();
+    if (!skill) {
+      box.innerHTML = '';
+      this._closeSkillDrawer();
+      return;
+    }
+    var drawer = document.getElementById('skillDrawer');
+    var open = drawer && drawer.style.display === 'block';
+    box.innerHTML = '<button type="button" class="cmp-chip" id="skillPickerBtn" onclick="App._toggleSkillDrawer()"' +
+      ' aria-haspopup="listbox" aria-expanded="' + Boolean(open) + '" aria-controls="skillDrawer"' +
+      ' title="切换研究方式">' + esc(skill.name) + ' ▾</button>';
+    if (open) this._renderSkillDrawerItems(drawer);
+  },
+  _syncSkillTriggerExpanded: function(open) {
+    var trigger = document.getElementById('skillPickerBtn');
+    if (trigger) trigger.setAttribute('aria-expanded', String(open));
+  },
+  _closeSkillDrawer: function(restoreFocus) {
+    var drawer = document.getElementById('skillDrawer');
+    if (drawer) drawer.style.display = 'none';
+    this._syncSkillTriggerExpanded(false);
+    if (restoreFocus) {
+      var trigger = document.getElementById('skillPickerBtn');
+      if (trigger) trigger.focus();
+    }
   },
   _toggleSkillDrawer: function() {
     var d = document.getElementById('skillDrawer');
@@ -36,29 +61,59 @@ Object.assign(App, {
       d = document.createElement('div');
       d.id = 'skillDrawer';
       d.className = 'skill-drawer';
-      // 锚定到 composer（.composer{position:relative}），抽屉就近贴在 工具按钮上方
+      d.setAttribute('role', 'listbox');
+      d.setAttribute('aria-label', '研究方式');
+      d.addEventListener('keydown', function(e) {
+        var items = Array.from(d.querySelectorAll('.skill-drawer-item'));
+        var current = items.indexOf(e.target);
+        if (current < 0) return;
+        var next;
+        switch (e.key) {
+          case 'ArrowUp': next = Math.max(0, current - 1); break;
+          case 'ArrowDown': next = Math.min(items.length - 1, current + 1); break;
+          case 'Home': next = 0; break;
+          case 'End': next = items.length - 1; break;
+          default: return;
+        }
+        e.preventDefault();
+        items[current].tabIndex = -1;
+        items[next].tabIndex = 0;
+        items[next].focus();
+      });
       var host = document.getElementById('composer') || document.body;
       host.appendChild(d);
     }
-    if (d.style.display === 'block') { d.style.display = 'none'; return; }
+    if (d.style.display === 'block') { this._closeSkillDrawer(); return; }
     this._renderSkillDrawerItems(d);
     d.style.display = 'block';
+    this._syncSkillTriggerExpanded(true);
+    var selected = d.querySelector('[aria-selected="true"]');
+    if (selected) selected.focus();
   },
   _renderSkillDrawerItems: function(d) {
-    var self = this;
-    var selected = ['prism-research','bottleneck-hunter','serenity','futures-research'].indexOf(self.skill) >= 0 ? self.skill : 'prism-research';
-    d.innerHTML = '<div class="skill-drawer-hd">研究方式 · 单选</div>' +
-      this.skills.map(function(s){
-        var on = selected === s.id;
-        return '<button type="button" class="skill-drawer-item' + (on ? ' on' : '') + '" aria-pressed="'+on+'" onclick="App._toggleSkill(\'' + escAttr(s.id) + '\')">' + esc(s.name) + '</button>';
+    var selected = this._currentSkillOption();
+    d.innerHTML = '<div class="skill-drawer-hd" aria-hidden="true">研究方式 · 单选</div>' +
+      this.skills.map(function(s) {
+        var on = selected === s;
+        return '<button type="button" class="skill-drawer-item' + (on ? ' on' : '') + '" role="option"' +
+          ' aria-selected="' + on + '" tabindex="' + (on ? 0 : -1) + '" data-skill-id="' + escAttr(s.id) + '"' +
+          ' onclick="App._toggleSkill(this.dataset.skillId)">' +
+          '<span class="skill-drawer-item__head"><span class="skill-drawer-item__name">' + esc(s.name) + '</span>' +
+          (on ? '<span class="skill-drawer-item__check" aria-hidden="true">✓</span>' : '') + '</span>' +
+          '<span class="skill-drawer-item__desc">' + esc(s.description) + '</span></button>';
       }).join('');
   },
   _toggleSkill: function(id) {
     if (!this.skills.some(function(item) { return item.id === id; })) return;
+    var drawer = document.getElementById('skillDrawer');
+    var wasOpen = drawer && drawer.style.display === 'block';
+    this._closeSkillDrawer();
     this.setSkill(id);
     this.renderSkillsBar();
-    var d = document.getElementById('skillDrawer');
-    if (d) d.style.display = 'none';
+    if (wasOpen) {
+      var trigger = document.getElementById('skillPickerBtn');
+      if (trigger) trigger.focus();
+    }
   },
 
   selectSkillChip: function(skillId) {

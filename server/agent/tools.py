@@ -29,6 +29,7 @@ PLATFORM_TOOLS = (
     "futures_spot_history",
     "market_quote",
     "market_fundamentals",
+    "ashare_observations",
     "ashare_calendar",
     "etf_share_flows",
     "equity_valuation_percentiles",

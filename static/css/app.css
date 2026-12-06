@@ -464,13 +464,34 @@ textarea:focus-visible{outline:none}
 .cmp-send:hover{background:#2d4a6e}
 .cmp-send:disabled{background:var(--bg4);color:var(--text3);cursor:not-allowed}
 /* 技能抽屉：锚定在 composer 左上方（紧贴 工具按钮） */
-.skill-drawer{position:absolute;display:none;background:var(--bg);border:1px solid var(--border2);border-radius:10px;box-shadow:0 8px 28px rgba(0,0,0,.14);padding:8px;z-index:60;min-width:200px;max-height:50vh;overflow-y:auto;bottom:calc(100% + 8px);left:0;animation:drawerIn .15s var(--ease-out) both}
+.skill-drawer{
+  position:absolute;display:none;z-index:120;bottom:calc(100% + 8px);left:0;
+  width:min(296px,calc(100vw - 28px));max-width:100%;box-sizing:border-box;
+  max-height:50dvh;overflow-y:auto;overscroll-behavior:contain;padding:6px;
+  background:var(--surface,#ffffff);border:1px solid var(--border2,#c9d5c4);border-radius:12px;
+  box-shadow:0 12px 32px rgba(20,36,28,.15),0 2px 6px rgba(20,36,28,.07);
+  transform-origin:bottom left;animation:drawerIn .15s var(--ease-out) both;
+}
 @keyframes drawerIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:translateY(0)}}
-.skill-drawer-hd{font-size:10px;color:var(--text3);font-family:var(--mono);letter-spacing:.5px;text-transform:uppercase;padding:4px 8px 6px}
-.skill-drawer-item{display:block;width:100%;text-align:left;background:none;border:none;color:var(--text2);font-family:inherit;font-size:13px;padding:7px 10px;border-radius:6px;cursor:pointer}
-.skill-drawer-item:hover{background:var(--bg3)}
-.skill-drawer-item.on{color:var(--accent);font-weight:600}
-.skill-drawer-item.locked{opacity:.7}
+.skill-drawer-hd{font-size:11px;color:var(--text2,#586d5b);padding:4px 10px 5px}
+.skill-drawer-item{
+  display:block;width:100%;text-align:left;background:transparent;border:0;color:var(--text,#26382e);
+  font:inherit;font-size:13px;line-height:1.4;padding:8px 10px;border-radius:7px;cursor:pointer;
+}
+.skill-drawer-item + .skill-drawer-item{margin-top:2px}
+.skill-drawer-item:hover{background:var(--bg2,#f0f3ed)}
+.skill-drawer-item:focus-visible{outline:2px solid var(--accent,#2d6b58);outline-offset:-2px}
+.skill-drawer-item.on{background:var(--accent-bg,#edf4e9);color:var(--accent,#2d6b58)}
+.skill-drawer-item__head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600}
+.skill-drawer-item__desc{display:block;margin-top:3px;color:var(--text2,#586d5b);font-size:12px;line-height:1.45}
+html.dark .skill-drawer,.dark .skill-drawer{
+  background:var(--bg2,#181a20);border-color:var(--border2,#343844);
+  box-shadow:0 14px 36px rgba(0,0,0,.45),0 2px 8px rgba(0,0,0,.25);
+}
+.dark .skill-drawer-item{color:var(--text,#ece9e1)}
+.dark .skill-drawer-item:hover{background:var(--bg3,#202228)}
+.dark .skill-drawer-item.on{background:var(--accent-bg,#23342a);color:var(--accent,#8abb9e)}
+.dark .skill-drawer-item__desc{color:var(--text2,#c0beb6)}
 .input-wrap{display:flex;gap:10px;padding:12px 16px;background:var(--bg2);border:1px solid var(--border);border-radius:var(--r);transition:border-color .2s,box-shadow .2s;box-shadow:var(--shadow)}
 .input-wrap:focus-within{border-color:var(--accent-dim);box-shadow:0 0 0 3px rgba(59,93,138,.06)}
 .input-wrap textarea{flex:1;border:none;outline:none;resize:none;background:transparent;color:var(--text);font-family:inherit;font-size:15px;line-height:1.5;min-height:24px;max-height:120px;padding:4px 0}

@@ -27,7 +27,12 @@ from .analysis_engine import ANALYSIS_EXECUTION_NOTICE, require_analysis_executi
 from .auth import require_auth
 from .config import CAPABILITY_TOKEN_TTL
 from .database import check_rate_limit, get_db
-from .market.sensor_args import AShareCalendarArgs, EquityValuationArgs, EtfShareFlowArgs
+from .market.sensor_args import (
+    AShareCalendarArgs,
+    AShareObservationArgs,
+    EquityValuationArgs,
+    EtfShareFlowArgs,
+)
 from .source_urls import source_display_payload
 from .work_lifecycle import Lease, LifecycleError, current_lease, get_manager
 
@@ -554,6 +559,14 @@ _TOOLS = (
         "查询基本面",
         "查询可用财务指标；空值代表未知。",
         QuoteArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "ashare_observations",
+        "批量查询 A 股与 ETF 量价强弱",
+        "单次批量读取最多 30 个 6 位 A 股或场内 ETF 代码的实时现价、涨跌幅、成交额、MA20 均线及乖离率、5 日量比与近 20 日高点回撤，适合板块/概念强势票横向筛选与多股对比。",
+        AShareObservationArgs,
         "platform_market",
         "market",
     ),
@@ -1231,6 +1244,12 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
         else:
             summary = "该品种或区间没有可用的生意社现货历史价格，未估算、未补零"
         return value, target, summary
+    if name == "ashare_observations":
+        from .market_thermometer import fetch_symbol_observations
+
+        items = await fetch_symbol_observations(data["symbols"])
+        value = source_display_payload({"items": items, "symbol_count": len(items)})
+        return value, target, f"已批量读取 {len(items)} 个标的的实时量价与均线强弱"
     if name == "ashare_calendar":
         from .ashare_calendar import fetch_ashare_calendar
 

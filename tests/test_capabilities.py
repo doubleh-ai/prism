@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
+from pydantic import ValidationError
 
 from server import capabilities as cap
 from server.database import get_db
@@ -52,6 +53,29 @@ async def call(context, name, arguments=None, request_id="request-1"):
     return await cap.dispatch_call(
         context, cap.CallRequest(name=name, arguments=arguments or {}, request_id=request_id)
     )
+
+
+def test_ashare_observations_requires_a_closed_batch_of_one_to_thirty_symbols():
+    tool = cap.REGISTRY["ashare_observations"]
+    assert tool.read_only
+    assert tool.view == "market"
+    assert tool.source_kind == "platform_market"
+    assert tool.schema.model_validate({"symbols": ["000001"]}).symbols == ["000001"]
+    symbols = ["510300", "920001", *[str(600000 + offset) for offset in range(28)]]
+    assert tool.schema.model_validate({"symbols": symbols}).symbols == symbols
+    for arguments in (
+        {},
+        {"symbols": []},
+        {"symbols": [*symbols, "600519"]},
+        {"symbols": ["sh600519"]},
+        {"symbols": ["60051"]},
+        {"symbols": ["100001"]},
+        {"symbols": [600519]},
+        {"symbols": "600519"},
+        {"symbols": ["600519"], "history_limit": 100},
+    ):
+        with pytest.raises(ValidationError):
+            tool.schema.model_validate(arguments)
 
 
 async def test_bridge_auth_checks_loopback_origin_forwarding_expiry_and_owner(scoped_run, bridge_client):

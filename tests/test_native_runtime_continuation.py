@@ -196,6 +196,145 @@ def _tool_use_turn(call_id, name="research_read"):
     }
 
 
+def _tool_use_batch(requested):
+    return done(
+        "tool_use",
+        content=[
+            {"type": "tool_use", "id": call["id"], "name": call["name"], "input": call["arguments"]}
+            for call in requested
+        ],
+    )
+
+
+@pytest.mark.parametrize("batch_sizes", [(20,), (25,), (14, 8)])
+async def test_tool_budget_caps_parallel_batch_and_wraps_up(engine, monkeypatch, batch_sizes):
+    calls = []
+    executed = []
+    report = "根据已获得的量价资料，部分候选强于板块，未核实的标的保留为缺口。"
+
+    async def fake_execute(self, name, args, call_id):
+        executed.append(call_id)
+        return {"ok": True, "data": {"text": "合成资料" * 500}, "refs": []}
+
+    async def script(messages, **kwargs):
+        calls.append({"messages": copy.deepcopy(messages), **kwargs})
+        index = len(calls) - 1
+        if index < len(batch_sizes):
+            start = sum(batch_sizes[:index])
+            requested = [_tool_use_turn(f"read-{i}") for i in range(start, start + batch_sizes[index])]
+            for call in requested:
+                yield call
+            yield _tool_use_batch(requested)
+        else:
+            yield {"type": "text_delta", "text": report}
+            yield done()
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    monkeypatch.setattr("server.agent.tools.NativeTools.execute", fake_execute)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed" and outcome.error_code is None
+    assert outcome.text == report
+    assert executed == [f"read-{i}" for i in range(20)]
+    assert len(calls) == len(batch_sizes) + 1
+    final_call = calls[-1]
+    assert final_call["tools"] == [] and final_call["max_tokens"] == runtime._WRAP_UP_OUTPUT_TOKENS
+    assert provider._valid_messages(final_call["messages"])
+    assert "工具调用次数已达上限" in final_call["messages"][-1]["content"][-1]["text"]
+    for call in calls[1:]:
+        requested = call["messages"][-2]["content"]
+        results = [item for item in call["messages"][-1]["content"] if item["type"] == "tool_result"]
+        assert [item["tool_use_id"] for item in results] == [item["id"] for item in requested]
+        assert sum(len(item["content"]) for item in results) <= runtime.TOOL_RESULT_TURN_CHARACTERS
+    capped = [item for item in results if item["is_error"]]
+    assert [item["tool_use_id"] for item in capped] == [f"read-{i}" for i in range(20, sum(batch_sizes))]
+    for item in capped:
+        error = json.loads(item["content"])
+        assert error["ok"] is False and error["error"]["code"] == "rate_limited"
+        assert "实证数据" in error["error"]["message"]
+    research = json.loads(outcome.message_payload)["research"]
+    assert research["gaps"].count("tool_budget_capped_for_wrap_up") == int(bool(capped))
+    completed = [event for event in events(engine) if event["type"] == "model_completed"]
+    assert completed[-1]["usage"]["tool_calls"] == 20
+
+
+@pytest.mark.parametrize("salvage", [False, True])
+async def test_early_tool_free_turn_handles_stray_tool_use(engine, monkeypatch, salvage):
+    engine.service.limits = runtime.Limits(model_calls=3, wall_seconds=60)
+    calls = []
+    preface = "正在继续核对资料。"
+    report = "根据已取得的资料，板块内只有部分候选具备较强量价趋势。"
+    streamed = report * 5 if salvage else preface
+
+    async def script(messages, **kwargs):
+        calls.append({"messages": copy.deepcopy(messages), **kwargs})
+        if len(calls) == 1:
+            yield done("pause_turn")
+        elif len(calls) == 2:
+            yield {"type": "text_delta", "text": streamed}
+            stray = _tool_use_turn("stray-read")
+            yield stray
+            response = _tool_use_batch([stray])
+            response["content"].insert(0, {"type": "text", "text": streamed})
+            yield response
+        else:
+            yield {"type": "text_delta", "text": report}
+            yield done()
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed" and outcome.error_code is None
+    assert calls[1]["tools"] == []
+    assert not any(event["type"] == "tool_started" for event in events(engine))
+    research = json.loads(outcome.message_payload)["research"]
+    if salvage:
+        assert len(calls) == 2 and outcome.text == streamed
+        assert "report_tool_use_salvaged" in research["gaps"]
+    else:
+        assert len(calls) == 3 and outcome.text == report
+        assert "concluding_tool_use_redirected" in research["gaps"]
+        assert any(event["type"] == "turn_folded" for event in events(engine))
+        assert calls[2]["tools"] == [] and provider._valid_messages(calls[2]["messages"])
+        result = calls[2]["messages"][-1]["content"][0]
+        assert result["tool_use_id"] == "stray-read" and result["is_error"] is True
+        assert "简体中文结论" in json.loads(result["content"])["error"]["message"]
+
+
+async def test_claim_pass_skips_a_mixed_tool_batch_and_writes_the_report(engine, monkeypatch):
+    engine.service.limits = runtime.Limits(model_calls=3)
+    calls = []
+    requested = [_tool_use_turn("stray-read"), _tool_use_turn("mixed-claims", "research_record_claims")]
+    report = "已有证据支持阶段性结论，缺失的资料仍待核实。"
+
+    async def script(messages, **kwargs):
+        calls.append({"messages": copy.deepcopy(messages), **kwargs})
+        if len(calls) == 1:
+            yield done("pause_turn")
+        elif len(calls) == 2:
+            for call in requested:
+                yield call
+            yield _tool_use_batch(requested)
+        else:
+            yield {"type": "text_delta", "text": report}
+            yield done()
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed" and outcome.error_code is None
+    assert outcome.text == report
+    assert len(calls) == 3
+    assert [tool["name"] for tool in calls[1]["tools"]] == ["research_record_claims"]
+    assert calls[2]["tools"] == [] and provider._valid_messages(calls[2]["messages"])
+    assert not any(event["type"] == "tool_started" for event in events(engine))
+    results = calls[2]["messages"][-1]["content"]
+    assert [item["tool_use_id"] for item in results] == [item["id"] for item in requested]
+    assert all(item["is_error"] is True for item in results)
+    research = json.loads(outcome.message_payload)["research"]
+    assert "claim_pass_non_claim_tool_skipped" in research["gaps"]
+
+
 async def test_context_wrap_up_offers_only_the_claim_tool(engine, monkeypatch):
     # Production evidence: a real run spent its whole 200k-character context on
     # reading and was cut off before writing the report. Near the ceiling the

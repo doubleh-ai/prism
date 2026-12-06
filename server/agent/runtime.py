@@ -494,6 +494,10 @@ _CONTEXT_WRAP_UP = (
     "上下文即将用尽：请立即基于已经获得的证据写出完整报告，停止检索和读取新资料；"
     "尚未核实的关键点明确标记为缺口，不要编造完整结论。"
 )
+_TOOL_BUDGET_WRAP_UP = (
+    "本轮工具调用次数已达上限，未执行该附加调用；请立即基于本轮已获取的实证数据"
+    "直接输出完整简体中文结论，未查证标的明确保留缺口。"
+)
 
 # Source, date and scope must come from the model: a server-side extraction would
 # invent provenance and pollute the claim-quality metric. Both wrap-up variants
@@ -704,6 +708,23 @@ def _truncate_tool_result(
     return text[:head] + marker + (text[-tail:] if tail else "")
 
 
+def _tool_call_id(call: dict) -> str:
+    call_id = call.get("id")
+    if not isinstance(call_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", call_id):
+        raise provider.ProviderError("provider_protocol_error")
+    return call_id
+
+
+def _redirect_tool_results(requested: list, message: str) -> list:
+    content = json.dumps(
+        {"ok": False, "error": {"code": "unavailable", "message": message}}, ensure_ascii=False
+    )
+    return [
+        {"type": "tool_result", "tool_use_id": _tool_call_id(call), "content": content, "is_error": True}
+        for call in requested
+    ]
+
+
 class NativeAgent:
     def __init__(self, manager: Manager, *, limits: Limits | None = None):
         self.manager = manager
@@ -867,7 +888,9 @@ class NativeAgent:
                 loop_model_calls = min(limits.model_calls, 5) if compact_mode else limits.model_calls
                 finished = False
                 token_continuations = 0
-                wrap_up = wrap_up_announced = False
+                wrap_up_announced = False
+                tool_budget_wrap_up = tool_budget_gap_recorded = False
+                report_redirected = False
                 claim_pass_offered = False
                 claim_pass_attempts = 0
                 claim_retry_pending = False
@@ -1161,7 +1184,6 @@ class NativeAgent:
                         context_used = _release_context(messages, limits.context_characters * 4 // 5)
                         if context_used > limits.context_characters:
                             raise BudgetExceeded("context_characters")
-                        wrap_up = True
                     # Near the context ceiling, stop collecting evidence and make
                     # the next call write the report instead of failing the run.
                     # This is a soft threshold: 3/4 of the hard context budget.
@@ -1170,12 +1192,20 @@ class NativeAgent:
                     # In compact Fast Copilot mode, there is no claim/review
                     # overhead so wrap-up waits until the final turn.
                     wrap_up_window = 1 if compact_mode else 3
-                    wrap_up = context_used > limits.context_characters * 3 // 4 or (
-                        index > 0 and loop_model_calls - index <= wrap_up_window
+                    wrap_up = (
+                        tool_budget_wrap_up
+                        or report_redirected
+                        or context_used > limits.context_characters * 3 // 4
+                        or (index > 0 and loop_model_calls - index <= wrap_up_window)
                     )
+                    wrap_up_note = _CONTEXT_WRAP_UP
+                    if tool_budget_wrap_up:
+                        wrap_up_note += (
+                            "本轮工具调用次数已达上限，请基于已收集的证据直接作答，明确尚未查证的标的。"
+                        )
                     if wrap_up and not wrap_up_announced:
                         wrap_up_announced = True
-                        note = {"type": "text", "text": _CONTEXT_WRAP_UP}
+                        note = {"type": "text", "text": wrap_up_note}
                         if messages[-1]["role"] == "user" and isinstance(messages[-1]["content"], list):
                             messages[-1]["content"].append(note)
                         else:
@@ -1231,6 +1261,7 @@ class NativeAgent:
                         and concluding
                         and not concluding_fallback
                         and not reviewing
+                        and not report_redirected
                         and (not claim_pass_offered or claim_retry_pending)
                         and not upgrade_round
                         # Keep the last permitted call for the report itself.
@@ -1326,7 +1357,7 @@ class NativeAgent:
                     if wrap_up and not upgrade_round:
                         # The prompt above is shared with the call/time budget
                         # wrap-up; this sentence explains the context ceiling too.
-                        system += "\n" + _CONTEXT_WRAP_UP
+                        system += "\n" + wrap_up_note
                         if not claim_pass and not compact_mode:
                             system += "\n" + _WRAP_UP_VERIFICATION_PROMPT
                     request_messages = messages
@@ -1434,6 +1465,7 @@ class NativeAgent:
                     continuation = content.continuation() if hasattr(content, "continuation") else content
                     messages.append({"role": "assistant", "content": continuation})
                     if completed["stop_reason"] == "tool_use":
+                        last_model_call = index == loop_model_calls - 1
                         if upgrade_round and (
                             not requested
                             or any(call.get("name") != "research_record_claims" for call in requested)
@@ -1442,27 +1474,27 @@ class NativeAgent:
                             # report: an unexpected call ends it harmlessly.
                             finished = True
                             break
-                        if not upgrade_round and concluding and not claim_pass:
-                            if index == loop_model_calls - 1 and (full_text + pending).strip():
-                                # This was the report's only remaining call and
-                                # the model answered with text plus a stray tool
-                                # call. The report text already streamed; keep it
-                                # (production run 4f4165a0 lost a 2272-character
-                                # report and ended budget_exceeded here) and drop
-                                # the call instead of failing the whole run.
+                        turn_text = full_text[turn_text_start:].strip()
+                        concluding_report = not upgrade_round and concluding and not claim_pass
+                        if concluding_report:
+                            if (last_model_call and (full_text + pending).strip()) or len(turn_text) >= 120:
+                                # Keep a streamed report even if the provider also
+                                # returns a tool that the report turn cannot use.
                                 flush(final=True)
                                 append_run_gap(user, run_id, "report_tool_use_salvaged")
                                 finished = True
                                 break
-                            raise BudgetExceeded(
-                                "model_calls" if index == loop_model_calls - 1 else "tool_calls"
-                            )
+                            if last_model_call:
+                                raise BudgetExceeded(
+                                    "tool_calls"
+                                    if usage["tool_calls"] >= limits.tool_calls
+                                    else "model_calls"
+                                )
                         if not requested:
                             raise provider.ProviderError("provider_protocol_error")
                         # Fold intermediate transitional chatter from tool-calling
                         # turns out of the main answer body into collapsed process
                         # notes so only the final answer renders as main prose.
-                        turn_text = full_text[turn_text_start:].strip()
                         if turn_text:
                             folded_notes.append(turn_text)
                             full_text = full_text[:turn_text_start]
@@ -1471,26 +1503,66 @@ class NativeAgent:
                             ]
                             chunks[turn_chunks_start:] = [{"t": "think", "c": turn_text}, *rebuilt_tail]
                             emit("turn_folded", {"fold_to_think": True})
-                        if claim_pass and any(
+                        mixed_claim_turn = claim_pass and any(
                             call.get("name") != "research_record_claims" for call in requested
-                        ):
-                            # The claim pass offers exactly one tool. A different
-                            # (or hallucinated) tool is not another evidence round.
-                            raise BudgetExceeded("tool_calls")
+                        )
+                        if concluding_report or mixed_claim_turn:
+                            if last_model_call:
+                                raise BudgetExceeded("tool_calls")
+                            if mixed_claim_turn:
+                                gap = "claim_pass_non_claim_tool_skipped"
+                                reason = "断言登记轮收到未开放的工具调用，整批跳过。"
+                            else:
+                                gap = "concluding_tool_use_redirected"
+                                reason = "收尾报告轮未开放工具。"
+                            results = _redirect_tool_results(
+                                requested,
+                                reason + "请立即基于已获得的证据输出完整简体中文结论，并标明尚未核实的缺口。",
+                            )
+                            append_run_gap(user, run_id, gap)
+                            claim_retry_pending = False
+                            report_redirected = True
+                            messages.append({"role": "user", "content": results})
+                            continue
                         results = []
                         outputs = []
                         claim_rejected = False
                         turn_characters = TOOL_RESULT_TURN_CHARACTERS
                         results_left = len(requested)
+                        capped_content = json.dumps(
+                            {"ok": False, "error": {"code": "rate_limited", "message": _TOOL_BUDGET_WRAP_UP}},
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        capped_count = max(0, results_left - max(0, limits.tool_calls - usage["tool_calls"]))
                         for call in requested:
+                            call_id = _tool_call_id(call)
+                            if usage["tool_calls"] >= limits.tool_calls:
+                                if last_model_call:
+                                    raise BudgetExceeded("tool_calls")
+                                if not tool_budget_gap_recorded:
+                                    append_run_gap(user, run_id, "tool_budget_capped_for_wrap_up")
+                                    tool_budget_gap_recorded = True
+                                tool_budget_wrap_up = True
+                                results.append(
+                                    {
+                                        "type": "tool_result",
+                                        "tool_use_id": call_id,
+                                        "content": capped_content,
+                                        "is_error": True,
+                                    }
+                                )
+                                turn_characters -= len(capped_content)
+                                results_left -= 1
+                                continue
                             usage["tool_calls"] += 1
-                            if usage["tool_calls"] > limits.tool_calls:
-                                raise BudgetExceeded("tool_calls")
-                            name, arguments, call_id = call.get("name"), call.get("arguments"), call.get("id")
-                            if not isinstance(call_id, str) or not re.fullmatch(
-                                r"[A-Za-z0-9_-]{1,128}", call_id
+                            if (
+                                usage["tool_calls"] == limits.tool_calls
+                                and not last_model_call
+                                and not upgrade_round
                             ):
-                                raise provider.ProviderError("provider_protocol_error")
+                                tool_budget_wrap_up = True
+                            name, arguments = call.get("name"), call.get("arguments")
                             emit("tool_started", {"tool": name, "n": usage["tool_calls"]}, tool=name)
                             result = await self._wait(
                                 tools.execute(name, arguments, call_id), user, run_id, cancel, end
@@ -1527,7 +1599,8 @@ class NativeAgent:
                             # text, later ones are bounded by what is left of this
                             # turn's budget so one batch of reads cannot leap over
                             # the hard context ceiling before the next checks.
-                            allowance = max(0, turn_characters - (results_left - 1) * _TURN_RESULT_RESERVE)
+                            reserve = (results_left - 1 - capped_count) * _TURN_RESULT_RESERVE
+                            allowance = max(0, turn_characters - reserve - capped_count * len(capped_content))
                             limit = min(TOOL_RESULT_CHARACTERS, allowance)
                             tool_content = _truncate_tool_result(
                                 json.dumps(result, ensure_ascii=False),
@@ -1595,7 +1668,10 @@ class NativeAgent:
                             finished = True
                             break
                         if not compact_mode and not review_attempted and registered_here:
-                            prepare_review(index)
+                            if tool_budget_wrap_up:
+                                review_skip = "run_budget"
+                            else:
+                                prepare_review(index)
                     elif completed["stop_reason"] in {"end_turn", "stop_sequence", "refusal"}:
                         rows = []
                         if (

@@ -269,6 +269,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "估值分位",
             "股息率",
             "ashare_calendar",
+            "ashare_observations",
             "etf_share_flows",
             "equity_valuation_percentiles",
         ],
@@ -280,6 +281,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "4. 单股指标回测船坞：在个股右侧切换『量化体检与回测』，可一键回测均线/MACD或自定义口诀在该股历史上的触发次数、5日/10日/20日胜率与盈亏比。",
             "5. 防雷日历与五年估值：在个股核心估值区核对 PE、PB 与股息率分位，向下查看财报预约及改期、限售解禁和分红除权。Agent 可用 ashare_calendar 和 equity_valuation_percentiles 指定 as_of，只读该日已披露数据；亏损 PE、ETF 成分估值缺失与样本不足均会注明。",
             "6. ETF 份额申赎：市场全景列出最新净申赎、单位净值及披露滞后。价格回落、成交量未明显放大且份额持续净申购时标记底背离。Agent 可用 etf_share_flows 核查逐日份额、净值和信号。",
+            "7. 多股强弱对比：Agent 可用 ashare_observations 一次读取最多 30 个 A 股或 ETF 代码的现价、涨跌幅、成交额、MA20 乖离率、5 日量比及近 20 日高点回撤，并核对来源、行情时点和缺数状态。",
         ],
     },
     "screener_indicators": {
