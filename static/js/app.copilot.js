@@ -7,14 +7,6 @@
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
 
-  var ARCHETYPE_LABELS = {
-    value: '价值基本面派',
-    cycle: '产业周期派',
-    trend: '趋势动量派',
-    defensive: '稳健套利派',
-    custom: '自定义风格'
-  };
-
   var PRESET_NEGATIVE_RULES = [
     '排除 ST 与退市整理风险标的',
     '回避近5年 >85% 分位的单边追高',
@@ -405,9 +397,9 @@
       else this.closeCopilot();
     },
 
-    openCopilotSettings: function (options) {
+    openCopilotSettings: function () {
       this._closeCopilotHistory();
-      if (window.PrismAgentSettings) window.PrismAgentSettings.open(options);
+      if (window.PrismAgentSettings) window.PrismAgentSettings.open();
     },
 
     toggleCopilotWide: function () {
@@ -752,6 +744,7 @@
         topbar: document.getElementById('topbarAgentBtn'),
         rail: document.getElementById('railAgentBtn'),
         label: document.getElementById('topbarAgentText'),
+        modTag: document.getElementById('copilotLauncherModTag'),
         hint: document.getElementById('copilotLauncherHint')
       });
     },
@@ -806,8 +799,7 @@
 
       if (settings) {
         settings.bindWelcome(list, {
-          navigate: function (module) { self._openCopilotModule(module); },
-          closeCopilot: function () { self.closeCopilot(); }
+          navigate: function (module) { self._openCopilotModule(module); }
         });
       }
       if (typeof list.querySelectorAll === 'function') {
@@ -901,25 +893,11 @@
         var prof = (this._personaData && this._personaData.profile) || {};
         this._selectedArchetype = prof.archetype || (prof.configured ? 'custom' : 'cycle');
         this._selectedNegativeRules = Array.isArray(prof.negative_rules) ? prof.negative_rules.slice() : [];
-        this._syncPersonaBadges();
+        if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
         this._renderProposalBanner();
         var dlg = document.getElementById('personaDialog');
         if (dlg && dlg.open) this._renderPersonaDialogBody();
       } catch (e) {}
-    },
-
-    _syncPersonaBadges: function () {
-      var btn = document.getElementById('copilotPersonaBtn');
-      var topBtn = document.getElementById('topbarPersonaBtn');
-      var prof = (this._personaData && this._personaData.profile) || {};
-      var archText = ARCHETYPE_LABELS[prof.archetype] || '已启用';
-      var label = prof.configured ? (archText + ' ▾') : '画像 ▾';
-      if (btn) btn.textContent = label;
-      if (topBtn) {
-        var span = topBtn.querySelector ? topBtn.querySelector('span') : null;
-        if (span) span.textContent = prof.configured ? ('画像 · ' + archText) : '投研画像';
-      }
-      if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
     },
 
     _renderProposalBanner: function () {

@@ -17,14 +17,6 @@
   };
   var WORKSPACE_FEATURES = { screener: 'quant_screener', library: 'indicator_lab' };
 
-  var ARCHETYPE_NAMES = {
-    value: '价值基本面派',
-    cycle: '产业周期派',
-    trend: '趋势动量派',
-    defensive: '稳健套利派',
-    custom: '自定义风格'
-  };
-
   var PRESET_NEGATIVE_RULES = [
     '排除 ST 与退市整理风险标的',
     '回避近5年 >85% 分位的单边追高',
@@ -228,7 +220,8 @@
       topbar: document.getElementById('futuresTopbarAgentBtn'),
       rail: document.getElementById('futuresRailAgentBtn'),
       label: document.getElementById('futuresTopbarAgentText'),
-      hint: document.getElementById('futuresCopilotLauncherHint')
+      modTag: document.getElementById('futuresCopilotModTag'),
+      hint: document.getElementById('futuresCopilotLauncherSubHint')
     });
   }
 
@@ -345,7 +338,7 @@
         '</div>' +
       '</div>';
 
-    window.PrismAgentSettings.bindWelcome(list, { navigate: navigateWorkspace, closeCopilot: closeCopilot });
+    window.PrismAgentSettings.bindWelcome(list, { navigate: navigateWorkspace });
     list.querySelectorAll('[data-fcp-starter]').forEach(function (btn, idx) {
       btn.onclick = function () {
         var st = starters[idx];
@@ -374,20 +367,6 @@
     var hasMsgs = !!(list && list.querySelector('.msg'));
     if (ctxBar) ctxBar.hidden = !hasMsgs;
     if (!hasMsgs) renderFuturesWelcome();
-  }
-
-  function updatePersonaBadge() {
-    var btn = document.getElementById('futuresPersonaBtn');
-    var topBtn = document.getElementById('futuresTopPersonaBtn');
-    var p = (state.persona && state.persona.profile) || {};
-    var arch = ARCHETYPE_NAMES[p.archetype] || '已启用';
-    if (btn) btn.textContent = p.configured ? (arch + ' ▾') : '画像 ▾';
-    if (topBtn) {
-      var sp = topBtn.querySelector('span');
-      if (sp) sp.textContent = p.configured ? ('画像 · ' + arch) : '投研画像';
-    }
-    window.PrismAgentSettings.syncStatus();
-    renderFuturesWelcome();
   }
 
   function renderProposalBar() {
@@ -430,7 +409,8 @@
       var prof = (state.persona && state.persona.profile) || {};
       state.selectedArchetype = prof.archetype || (prof.configured ? 'custom' : 'cycle');
       state.selectedNegativeRules = Array.isArray(prof.negative_rules) ? prof.negative_rules.slice() : [];
-      updatePersonaBadge();
+      window.PrismAgentSettings.syncStatus();
+      renderFuturesWelcome();
       renderProposalBar();
       var dlg = document.getElementById('futuresPersonaDialog');
       if (dlg && dlg.open) renderFuturesPersonaBody();
@@ -1097,7 +1077,6 @@
     var fShell = document.getElementById('futuresShell');
     var railBtn = document.getElementById('futuresRailCollapseBtn');
     var themeBtn = document.getElementById('futuresThemeBtn');
-    var topPersonaBtn = document.getElementById('futuresTopPersonaBtn');
 
     try {
       if (fShell && localStorage.getItem('prism-rail-collapsed') === '1') {
@@ -1139,9 +1118,6 @@
       };
     }
 
-    if (topPersonaBtn) {
-      topPersonaBtn.onclick = openFuturesPersonaDialog;
-    }
     var menuPersonaBtn = document.getElementById('futuresMenuPersonaBtn');
     if (menuPersonaBtn) {
       menuPersonaBtn.addEventListener('click', openFuturesPersonaDialog);
@@ -1212,8 +1188,6 @@
         '<div class="copilot-hd__left">' +
           '<span class="copilot-brand"><img src="' + agentMarkSrc + '" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>' +
           '<button type="button" class="copilot-pill-btn agent-header-summary" id="futuresUnifiedSummaryBtn" title="打开 Agent 控制中心" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">全域随行</button>' +
-          '<button type="button" class="copilot-pill-btn agent-header-shortcut" id="futuresPrivateBtn" title="管理私人仓位底牌与盯盘守望">底牌</button>' +
-          '<button type="button" class="copilot-pill-btn agent-header-shortcut" id="futuresPersonaBtn" title="配置我的投研画像与风控约束">画像 ▾</button>' +
         '</div>' +
         '<div class="copilot-hd__right">' +
           '<button type="button" class="copilot-icon-btn" id="futuresNewConvBtn" title="新建会话">＋</button>' +
@@ -1307,15 +1281,8 @@
     readerDlg.onclick = function (ev) { if (ev.target === readerDlg) readerDlg.close(); };
     document.getElementById('futuresPersonaClose').onclick = function () { personaDlg.close(); };
     document.getElementById('futuresReaderClose').onclick = function () { readerDlg.close(); };
-    document.getElementById('futuresPersonaBtn').onclick = openFuturesPersonaDialog;
     document.getElementById('futuresSettingsBtn').onclick = openSettings;
     document.getElementById('futuresUnifiedSummaryBtn').onclick = openSettings;
-    var fPrivBtn = document.getElementById('futuresPrivateBtn');
-    if (fPrivBtn) {
-      fPrivBtn.onclick = function () {
-        if (window.PrismPrivateAgent) window.PrismPrivateAgent.open('position');
-      };
-    }
 
     bindFuturesResizer(document.getElementById('futuresCopilotResizer'));
 

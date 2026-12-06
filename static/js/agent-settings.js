@@ -3,11 +3,9 @@
   'use strict';
 
   const root = document.documentElement;
-  const entryKey = 'prism_agent_entry_variant';
-  const headerKey = 'prism_agent_header_variant';
+  const entryKey = 'prism_agent_entry_mode';
   const execKey = 'prism_copilot_exec_mode';
   const followKey = 'prism_copilot_follow';
-  const welcomeKey = 'prism_agent_scheme_picker_dismissed';
   const modules = {
     quote: '行情', futures: '期货', lhb: '龙虎榜', radar: '风向', intel: '情报',
     screener: '选股', library: '指标库', reports: '复盘'
@@ -33,24 +31,15 @@
   }
 
   function setEntryVariant(value, persist = true) {
-    const variant = value === 'spotlight' || value === 'rail' ? value : 'edge';
+    const variant = value === 'edge' || value === 'rail' ? value : 'spotlight';
     root.dataset.agentEntry = variant;
     if (persist) write(entryKey, variant);
     syncButtons(document, 'data-entry-variant', variant);
   }
 
-  function setHeaderVariant(value, persist = true) {
-    const variant = value === 'hybrid' ? value : 'unified';
-    root.dataset.agentHeader = variant;
-    if (persist) write(headerKey, variant);
-    syncButtons(document, 'data-header-variant', variant);
-  }
-
   setEntryVariant(read(entryKey), false);
-  setHeaderVariant(read(headerKey), false);
   window.addEventListener('storage', event => {
     if (event.key === entryKey) setEntryVariant(event.newValue, false);
-    if (event.key === headerKey) setHeaderVariant(event.newValue, false);
   });
 
   function followEnabled() {
@@ -98,7 +87,7 @@
     if (dialog?.open) dialog.close();
   }
 
-  function open({schemes = false} = {}) {
+  function open() {
     const dialog = byId('copilotSettingsDialog');
     if (!dialog) return;
     syncControls();
@@ -106,10 +95,6 @@
     if (!dialog.open) dialog.showModal();
     const body = dialog.querySelector('.agent-settings-body');
     if (body) body.scrollTop = 0;
-    if (schemes) {
-      byId('agentSettingsSchemes')?.scrollIntoView({block: 'start'});
-      dialog.querySelector('[data-entry-variant="' + root.dataset.agentEntry + '"]')?.focus({preventScroll: true});
-    }
     window.PrismUserModel?.refresh?.().then(syncStatus);
   }
 
@@ -128,9 +113,8 @@
     }
     const button = event.target.closest('button');
     if (!button) return;
-    const {entryVariant, headerVariant, execMode, agentResponse, agentSettingsAction} = button.dataset;
+    const {entryVariant, execMode, agentResponse, agentSettingsAction} = button.dataset;
     if (entryVariant) setEntryVariant(entryVariant);
-    if (headerVariant) setHeaderVariant(headerVariant);
     if (execMode) {
       if (window.PrismActionBus) window.PrismActionBus.setExecMode(execMode);
       else write(execKey, execMode);
@@ -155,15 +139,15 @@
     actions = callbacks;
     byId('copilotSettingsDialog')?.addEventListener('click', onSettingsClick);
     syncButtons(document, 'data-entry-variant', root.dataset.agentEntry);
-    syncButtons(document, 'data-header-variant', root.dataset.agentHeader);
     syncControls();
     syncStatus();
   }
 
-  function updateEntry({module, open: isOpen, topbar, rail, label, hint}) {
+  function updateEntry({module, open: isOpen, topbar, rail, label, modTag, hint}) {
     const name = modules[module] || modules.quote;
     if (label) label.textContent = '随行 Agent · 已联动' + name;
-    if (hint) hint.textContent = '跨全模块随行 Agent · 当前已接入「' + name + '」，点击提问或代操作工作台…';
+    if (modTag) modTag.textContent = '已联动：' + name;
+    if (hint) hint.textContent = '当前已同步「' + name + '」盘面上下文，点击提问或让 Agent 代操作工作台…';
     for (const button of [topbar, rail]) {
       if (!button) continue;
       button.classList.toggle('is-active', isOpen);
@@ -175,33 +159,16 @@
     const pills = Object.entries(modules).filter(([id]) => id === module || canNavigate(id)).map(([id, label]) =>
       '<button type="button" class="cp-module-pill' + (id === module ? ' is-current' : '') + '" data-agent-module="' + id + '"' +
       (id === module ? ' aria-current="true"' : '') + '>' + label + '</button>').join('');
-    const options = [['edge', '方案一', '右侧分屏拉手'], ['spotlight', '方案二', '底部居中唤起岛'], ['rail', '方案三', '左栏置顶席位']];
-    const picker = read(welcomeKey, true) === '1' ? '' :
-      '<div class="cp-entry-picker" role="group" aria-label="体验入口方案"><span>体验入口方案</span>' +
-      options.map(([id, label, title]) => '<button type="button" class="cp-entry-option' +
-        (root.dataset.agentEntry === id ? ' active' : '') + '" title="' + title + '" data-entry-variant="' + id +
-        '" aria-pressed="' + (root.dataset.agentEntry === id) + '">' + label + '</button>').join('') +
-      '<button type="button" class="cp-entry-preview" data-agent-welcome-action="preview" aria-label="收起面板查看入口效果">查看 ↗</button>' +
-      '<button type="button" class="copilot-icon-btn" data-agent-welcome-action="dismiss" aria-label="隐藏体验入口方案">✕</button></div>';
     return '<section class="cp-cross-module-card" aria-label="跨模块随行">' +
       '<strong>跨模块全域随行 · 同一会话不断线</strong><nav class="cp-module-pills" aria-label="联动工作区">' + pills + '</nav>' +
-      '<p>切换左侧任意工作区会自动同步当前盘面数据，并可让 Agent 直接代建指标、启动选股或定位图表。</p>' + picker + '</section>';
+      '<p>切换左侧任意工作区会自动同步当前盘面数据，并可让 Agent 直接代建指标、启动选股或定位图表。</p></section>';
   }
 
-  function bindWelcome(container, {navigate, closeCopilot}) {
+  function bindWelcome(container, {navigate}) {
     const card = container?.querySelector('.cp-cross-module-card');
     card?.addEventListener('click', event => {
-      const button = event.target.closest('button');
-      if (!button) return;
-      const {agentModule, entryVariant, agentWelcomeAction} = button.dataset;
-      if (agentModule && !button.classList.contains('is-current')) navigate?.(agentModule);
-      if (entryVariant) setEntryVariant(entryVariant);
-      if (agentWelcomeAction === 'preview') preview(closeCopilot);
-      if (agentWelcomeAction === 'dismiss') {
-        write(welcomeKey, '1', true);
-        button.closest('.cp-entry-picker').remove();
-        card.querySelector('.is-current')?.focus({preventScroll: true});
-      }
+      const button = event.target.closest('[data-agent-module]');
+      if (button && !button.classList.contains('is-current')) navigate?.(button.dataset.agentModule);
     });
   }
 

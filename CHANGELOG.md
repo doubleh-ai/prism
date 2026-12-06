@@ -19,9 +19,9 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- 行情与期货共用 Agent 控制中心，集中设置自动操作、跟随和推演深度，并直达仓位、画像及模型配置。三种跨模块入口和两种 Agent 顶栏布局支持即时切换。
+- 行情与期货默认使用底部居中的 Agent 浮岛，显示当前联动模块，并加入呼吸光环和定时扫光。控制中心保留右侧和左栏入口选项，抽屉统一为状态摘要与设置按钮。
 - 会话回答按需收藏至研报库，符合条件的深度研究提供归档提示。移除输入栏的「报告」按钮。
-- 行情和选股结果聚焦市场观察与研究分析。旧工作区链接回到行情，平台手册和导览按七大工作区更新，静态资源统一至 `?v=229`。
+- 行情和选股结果聚焦市场观察与研究分析。旧工作区链接回到行情，平台手册和导览按七大工作区更新，静态资源统一至 `?v=230`。
 
 ### Fixed
 
@@ -216,7 +216,7 @@ follows [Semantic Versioning](https://semver.org/).
 ## [v0.26.3] - 2026-11-27
 
 ### Changed
-- 重构 Prism Agent 为「双速投研副驾（敏捷随行 `compact` / 深度研报 `deep`）」架构：在随行 Copilot 输入栏新增 `⚡ 敏捷` / `📑 深度` 切换胶囊；敏捷模式首帧自动预注当前标的实时行情、估值、K 线结构与预置产业链快照，跳过耗时的全本年报 PDF 下载与多道审计复核，快速直出纯中文结构化结论。
+- 重构 Prism Agent 为「双速投研副驾（敏捷随行 `compact` / 深度研报 `deep`）」架构：在随行 Copilot 输入栏新增 `敏捷` / `深度` 切换胶囊；敏捷模式首帧自动预注当前标的实时行情、估值、K 线结构与预置产业链快照，跳过耗时的全本年报 PDF 下载与多道审计复核，快速直出纯中文结构化结论。
 - 放宽模型路由配额上限以适配带推理链的大模型（单次输出上限 `2048 → 16384`、单轮调用上限 `6 → 20`、时长上限 `180s → 600s`），并修复流式解析器在 `max_tokens` 截断未闭合块或已闭合工具调用块时触发 `provider_protocol_error` 导致任务中断的问题。
 - 隔离工具调用轮次的过渡草稿与最终正文：调用工具前的过渡性说明自动折叠归入「分析过程」，主气泡仅展示最终成型的简体中文回答，并在研究完成后自动刷新当前个股的「产业链与商品锚」卡片。
 - 修复云端个股「基本面数据暂不可用」问题：由腾讯行情接口直接秒级解析 PE(TTM)、PE(静态)、PB 与总市值；扩充预置产业链种子图谱，新增「AI算力与服务器（含工业富联、中际旭创、沪电股份等）」「人形机器人与精密制造」「电网设备与算力电力」赛道及其大宗商品期货锚。
@@ -1115,7 +1115,7 @@ follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed (UI redesign finishing)
 - **Icon rail**: conversation/market tabs separated into fixed 52px left column.
-- **Composer controls**: 🛠 tools / model selector / send button unified to 34px height.
+- **Composer controls**: tools / model selector / send button unified to 34px height.
 - **Skill drawer anchoring**: `position:absolute` pinned to button, closes on outside click.
 - **Sidebar width**: both modes now 264px (removed market-mode 300px override).
 - **Logo static**: Prism icon no longer toggles on click; collapse moved to ☰ button.

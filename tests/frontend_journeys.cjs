@@ -29,7 +29,15 @@ function delayed(app){const queue=[];app.api=(url,options)=>new Promise(resolve=
 const bar=close=>({ts:Date.parse('2026-10-21T00:00:00+08:00')/1000,open:close,close,low:close,high:close,volume:1});
 
 async function sharedAgentSettingsSwitchLive() {
-  const local = new Map(), session = new Map();
+  const local = new Map([['prism_agent_entry_variant', 'rail'], ['prism_agent_header_variant', 'hybrid']]);
+  const session = new Map();
+  const settingsMarkup = fs.readFileSync('templates/partials/agent-settings.html', 'utf8');
+  assert.deepEqual([...settingsMarkup.matchAll(/data-entry-variant="([^"]+)"/g)].map(match => match[1]),
+    ['spotlight', 'edge', 'rail']);
+  assert.doesNotMatch(settingsMarkup, /data-header-variant|Agent 顶栏布局/);
+  assert.match(template, /class="[^"]*\bagent-header-summary\b/);
+  assert.doesNotMatch(template, /agent-header-shortcut/);
+  assert.match(template, /id="copilotLauncherModTag">已联动：行情/);
   const withStorage = context => {
     for (const [scope, store] of [[context.localStorage, local], [context.sessionStorage, session]]) {
       scope.getItem = key => store.get(key) ?? null;
@@ -45,23 +53,30 @@ async function sharedAgentSettingsSwitchLive() {
   app._initCopilot();
   const entry = doc.getElementById('topbarAgentBtn');
   const label = doc.getElementById('topbarAgentText');
+  const tag = doc.getElementById('copilotLauncherModTag');
   const hint = doc.getElementById('copilotLauncherHint');
   const root = doc.documentElement.dataset;
-  assert.equal(root.agentEntry, 'edge');
-  assert.equal(root.agentHeader, 'unified');
+  assert.equal(root.agentEntry, 'spotlight');
   assert.equal(label.textContent, '随行 Agent · 已联动行情');
+  assert.equal(tag.textContent, '已联动：行情');
   app._mode = 'lhb';
   app._refreshCopilotContextBar();
   assert.equal(label.textContent, '随行 Agent · 已联动龙虎榜');
+  assert.equal(tag.textContent, '已联动：龙虎榜');
   app._mode = 'market';
   app._marketWorkspaceTab = 'library';
   app._refreshCopilotContextBar();
   assert.equal(label.textContent, '随行 Agent · 已联动指标库');
-  assert.match(hint.textContent, /当前已接入「指标库」/);
+  assert.equal(tag.textContent, '已联动：指标库');
+  assert.match(hint.textContent, /「指标库」.*点击提问/);
   app.openCopilot('docked', true);
   assert(entry.classList.contains('is-active'));
   assert.equal(entry.getAttribute('aria-expanded'), 'true');
-  assert.match(doc.getElementById('msgList').innerHTML, /is-current" data-agent-module="library"/);
+  const welcome = doc.getElementById('msgList').innerHTML;
+  assert.match(welcome, /cp-cross-module-card/);
+  assert.match(welcome, /is-current" data-agent-module="library"/);
+  assert.equal([...welcome.matchAll(/data-agent-module=/g)].length, 8);
+  assert.doesNotMatch(welcome, /cp-entry-picker|体验入口方案/);
   app.openCopilotSettings();
   assert(hub.open);
   const press = dataset => {
@@ -71,12 +86,7 @@ async function sharedAgentSettingsSwitchLive() {
   for (const variant of ['spotlight', 'edge', 'rail']) {
     press({entryVariant: variant});
     assert.equal(root.agentEntry, variant);
-    assert.equal(local.get('prism_agent_entry_variant'), variant);
-  }
-  for (const variant of ['hybrid', 'unified', 'hybrid']) {
-    press({headerVariant: variant});
-    assert.equal(root.agentHeader, variant);
-    assert.equal(local.get('prism_agent_header_variant'), variant);
+    assert.equal(local.get('prism_agent_entry_mode'), variant);
   }
   press({agentSettingsAction: 'follow'});
   assert.equal(ctx.PrismActionBus.followEnabled, false);
@@ -90,7 +100,6 @@ async function sharedAgentSettingsSwitchLive() {
   assert.equal(entry.getAttribute('aria-expanded'), 'false');
   const restored = env(withStorage);
   assert.equal(restored.doc.documentElement.dataset.agentEntry, 'rail');
-  assert.equal(restored.doc.documentElement.dataset.agentHeader, 'hybrid');
   assert.equal(restored.ctx.PrismActionBus.followEnabled, false);
 }
 
@@ -452,8 +461,10 @@ async function personaProposalHumanDecisionAndEscaping() {
     }
     return response({ok:true,decision:'accepted'});
   };
-  await app.loadPersona();
-  assert.match(doc.getElementById('copilotPersonaBtn').textContent,/价值基本面派/);
+  app._initCopilot();
+  await tick();
+  const personaStatus = doc.getElementById('copilotSettingsDialog').querySelector('[data-agent-status="persona"]');
+  assert.equal(personaStatus.textContent, '画像已启用');
   const banner=doc.getElementById('copilotProposalBar');
   assert.equal(banner.hidden,false);
   assert(!banner.innerHTML.includes('<img'));assert(banner.innerHTML.includes('&lt;img'));
