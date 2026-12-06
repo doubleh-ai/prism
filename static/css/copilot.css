@@ -8283,7 +8283,73 @@ dialog.omni-dialog {
   }
 }
 
-/* Agent workbench follow and message-level receipts. */
+/* Agent workbench controls and message-level receipts. */
+.composer-exec-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 2px 7px;
+  margin-bottom: 6px;
+  border-bottom: 1px dashed var(--border, #dfe5da);
+}
+.composer-exec-strip__info {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+}
+.composer-exec-strip__title {
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+}
+.composer-exec-strip__desc { color: var(--text2); }
+.copilot-exec-toggle {
+  display: inline-flex;
+  flex-shrink: 0;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg2);
+}
+.copilot-exec-toggle .exec-opt {
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 4px 9px;
+  background: transparent;
+  color: var(--text2);
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.copilot-exec-toggle .exec-opt:hover { color: var(--text); }
+.copilot-exec-toggle .exec-opt.active {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+html.dark .copilot-exec-toggle .exec-opt.active { color: var(--bg); }
+
+.main::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 81;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--accent, #2d6b58) 48%, transparent);
+  transition: opacity 220ms ease;
+}
+.main.is-agent-controlling::after { opacity: 1; }
+
 .main > .copilot-follow-bar {
   position: absolute;
   z-index: 55;
@@ -8292,6 +8358,7 @@ dialog.omni-dialog {
   transform: translateX(-50%);
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 7px;
   width: max-content;
   max-width: calc(100% - 26px);
@@ -8305,9 +8372,38 @@ dialog.omni-dialog {
   pointer-events: none;
   transition: opacity 180ms ease;
 }
+/* Keep the controls reachable even when the desktop drawer overlaps the workbench. */
+body:has(#copilotShell[data-copilot-state="docked"]) {
+  --follow-drawer-width: var(--copilot-w, 480px);
+}
+body:has(#copilotShell[data-copilot-state="expanded"]) {
+  --follow-drawer-width: min(820px, calc(100vw - 68px));
+}
+body:has(#copilotShell[data-copilot-state]:not([data-copilot-state="closed"])) .main > .copilot-follow-bar {
+  position: fixed;
+  z-index: 990;
+  left: max(173px, calc((100vw - var(--follow-drawer-width, 0px)) / 2));
+  max-width: max(320px, calc(100vw - var(--follow-drawer-width, 0px) - 26px));
+}
 .copilot-follow-bar [data-follow-status] {
+  flex: 1 1 155px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.copilot-follow-dot,
+.agent-virtual-cursor__dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent, #2d6b58);
+}
+.copilot-follow-bar.is-controlling .copilot-follow-dot {
+  animation: agent-control-dot 1.6s ease-out infinite;
+}
+@keyframes agent-control-dot {
+  from { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  70%, to { box-shadow: 0 0 0 5px transparent; }
 }
 .copilot-follow-bar.is-fading {
   opacity: 0;
@@ -8322,6 +8418,7 @@ dialog.omni-dialog {
 }
 .copilot-follow-bar button,
 .copilot-action-receipt button,
+.copilot-manifest-replay,
 .chat-archive-prompt button,
 .message-archive-action {
   appearance: none;
@@ -8333,16 +8430,20 @@ dialog.omni-dialog {
   color: var(--accent, #2d6b58);
   font: inherit;
   font-weight: 650;
+  white-space: nowrap;
   cursor: pointer;
 }
 .copilot-follow-bar button:hover,
 .copilot-action-receipt button:hover,
+.copilot-manifest-replay:hover,
 .chat-archive-prompt button:hover,
 .message-archive-action:hover {
   background: color-mix(in srgb, var(--accent, #2d6b58) 10%, transparent);
 }
 .copilot-follow-bar button:focus-visible,
 .copilot-action-receipt button:focus-visible,
+.copilot-manifest-replay:focus-visible,
+.copilot-exec-toggle .exec-opt:focus-visible,
 .chat-archive-prompt button:focus-visible,
 .message-archive-action:focus-visible {
   outline: 2px solid var(--accent, #2d6b58);
@@ -8358,13 +8459,13 @@ dialog.omni-dialog {
   white-space: nowrap;
 }
 .message-archive-action:disabled,
+.copilot-manifest-replay:disabled,
 .chat-archive-prompt button:disabled {
   cursor: wait;
   opacity: 0.65;
 }
 .msg-card__extras { padding: 0 14px 12px; }
-.chat-archive-prompt,
-.copilot-action-receipt {
+.chat-archive-prompt {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -8386,8 +8487,159 @@ dialog.omni-dialog {
 }
 .chat-archive-prompt .chat-archive-prompt__primary:hover { filter: brightness(1.12); }
 .chat-archive-prompt.is-saved { color: var(--accent, #2d6b58); }
-.copilot-action-receipt { margin-bottom: 6px; }
-.copilot-action-receipt:last-child { margin-bottom: 0; }
+
+.copilot-change-manifest {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg));
+  color: var(--text);
+}
+.copilot-change-manifest__hd {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px 8px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 16%, var(--border));
+  font-size: 11.5px;
+}
+.copilot-change-manifest__meta,
+.receipt-kind {
+  border-radius: 999px;
+  padding: 1px 7px;
+  color: var(--text2);
+  background: var(--bg3);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.copilot-manifest-replay { margin-left: auto; }
+.copilot-action-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px 8px;
+  padding: 5px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.copilot-action-receipt + .copilot-action-receipt {
+  border-top: 1px solid var(--border);
+}
+.receipt-step {
+  color: var(--text2);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding-top: 1px;
+}
+.receipt-kind.is-write { color: var(--verify); background: var(--verify-bg); }
+.receipt-kind.is-task { color: var(--secondhand); background: var(--secondhand-bg); }
+.receipt-body {
+  flex: 1 1 150px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.receipt-title { font-weight: 600; }
+.receipt-summary { color: var(--text2); font-size: 11px; }
+.copilot-action-receipt button { margin-left: auto; padding-block: 1px; }
+
+.agent-cursor-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 940;
+  pointer-events: none;
+  overflow: hidden;
+}
+.agent-cursor-stage[hidden] { display: none; }
+.agent-virtual-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  color: var(--accent, #2d6b58);
+  transform: translate3d(var(--cursor-x, -100px), var(--cursor-y, -100px), 0);
+  transition: transform var(--cursor-move-ms, 820ms) cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+  will-change: transform;
+  filter: drop-shadow(0 4px 12px rgba(16, 24, 20, 0.22));
+}
+.agent-virtual-cursor.is-entering {
+  animation: agent-cursor-enter var(--cursor-enter-ms, 260ms) ease-out backwards;
+}
+@keyframes agent-cursor-enter { from { opacity: 0; } }
+.agent-virtual-cursor__arrow {
+  transform-origin: 5px 4px;
+  transition: transform 120ms ease;
+}
+.agent-virtual-cursor.is-clicking .agent-virtual-cursor__arrow { transform: scale(0.84); }
+.agent-virtual-cursor__badge {
+  position: absolute;
+  top: var(--cursor-badge-y, 10px);
+  left: calc(100% + 6px);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: var(--cursor-badge-max-width, 260px);
+  padding: 4px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.14);
+}
+.agent-virtual-cursor__badge [data-cursor-label] {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.agent-virtual-cursor__dot { width: 6px; height: 6px; }
+.agent-virtual-cursor.is-flipped-x .agent-virtual-cursor__badge {
+  left: auto;
+  right: calc(100% + 6px);
+}
+.agent-click-ripple,
+.agent-click-ripple::after {
+  border: 2px solid var(--accent, #2d6b58);
+  border-radius: 50%;
+  animation: agent-click-ripple 560ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+.agent-click-ripple {
+  position: fixed;
+  box-sizing: border-box;
+  width: 34px;
+  height: 34px;
+  margin: -17px 0 0 -17px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.agent-click-ripple::after {
+  position: absolute;
+  content: "";
+  inset: -2px;
+  animation-duration: 480ms;
+  animation-delay: 80ms;
+  animation-fill-mode: both;
+}
+@keyframes agent-click-ripple {
+  from { transform: scale(0.35); opacity: 0.9; }
+  to { transform: scale(1.5); opacity: 0; }
+}
+.agent-step-target {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
 
 .agent-focus-pulse {
   outline: 2px solid var(--accent, #2d6b58);
@@ -8399,11 +8651,22 @@ dialog.omni-dialog {
   100% { outline-color: transparent; }
 }
 @media (max-width: 900px) {
-  .main > .copilot-follow-bar { display: none; }
+  .main > .copilot-follow-bar,
+  .agent-cursor-stage,
+  .copilot-manifest-replay { display: none; }
   .copilot-action-receipt button,
   .chat-archive-prompt button { min-height: 30px; }
 }
+@media (max-width: 520px) {
+  .composer-exec-strip__desc { display: none; }
+}
 @media (prefers-reduced-motion: reduce) {
-  .copilot-follow-bar { transition: none; }
-  .agent-focus-pulse { animation: none; }
+  .copilot-follow-bar,
+  .main::after,
+  .agent-virtual-cursor__arrow { transition: none; }
+  .agent-focus-pulse,
+  .agent-virtual-cursor.is-entering,
+  .agent-click-ripple,
+  .copilot-follow-bar.is-controlling .copilot-follow-dot { animation: none; }
+  .agent-click-ripple::after { display: none; }
 }

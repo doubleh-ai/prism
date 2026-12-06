@@ -759,16 +759,16 @@ Object.assign(App, {
     if (window.PrismActionBus) html = window.PrismActionBus.renderReceipts(message._actionReceipts || []);
     if (streaming || !this._canArchiveMessage(message)) return html;
     if (message._archiveJustSaved && message._archivedReportId) {
-      return html + '<section class="chat-archive-prompt is-saved" aria-label="研报归档">' +
-        '<span role="status">✓ 已存入研报库</span><button type="button" onclick="App._viewArchivedMessage(this)">前往查看 ↗</button></section>';
+      return '<section class="chat-archive-prompt is-saved" aria-label="研报归档">' +
+        '<span role="status">✓ 已存入研报库</span><button type="button" onclick="App._viewArchivedMessage(this)">前往查看 ↗</button></section>' + html;
     }
     if (!message._reportWorthy || message._archivedReportId || this._isArchivePromptDismissed(message)) return html;
-    return html + '<section class="chat-archive-prompt" aria-label="研报归档建议">' +
+    return '<section class="chat-archive-prompt" aria-label="研报归档建议">' +
       '<p>本篇包含完整实证数据与推演逻辑，建议留档以便后续复盘对账</p><div class="chat-archive-prompt__actions">' +
       '<button type="button" class="chat-archive-prompt__primary" onclick="App._archiveMessage(this)"' +
       (message._archivePending ? ' disabled>归档中…' : '>存入研报库') + '</button>' +
       '<button type="button" onclick="App._exportMsg(this)">导出报告</button>' +
-      '<button type="button" onclick="App._dismissArchivePrompt(this)">忽略</button></div></section>';
+      '<button type="button" onclick="App._dismissArchivePrompt(this)">忽略</button></div></section>' + html;
   },
 
   _updateMessageExtras: function(message) {

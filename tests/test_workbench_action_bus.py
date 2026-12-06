@@ -91,6 +91,7 @@ async def test_manual_and_universal_tool_discover_new_registration(monkeypatch, 
             assert action_id in definition["input_schema"]["properties"]["action_id"]["description"]
             manual = await tools.execute("platform_guide", {"topic": "copilot_actions"}, "manual")
             chapter = manual["data"]["chapters"][0]
+            assert any("慢速演示" in detail and "极速直达" in detail for detail in chapter["details"])
             assert {
                 action["action_id"]: action["params_schema"] for action in chapter["available_actions"]
             } == {key: registered.schema.model_json_schema() for key, registered in WORKBENCH_ACTIONS.items()}
@@ -130,9 +131,39 @@ async def test_actions_respect_indicator_ownership_and_add_watchlist_idempotentl
     result = await execute_workbench_action(context, "watchlist.add", args)
     assert result["added"] == [{"ticker": "000001", "name": "合成证券"}]
     assert result["ui_intent"]["params"]["reload_watchlist"] is True
-    assert (await execute_workbench_action(context, "watchlist.add", args))["added"] == []
+    assert result["ui_intent"]["change_kind"] == "write"
+    assert result["ui_intent"]["summary"] == "新增 1 只自选：合成证券(000001)"
+    repeated = await execute_workbench_action(context, "watchlist.add", args)
+    assert repeated["added"] == []
+    assert repeated["ui_intent"]["change_kind"] == "write"
+    assert repeated["ui_intent"]["summary"] == "标的已在自选池中，未重复写入"
     assert [row["ticker"] for row in get_watchlist(username)] == ["000001"]
     assert not get_watchlist("peer")
+
+
+async def test_navigation_intent_describes_destination(test_user):
+    result = await execute_workbench_action(
+        {"username": test_user["username"]},
+        "workspace.navigate",
+        {"view": "futures", "tab": "global", "symbol": "HF_CL"},
+    )
+    assert result["ui_intent"]["change_kind"] == "navigate"
+    assert result["ui_intent"]["summary"] == "切换工作区：期货工作区 · 子面板：global · 标的：HF_CL"
+
+
+async def test_watchlist_receipt_keeps_sample_codes_with_long_names(test_user, monkeypatch):
+    tickers = [f"{value:06d}" for value in range(1, 6)]
+    monkeypatch.setattr(
+        scanner, "reference_names", lambda codes: {code: "合成证券名称" * 13 for code in codes}
+    )
+    result = await execute_workbench_action(
+        {"username": test_user["username"]}, "watchlist.add", {"tickers": tickers}
+    )
+    intent = result["ui_intent"]
+    summary = intent["summary"]
+    assert intent["params"]["added_tickers"] == tickers
+    assert len(summary) <= 160 and summary.endswith(" 等")
+    assert all(f"({ticker})" in summary for ticker in tickers[:4])
 
 
 _BREAKOUT_FORMULA = """{ 指标名称：定妖起爆 }
@@ -176,6 +207,10 @@ async def test_tongdaxin_breakout_creates_evaluates_and_scans(escaped, client, a
     context = {"username": "testuser"}
     created = await execute_workbench_action(context, "indicator.create", {"input_text": formula})
     indicator_id = created["indicator_id"]
+    intent = created["ui_intent"]
+    assert intent["change_kind"] == "write"
+    assert intent["params"] == {"indicator_id": indicator_id, "indicator_name": "定妖起爆"}
+    assert intent["summary"] == "写入指标库：定妖起爆 · 类型：信号选股 · 适用范围：沪深主板"
     [indicator] = indicators.load_owned_indicators("testuser", [indicator_id])
     assert indicator["dsl"] == draft["dsl"]
     assert indicator["plan"]["boards"] == ["main"]
@@ -234,6 +269,11 @@ async def test_tongdaxin_breakout_creates_evaluates_and_scans(escaped, client, a
     )
     scan = await execute_workbench_action(
         context, "screener.scan", {"indicator_ids": [indicator_id, second["id"]], "trigger_window": 1}
+    )
+    assert scan["ui_intent"]["change_kind"] == "task"
+    assert (
+        scan["ui_intent"]["summary"]
+        == "扫描指标：定妖起爆 + 沪市茅台 · 日线 · 回溯 1 根 K 线 · 范围：主板（沪市）"
     )
     job = scanner.get_job(scan["job_id"], "testuser")
     assert job["config"]["boards"] == ["main"]
@@ -376,6 +416,12 @@ async def test_create_scan_focus_stream_delivers_live_owned_intents(
         "market.focus_ticker",
     ]
     assert all(intent["protocol"] == "prism.ui_intent.v1" for intent in intents)
+    assert [intent["change_kind"] for intent in intents] == ["write", "task", "navigate"]
+    assert [intent["summary"] for intent in intents] == [
+        "写入指标库：高于五日线 · 类型：信号选股 · 适用范围：全市场 A 股",
+        "扫描指标：高于五日线 · 日线 · 回溯 3 根 K 线 · 范围：合成候选池",
+        "定位个股：000001 · 周期：周线 · 叠加指标：高于五日线",
+    ]
     assert intents[-1]["params"] == {
         "ticker": "000001",
         "period": "1w",

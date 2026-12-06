@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"可请 Agent 创建指标、扫描候选股或打开个股 K 线。桌面可暂停跟随，手机可从对话中的操作回执跳转。"},
+      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"可请 Agent 创建指标、扫描候选股或打开个股 K 线。桌面用「慢速演示」观看虚拟鼠标逐步操作，或用「极速直达」直接完成后查看回复末尾的修改清单。手机可从操作回执打开现场。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},

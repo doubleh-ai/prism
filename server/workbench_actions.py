@@ -32,9 +32,24 @@ from .work_lifecycle import LifecycleError, get_manager
 UI_INTENT_PROTOCOL = "prism.ui_intent.v1"
 IntentEmitter = Callable[[dict[str, Any]], None]
 Period = Literal["1d", "1w", "1m"]
+ChangeKind = Literal["write", "task", "navigate"]
 IndicatorId = Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 View = Literal["market", "futures", "lhb", "radar", "intel", "screener", "indicators", "reports"]
 ViewToken = Annotated[str, Field(max_length=40, pattern=r"^[A-Za-z0-9_.-]*$")]
+_SUMMARY_LIMIT = 160
+_PERIOD_LABELS = {"1d": "日线", "1w": "周线", "1m": "月线"}
+_BOARD_LABELS = {"main": "主板", "gem": "创业板", "star": "科创板", "bse": "北交所"}
+_MARKET_LABELS = {"SH": "沪市", "SZ": "深市", "BJ": "北交所"}
+_VIEW_LABELS = {
+    "market": "行情工作区",
+    "futures": "期货工作区",
+    "lhb": "盘后龙虎榜",
+    "radar": "市场雷达",
+    "intel": "圈内情报",
+    "screener": "全市场选股",
+    "indicators": "指标实验室",
+    "reports": "研究与复盘",
+}
 _VIEW_FEATURES = {"screener": "quant_screener", "indicators": "indicator_lab"}
 
 
@@ -117,6 +132,8 @@ def _intent(
     params: dict[str, Any],
     *,
     focus_id: str | None = None,
+    change_kind: ChangeKind | None = None,
+    summary: str | None = None,
     emit_intent: IntentEmitter | None = None,
 ) -> dict[str, Any]:
     envelope = {
@@ -128,9 +145,34 @@ def _intent(
     }
     if focus_id is not None:
         envelope["focus_id"] = focus_id
+    if change_kind is not None:
+        envelope["change_kind"] = change_kind
+    if summary is not None:
+        envelope["summary"] = _shorten(summary, _SUMMARY_LIMIT)
     if emit_intent is not None:
         emit_intent(envelope)
     return envelope
+
+
+def _shorten(value: str, limit: int) -> str:
+    return value if len(value) <= limit else f"{value[: limit - 1]}…"
+
+
+def _scope_description(
+    universe: str, boards: list[str], markets: list[str], candidate_label: str = ""
+) -> str:
+    if universe == "watchlist":
+        return "自选股池"
+    if universe == "custom":
+        return candidate_label or "候选股池"
+    if boards == ["main"] and {"SH", "SZ"}.issubset(markets):
+        return "沪深主板"
+    if boards == list(SCAN_BOARDS) and markets == list(SCAN_MARKETS):
+        return "全市场 A 股"
+    board_label = "/".join(_BOARD_LABELS[board] for board in boards)
+    if markets == list(SCAN_MARKETS) or (markets == ["SH", "SZ"] and "bse" not in boards):
+        return board_label
+    return f"{board_label}（{'/'.join(_MARKET_LABELS[market] for market in markets)}）"
 
 
 async def _create_indicator(context, params: CreateIndicatorParams, *, emit_intent=None) -> dict:
@@ -166,6 +208,12 @@ async def _create_indicator(context, params: CreateIndicatorParams, *, emit_inte
         ),
     )
     indicator_id = saved["id"]
+    scope_desc = _scope_description(
+        enriched["plan"]["universe"],
+        _scan_plan_scope([enriched], "boards", SCAN_BOARDS),
+        _scan_plan_scope([enriched], "markets", SCAN_MARKETS),
+    )
+    kind_cn = "信号选股" if kind == "signal" else "图表画线"
     return {
         "indicator_id": indicator_id,
         "name": name,
@@ -177,8 +225,10 @@ async def _create_indicator(context, params: CreateIndicatorParams, *, emit_inte
             "indicator.create",
             f"已创建指标「{name}」",
             "indicators",
-            {"indicator_id": indicator_id},
+            {"indicator_id": indicator_id, "indicator_name": name},
             focus_id=indicator_id,
+            change_kind="write",
+            summary=f"写入指标库：{name} · 类型：{kind_cn} · 适用范围：{scope_desc}",
             emit_intent=emit_intent,
         ),
     }
@@ -236,12 +286,21 @@ async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
         "watchlist": "自选股",
         "custom": candidate_label or "候选股池",
     }[scope]
+    scope_desc = _scope_description(scope, request.boards, request.markets, candidate_label)
+    criteria = (
+        f" · {_PERIOD_LABELS[params.period]} · 回溯 {params.trigger_window} 根 K 线 · 范围：{scope_desc}"
+    )
+    names = " + ".join(item["name"] for item in selected[:2])
+    more = " 等" if len(selected) > 2 else ""
+    names = _shorten(names, _SUMMARY_LIMIT - len("扫描指标：") - len(criteria) - len(more))
     intent = _intent(
         "screener.scan",
         f"已启动{scope_label}扫描",
         "screener",
         {"job_id": job_id, "indicator_ids": indicator_ids, "candidate_label": candidate_label},
         focus_id=job_id,
+        change_kind="task",
+        summary=f"扫描指标：{names}{more}{criteria}",
         emit_intent=emit_intent,
     )
     loop = asyncio.get_running_loop()
@@ -274,10 +333,12 @@ async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
 
 
 async def _focus_ticker(context, params: FocusTickerParams, *, emit_intent=None) -> dict:
+    summary = f"定位个股：{params.ticker} · 周期：{_PERIOD_LABELS[params.period]}"
     if params.indicator_id:
         (indicator,) = indicators.load_owned_indicators(context["username"], [params.indicator_id])
         if uses_quant_pro_dsl(indicator["dsl"]):
             indicators._require_quant_formula_access(context["username"])
+        summary += f" · 叠加指标：{indicator['name']}"
     values = params.model_dump()
     return {
         **values,
@@ -287,9 +348,25 @@ async def _focus_ticker(context, params: FocusTickerParams, *, emit_intent=None)
             "market",
             values,
             focus_id=params.ticker,
+            change_kind="navigate",
+            summary=summary,
             emit_intent=emit_intent,
         ),
     }
+
+
+def _watchlist_summary(added: list[dict[str, str]]) -> str:
+    if not added:
+        return "标的已在自选池中，未重复写入"
+    shown = added[:4]
+    prefix = f"新增 {len(added)} 只自选："
+    more = " 等" if len(added) > len(shown) else ""
+    entries = "、".join(f"{item['name']}({item['ticker']})" for item in shown)
+    if len(prefix) + len(entries) + len(more) > _SUMMARY_LIMIT:
+        # Keep each six-digit code visible even when long names need shortening.
+        name_limit = (_SUMMARY_LIMIT - len(prefix) - len(more) + 1) // len(shown) - 9
+        entries = "、".join(f"{_shorten(item['name'], name_limit)}({item['ticker']})" for item in shown)
+    return f"{prefix}{entries}{more}"
 
 
 async def _add_watchlist(context, params: AddWatchlistParams, *, emit_intent=None) -> dict:
@@ -320,6 +397,8 @@ async def _add_watchlist(context, params: AddWatchlistParams, *, emit_intent=Non
             f"已将 {len(added)} 只证券加入自选" if added else "这些证券已在自选列表中",
             "market",
             {"reload_watchlist": True, "added_tickers": [item["ticker"] for item in added]},
+            change_kind="write",
+            summary=_watchlist_summary(added),
             emit_intent=emit_intent,
         ),
     }
@@ -328,22 +407,20 @@ async def _add_watchlist(context, params: AddWatchlistParams, *, emit_intent=Non
 async def _navigate(context, params: NavigateParams, *, emit_intent=None) -> dict:
     if feature := _VIEW_FEATURES.get(params.view):
         require_user_feature(context["username"], feature)
+    view_cn = _VIEW_LABELS[params.view]
+    summary = f"切换工作区：{view_cn}"
+    if params.tab:
+        summary += f" · 子面板：{params.tab}"
+    if params.symbol:
+        summary += f" · 标的：{params.symbol}"
     return {
         "ui_intent": _intent(
             "workspace.navigate",
-            "已打开"
-            + {
-                "market": "行情工作区",
-                "futures": "期货工作区",
-                "lhb": "盘后龙虎榜",
-                "radar": "市场雷达",
-                "intel": "圈内情报",
-                "screener": "全市场选股",
-                "indicators": "指标实验室",
-                "reports": "研究与复盘",
-            }[params.view],
+            f"已打开{view_cn}",
             params.view,
             {"tab": params.tab, "symbol": params.symbol},
+            change_kind="navigate",
+            summary=summary,
             emit_intent=emit_intent,
         )
     }

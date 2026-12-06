@@ -11,12 +11,13 @@ function element() {
     classList:{add(...n){n.forEach(x=>classes.add(x));},remove(...n){n.forEach(x=>classes.delete(x));},contains(n){return classes.has(n);},toggle(n,on){if(on===undefined)on=!classes.has(n);on?classes.add(n):classes.delete(n);return on;}},
     addEventListener(){},setAttribute(k,v){attributes[k]=v;},getAttribute(k){return attributes[k]||'';},removeAttribute(k){delete attributes[k];},querySelectorAll(){return [];},querySelector(s){if(!children.has(s))children.set(s,element());return children.get(s);},appendChild(){},contains(el){return el===this;},remove(){},focus(){},scrollTo(){},scrollIntoView(){},showModal(){this.open=true;},close(){this.open=false;}};
 }
-function env() {
+function env(setup = () => {}) {
   const elements=new Map(),timers=new Map(),listeners={},storageReads=[],charts=[];let timer=0;
   const doc={cookie:'',hidden:false,visibilityState:'visible',documentElement:element(),body:{dataset:{}},addEventListener(k,fn){(listeners[k]||=[]).push(fn);},querySelectorAll(){return [];},querySelector(){return null;},createElement:element,getElementById(id){if(!elements.has(id))elements.set(id,element());return elements.get(id);}};
   const ctx={console,document:doc,marked:marked.marked,TextEncoder,TextDecoder,URL,URLSearchParams,Intl,Date,JSON,Map,Set,Promise,AbortController,Event:class{},
     navigator:{},location:{href:'',pathname:'/prism',search:''},localStorage:{getItem(k){storageReads.push(k);return null;},setItem(){},removeItem(){}},sessionStorage:{getItem(){return null;},setItem(){},removeItem(){}},matchMedia(){return {matches:false};},addEventListener(){},getComputedStyle(){return {getPropertyValue(){return '';}};},requestAnimationFrame(){return 1;},cancelAnimationFrame(){},setTimeout(fn,delay){timers.set(++timer,{fn,delay});return timer;},clearTimeout(id){timers.delete(id);},setInterval(){return 1;},clearInterval(){},fetch(){throw new Error('Network is forbidden in frontend regression');},confirm(){return true;},NodeFilter:{SHOW_TEXT:4},echarts:{init(){const chart={setOption(o){this.option=o;},dispose(){},resize(){},dispatchAction(){}};charts.push(chart);return chart;}}};
   ctx.window=ctx;vm.createContext(ctx);
+  setup(ctx);
   for(const script of scripts)vm.runInContext(fs.readFileSync('static/js/'+script,'utf8'),ctx,{filename:script});
   const app=ctx.App;app.user='test-owner';app._toast=()=>{};app._closeMobileSidebar=()=>{};app._renderWatchlist=()=>{};app._refreshWatchlist=()=>{};
   const rawApi=app.api;app.api=()=>{throw new Error('Unexpected API call');};
@@ -601,6 +602,7 @@ async function followWorkbenchIntentsWithManualAndMobileControls() {
   ctx.Date = class extends Date { static now() { return now; } };
   ctx.sessionStorage.setItem = (key, value) => events.push([key, value]);
   const actionBus = ctx.PrismActionBus;
+  actionBus.setExecMode('fast', {silent:true});
   const banner = doc.getElementById('copilotFollowBar');
   const status = banner.querySelector('[data-follow-status]');
   const intent = (view, label, params) => ({protocol:'prism.ui_intent.v1', action_id:'test.action', view, label, params});
@@ -651,6 +653,7 @@ async function followWorkbenchIntentsWithManualAndMobileControls() {
   app.renderAll();
   const receipt = doc.getElementById('msgList').innerHTML;
   assert.match(receipt, /收起对话查看现场/);
+  assert.doesNotMatch(receipt, /慢速回放/);
   assert.match(receipt, /&lt;img/);
   assert.doesNotMatch(receipt, /<img src=x/);
   assert(!events.some(item => item[0] === 'ticker'));
@@ -659,4 +662,215 @@ async function followWorkbenchIntentsWithManualAndMobileControls() {
   assert.deepEqual(events.slice(-4), [['close-copilot'], ['ticker','600519','1w'], ['indicators'], ['overlay','volume-breakout']]);
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+async function dualModeGuidedCursorAndChangeManifest() {
+  const storage = new Map(), clock = new Map(), modeButtons = {};
+  const rippleNodes = new Set();
+  const main = element(), railButton = element(), indicatorCard = element();
+  indicatorCard.dataset.indicatorId = 'breakout';
+  let now = 10000, nextTimer = 0, scrolled = false;
+  indicatorCard.scrollIntoView = () => { scrolled = true; };
+
+  function place(node, left, top, width, height) {
+    node.getBoundingClientRect = () => ({left, top, width, height, right:left + width, bottom:top + height});
+  }
+
+  const {app, ctx, doc, listeners} = env(context => {
+    const document = context.document;
+    const stage = document.getElementById('agentCursorStage');
+    const cursor = document.getElementById('agentVirtualCursor');
+    const toggle = document.getElementById('copilotExecModeToggle');
+    stage.hidden = true;
+    stage.appendChild = node => {
+      rippleNodes.add(node);
+      node.remove = () => rippleNodes.delete(node);
+      return node;
+    };
+    cursor.style.setProperty = (name, value) => { cursor.style[name] = value; };
+
+    for (const [markup, mode] of template.matchAll(/<button\b[^>]*\bdata-exec-mode="(guided|fast)"[^>]*>/g)) {
+      const button = element();
+      const onclick = markup.match(/onclick="([^"]+)"/)[1];
+      button.dataset.execMode = mode;
+      button.onclick = vm.runInContext(`(function () { ${onclick}; })`, context);
+      modeButtons[mode] = button;
+    }
+    toggle.querySelectorAll = () => Object.values(modeButtons);
+    const targets = new Map([
+      ['.main', main],
+      ['.icon-rail-btn[data-workbench-view="indicators"]', railButton],
+      ['.indicator-card[data-indicator-id="breakout"]', indicatorCard],
+    ]);
+    document.querySelector = selector => targets.get(selector) || null;
+    document.querySelectorAll = selector => selector === '.indicator-card[data-indicator-id]' ? [indicatorCard] : [];
+    place(main, 60, 0, 960, 900);
+    place(document.getElementById('copilotShell'), 1020, 0, 420, 900);
+    place(railButton, 8, 110, 40, 40);
+    place(indicatorCard, 120, 245, 240, 80);
+    place(document.getElementById('indicatorPreview'), 890, 190, 470, 450);
+    context.innerWidth = 1440;
+    context.innerHeight = 900;
+    context.localStorage.getItem = key => storage.get(key) ?? null;
+    context.localStorage.setItem = (key, value) => storage.set(key, value);
+    context.Date = class extends Date { static now() { return now; } };
+    context.setTimeout = (fn, delay = 0) => { clock.set(++nextTimer, {fn, at:now + delay}); return nextTimer; };
+    context.clearTimeout = id => clock.delete(id);
+  });
+
+  async function advanceUntil(predicate, description) {
+    await tick();
+    for (let attempts = 0; !predicate() && attempts < 60; attempts++) {
+      const next = [...clock].sort((a, b) => a[1].at - b[1].at)[0];
+      assert(next, `No timer left while waiting for ${description}`);
+      const [id, timer] = next;
+      clock.delete(id);
+      now = timer.at;
+      timer.fn();
+      await tick();
+    }
+    assert(predicate(), `Did not reach ${description}`);
+  }
+
+  const actionBus = ctx.PrismActionBus;
+  const stage = doc.getElementById('agentCursorStage');
+  const cursor = doc.getElementById('agentVirtualCursor');
+  const cursorLabel = cursor.querySelector('[data-cursor-label]');
+  const banner = doc.getElementById('copilotFollowBar');
+  const status = banner.querySelector('[data-follow-status]');
+  const quickMode = banner.querySelector('[data-follow-mode]');
+  const jump = banner.querySelector('[data-follow-jump]');
+  const hint = doc.getElementById('copilotExecModeHint');
+  const controlling = () => actionBus.isControlling && main.classList.contains('is-agent-controlling') &&
+    banner.classList.contains('is-controlling') && !stage.hidden;
+  const released = () => !actionBus.isControlling && !main.classList.contains('is-agent-controlling') &&
+    !banner.classList.contains('is-controlling') && stage.hidden;
+  const intent = (action_id, view, label, params, change_kind, summary) => ({
+    protocol:'prism.ui_intent.v1', action_id, view, label, params, change_kind, summary,
+  });
+  const indicator = intent('indicator.create', 'indicators', '新增指标',
+    {indicator_id:'breakout', indicator_name:'定妖起爆'}, 'write',
+    '写入指标库：定妖起爆 <img src=x onerror=evil()> · 适用范围：沪深主板');
+  const scan = intent('screener.scan', 'screener', '候选池正在扫描',
+    {job_id:'job-a', indicator_ids:['breakout'], candidate_label:'机器人候选'}, 'task', '周线 · 回溯 3 根 K 线');
+  const reports = intent('workspace.navigate', 'reports', '切换到研报库', {tab:'reports'}, 'navigate', '切换工作区：研报库');
+  const effects = [];
+  app._showMarketWorkspace = tab => { app._marketWorkspaceTab = tab; effects.push(`view:${tab}`); };
+  app._loadIndicators = async () => effects.push('indicators');
+  app._openIndicatorEditor = id => effects.push(`editor:${id}`);
+  app._syncScannerIndicators = id => effects.push(`scanner:${id}`);
+  app._openScanJob = async id => effects.push(`job:${id}`);
+  app.switchMode = mode => effects.push(`mode:${mode}`);
+  app._setResearchLibraryTab = tab => effects.push(`tab:${tab}`);
+  actionBus.setTimings({enterMs:11, moveMs:23, clickMs:37, dwellMs:47, finishHoldMs:59});
+
+  assert.equal(actionBus.execMode, 'guided');
+  assert.equal(modeButtons.guided.getAttribute('aria-pressed'), 'true');
+  assert.equal(hint.textContent, '虚拟鼠标逐步演示每次点击');
+  assert.equal(quickMode.textContent, '切为极速');
+  modeButtons.fast.onclick();
+  assert.equal(actionBus.execMode, 'fast');
+  assert.equal(storage.get('prism_copilot_exec_mode'), 'fast');
+  assert.equal(hint.textContent, '以完成任务为目标，文末汇总全部修改');
+  assert.equal(modeButtons.fast.getAttribute('aria-pressed'), 'true');
+  assert.equal(modeButtons.guided.getAttribute('aria-pressed'), 'false');
+  assert(modeButtons.fast.classList.contains('active'));
+  assert.equal(quickMode.textContent, '切为慢速演示');
+  const restored = env(context => { context.localStorage.getItem = key => storage.get(key) ?? null; });
+  assert.equal(restored.ctx.PrismActionBus.execMode, 'fast');
+  modeButtons.guided.onclick();
+  assert.equal(storage.get('prism_copilot_exec_mode'), 'guided');
+
+  const guidedAt = now;
+  place(doc.getElementById('copilotShell'), 1120, 0, 420, 900);
+  actionBus.handleIntent(indicator);
+  assert(controlling());
+  assert.equal(cursor.style['--cursor-x'], '996px', 'the cursor starts at the resting drawer edge');
+  place(doc.getElementById('copilotShell'), 1020, 0, 420, 900);
+  await advanceUntil(() => /\(1\/3\).*指标实验室/.test(status.textContent), 'the indicator workspace step');
+  assert.match(cursorLabel.textContent, /指标实验室/);
+  assert.deepEqual(effects, []);
+  await advanceUntil(() => [...rippleNodes].some(node => node.className === 'agent-click-ripple' ||
+    node.classList.contains('agent-click-ripple')), 'a click ripple');
+  assert(cursor.classList.contains('is-clicking'));
+  assert(railButton.classList.contains('agent-step-target'));
+  await advanceUntil(() => /\(2\/3\).*定妖起爆/.test(status.textContent), 'the new indicator card step');
+  assert.match(cursorLabel.textContent, /定妖起爆/);
+  assert.deepEqual(effects, ['view:library', 'indicators']);
+  assert(scrolled);
+  await advanceUntil(() => /\(3\/3\).*公式与参数面板/.test(status.textContent), 'the formula panel step');
+  assert.deepEqual(effects, ['view:library', 'indicators', 'editor:breakout']);
+  assert(parseFloat(cursor.style['--cursor-x']) <= 1020 - 24, 'the cursor stays left of the open drawer');
+  assert(cursor.classList.contains('is-flipped-x'));
+  await advanceUntil(() => /已完成/.test(cursorLabel.textContent), 'the completion callout');
+  assert(controlling());
+  assert(doc.getElementById('indicatorPreview').classList.contains('agent-focus-pulse'));
+  await advanceUntil(released, 'the guided control state to clear');
+  assert.equal(rippleNodes.size, 0);
+  assert(now - guidedAt < 500, 'test timing overrides must control guided pacing');
+
+  effects.length = 0;
+  actionBus.handleIntent(indicator);
+  actionBus.handleIntent(reports);
+  assert(controlling());
+  assert.deepEqual(effects, []);
+  const switchedAt = now;
+  modeButtons.fast.onclick();
+  assert(released());
+  await tick();
+  assert.equal(now, switchedAt);
+  assert.deepEqual(effects, ['view:library', 'indicators', 'editor:breakout', 'mode:reports', 'tab:reports']);
+
+  assert.equal(actionBus.renderReceipts([]), '');
+  const receipts = [indicator, scan, reports];
+  const manifest = actionBus.renderReceipts(receipts);
+  assert.match(manifest, /<section class="copilot-change-manifest"/);
+  assert.match(manifest, /本轮自动执行与修改汇总/);
+  assert.match(manifest, /共 3 步 · 含 1 项数据修改/);
+  assert.match(manifest, /receipt-kind is-write">数据修改/);
+  assert.match(manifest, /receipt-kind is-task">后台任务/);
+  assert.match(manifest, /receipt-kind is-nav">视图跳转/);
+  assert.match(manifest, /&lt;img src=x onerror=evil\(\)&gt;/);
+  assert.doesNotMatch(manifest, /<img src=x/);
+  assert.match(manifest, /onclick="PrismActionBus\.replayReceipts\(this\)">慢速回放 ▷/);
+  const legacyManifest = actionBus.renderReceipts(receipts.map(({change_kind, summary, ...receipt}) => receipt));
+  assert.match(legacyManifest, /共 3 步 · 含 1 项数据修改/);
+  assert.match(legacyManifest, /receipt-kind is-task">后台任务/);
+  assert.doesNotMatch(legacyManifest, /receipt-summary/);
+
+  effects.length = 0;
+  app.msgs = [{role:'assistant', content:'', _actionReceipts:receipts}];
+  const replay = actionBus.replayReceipts({closest:() => ({dataset:{messageIndex:'0'}})});
+  await advanceUntil(controlling, 'guided replay under the fast preference');
+  assert.equal(actionBus.execMode, 'fast');
+  assert.equal(storage.get('prism_copilot_exec_mode'), 'fast');
+  await advanceUntil(() => effects.includes('tab:reports'), 'all replayed destinations');
+  await advanceUntil(released, 'replay completion');
+  await replay;
+  assert.deepEqual(effects, ['view:library', 'indicators', 'editor:breakout', 'view:screener', 'indicators',
+    'scanner:breakout', 'job:job-a', 'mode:reports', 'tab:reports']);
+
+  effects.length = 0;
+  quickMode.onclick();
+  actionBus.handleIntent(indicator);
+  assert(controlling());
+  const manualTarget = {closest:selector => selector.startsWith('.main') ? main : null};
+  for (const listener of listeners.pointermove || []) {
+    listener({type:'pointermove', target:manualTarget, isTrusted:true, pointerType:'mouse', movementX:5, movementY:2});
+  }
+  assert(released());
+  assert.match(status.textContent, /检测到手动操作，已暂停自动演示：新增指标/);
+  assert.equal(jump.hidden, false);
+  await tick();
+  assert.deepEqual(effects, []);
+
+  now += 2500;
+  actionBus.handleIntent(reports);
+  assert(controlling());
+  banner.querySelector('[data-follow-toggle]').onclick();
+  assert(released());
+  assert.equal(actionBus.followEnabled, false);
+  assert.equal(jump.hidden, false);
+  await tick();
+  assert.deepEqual(effects, []);
+}
+
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
