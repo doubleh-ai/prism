@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from server.indicators.dsl import DSLError, evaluate, is_signal, validate
+from server.indicators.formula import compile_formula, formula_history, looks_like_formula
 
 
 def _df():
@@ -288,6 +289,142 @@ def test_assignment_formula_compiles_both_signal_clauses():
             {"gt": [{"vol": 0}, {"mul": [{"ref": [{"ma_vol": 5}, 1]}, {"const": 2}]}]},
         ]
     }
+
+
+def test_formula_paste_normalizes_multiline_comments_fences_and_punctuation():
+    source = """```pascal
+{ 指标公式
+  含多行注释 }
+信号：NAMELIKE（‘股份;AND=&amp;’） AND
+C &ge; O AND C &lt; H AND C ≠ L；
+```"""
+    assert looks_like_formula(source)
+    name, kind, dsl = compile_formula(source)
+    assert (name, kind, formula_history(dsl)) == ("信号", "signal", 1)
+    assert validate(dsl)
+    df = _df()
+    df.attrs["name"] = "示例股份;and=&"
+    assert evaluate(dsl, df).all()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "NAMELIKE('')",
+        "NAMELIKE('12345678901234567')",
+        "CODELIKE(688)",
+        "IF(C>O, 'yes', 'no')",
+        "NAME: '股份'",
+        "COUNT(C>O, BARSLAST(C>O))",
+        "HHV(C, 0)",
+        "REF(C, -1)",
+    ],
+)
+def test_formula_keeps_argument_and_constant_bounds(source):
+    assert compile_formula(source) is None
+
+
+def test_formula_expansion_remains_bounded():
+    definitions = ["A0:=C;", *(f"A{i}:=A{i - 1}+A{i - 1};" for i in range(1, 11))]
+    assert compile_formula("".join(definitions[:9])) is not None
+    assert compile_formula("".join(definitions)) is None
+    assert compile_formula("NOT(" * 42 + "C>O" + ")" * 42) is None
+
+
+@pytest.mark.parametrize("ticker", ["600519", "sh600519", "sh.600519", "600519.SH"])
+def test_codelike_normalizes_market_affixes(ticker):
+    df = _df()
+    df.attrs["ticker"] = ticker
+    _, kind, dsl = compile_formula("CODELIKE('600')")
+    result = evaluate(dsl, df)
+    assert kind == "signal" and is_signal(result)
+    assert result.all()
+    assert not evaluate(dsl, df, {"ticker": "sz.300750"}).any()
+
+
+def test_if_signals_and_plots_preserve_missing_conditions():
+    df = _df().iloc[:3].copy()
+    df["close"] = [np.nan, 10, 15]
+    df.attrs["name"] = "示例股份"
+    for source, kind, expected in (
+        ("IFF(C>12, NAMELIKE('股份'), CODELIKE('688'))", "signal", [pd.NA, False, True]),
+        ("IF(C>12, 1, 0)", "plot", [np.nan, 0.0, 1.0]),
+        ("IF(C>12, NAMELIKE('股份'), 0)", "plot", [np.nan, 0.0, 1.0]),
+    ):
+        assert looks_like_formula(source)
+        _, kind_out, dsl = compile_formula(source)
+        result = evaluate(dsl, df)
+        assert kind_out == kind
+        assert is_signal(result) == (kind == "signal")
+        pd.testing.assert_series_equal(result, pd.Series(expected, index=df.index, dtype=result.dtype))
+
+
+@pytest.mark.parametrize(("function", "expected"), [("ZTPRICE", 11.06), ("DTPRICE", 9.05)])
+def test_limit_prices_round_half_up_and_preserve_missing_inputs(function, expected):
+    df = _df().iloc[:3].copy()
+    df["close"] = [10.05, np.nan, 10.05]
+    df["volume"] = [0.1, 0.1, np.nan]
+    assert looks_like_formula(f"{function}(C,V)")
+    _, kind, dsl = compile_formula(f"{function}(C,V)")
+    assert kind == "plot"
+    np.testing.assert_allclose(evaluate(dsl, df), [expected, np.nan, np.nan])
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("BARSLAST(V>0)", [np.nan, np.nan, 0, 1, 2, 0, 1]),
+        ("REF(C,BARSLAST(V>0))", [np.nan, np.nan, 20, 20, 20, 16, 16]),
+        ("HHV(C,BARSLAST(V>0))", [np.nan, np.nan, 20, 13, 15, 20, 9]),
+        ("LLV(C,BARSLAST(V>0))", [np.nan, np.nan, 10, 13, 13, 10, 9]),
+    ],
+)
+def test_dynamic_windows_use_each_bars_offset_and_index(source, expected):
+    df = _df().iloc[:7].copy()
+    df.index = pd.Index([2, 4, 6, 8, 10, 12, 14])
+    df["close"] = [np.nan, 10, 20, 13, 15, 16, 9]
+    df["volume"] = [np.nan, 0, 1, 0, np.nan, 1, 0]
+    _, kind, dsl = compile_formula(source)
+    result = evaluate(dsl, df)
+    assert kind == "plot" and not is_signal(result)
+    assert result.index.equals(df.index)
+    assert formula_history(dsl) == 60
+    np.testing.assert_allclose(result, expected)
+
+
+def test_dynamic_ref_preserves_nullable_signals_and_rejects_invalid_offsets():
+    df = _df().iloc[:6].copy()
+    df["close"] = [10, np.nan, 20, 21, 22, 23]
+    df["volume"] = [-1, 0, 1.9, 4, np.inf, np.nan]
+    _, kind, dsl = compile_formula("REF(C>12,V)")
+    result = evaluate(dsl, df)
+    assert kind == "signal" and is_signal(result)
+    pd.testing.assert_series_equal(result, pd.Series([pd.NA] * len(df), index=df.index, dtype="boolean"))
+    df.loc[2, "volume"] = 2.9
+    df.loc[3, "volume"] = 1
+    result = evaluate(dsl, df)
+    pd.testing.assert_series_equal(
+        result, pd.Series([pd.NA, pd.NA, False, True, pd.NA, pd.NA], index=df.index, dtype="boolean")
+    )
+
+
+@pytest.mark.parametrize("function", ["REF", "HHV", "LLV"])
+def test_validate_accepts_dynamic_windows_with_no_true_bars(function):
+    _, _, dsl = compile_formula(f"{function}(C,BARSLAST(V<0))")
+    assert validate(dsl)
+    assert evaluate(dsl, _df()).isna().all()
+
+
+def test_static_and_parameter_windows_keep_strict_minimum_periods():
+    df = _df()
+    for op in ("highest", "lowest"):
+        dsl = {op: [{"price": "close"}, {"param": ["window", 2]}]}
+        result = evaluate(dsl, df)
+        assert pd.isna(result.iloc[0]) and result.iloc[1] == 10.0
+        with pytest.raises(DSLError):
+            evaluate(dsl, df, params={"window": 0})
+    result = evaluate({"ref": [{"price": "close"}, {"const": 0}]}, df)
+    pd.testing.assert_series_equal(result, df["close"])
 
 
 def test_natural_volume_breakout_preserves_price_and_volume():

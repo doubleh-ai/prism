@@ -45,7 +45,13 @@ _ALLOWED_CONTEXT_KEYS = {
     "error_code",
 }
 _FRICTION_SIGNALS = frozenset(
-    {"dsml_tool_recovered", "tool_budget_capped", "concluding_tool_redirected", "tool_data_insufficient"}
+    {
+        "dsml_tool_recovered",
+        "tool_budget_capped",
+        "concluding_tool_redirected",
+        "tool_data_insufficient",
+        "tool_call_conflict",
+    }
 )
 _FRICTION_CONTEXT_KEYS = ("workflow", "response_mode", "tool_count", "gap_code", "tool_name", "error_code")
 _TOKEN_RE = re.compile(

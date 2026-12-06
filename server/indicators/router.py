@@ -15,7 +15,16 @@ from ..config import RATE_EXPLAIN_PER_MIN
 from ..database import check_rate_limit, get_db
 from ..work_lifecycle import get_manager
 from . import scanner
-from .dsl import DSLError, MissingData, evaluate, is_signal, uses_quant_pro_dsl, uses_turnover_rate, validate
+from .dsl import (
+    DSLError,
+    MissingData,
+    evaluate,
+    is_signal,
+    uses_barslast,
+    uses_quant_pro_dsl,
+    uses_turnover_rate,
+    validate,
+)
 from .metadata import enrich_indicator
 from .models import EvalRequest, IndicatorCreate, IndicatorUpdate, ScanRequest, TranslateRequest
 from .translator import translate
@@ -626,6 +635,7 @@ async def _quote_meta_for_ticker(chain, ticker):
         q, _ = await chain.get_quote(ticker)
         qd = q.model_dump()
         return {
+            "name": qd.get("name"),
             "float_shares": qd.get("float_shares"),
             "float_market_cap": qd.get("float_market_cap"),
             "live_turnover_rate": qd.get("turnover_rate"),
@@ -698,6 +708,7 @@ async def _build_df(
     df.attrs["price_observation"] = describe_kline([last_bar], stale=stale)
 
     fund = await _fund_for_ticker(chain, ticker) if include_fundamentals else {}
+    fund.setdefault("ticker", scanner.normalize_ticker(ticker))
     if include_quote_meta:
         qmeta = await _quote_meta_for_ticker(chain, ticker)
         for k, v in qmeta.items():
@@ -982,6 +993,10 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
     ind = _load_owned(ind_id, u)
     df = _df_from_kline_rows(req.kline or [], limit=500)
     needs_tr = uses_turnover_rate(ind["dsl"])
+    needs_fund = scanner.uses_fundamentals(ind["dsl"])
+    ticker = scanner.normalize_ticker(req.ticker)
+    needs_name = scanner.uses_security_name(ind["dsl"])
+    name = scanner.reference_names([ticker]).get(ticker) if needs_name else None
     fund = {}
     if req.float_shares is not None and req.float_shares > 0:
         fund["float_shares"] = req.float_shares
@@ -994,25 +1009,27 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
     ):
         fund["apply_live_last_bar"] = True
 
+    include_quote_meta = (needs_name and (not name or name == ticker)) or (
+        needs_tr and not fund.get("float_shares")
+    )
     if df is None:
         df, fetched_fund = await _build_df(
             req.ticker,
             req.period,
-            include_fundamentals=scanner.uses_fundamentals(ind["dsl"]),
-            include_quote_meta=needs_tr and not fund.get("float_shares"),
+            include_fundamentals=needs_fund,
+            include_quote_meta=include_quote_meta,
             **({"require_amount": "all"} if scanner.uses_amount(ind["dsl"]) else {}),
         )
         fetched_fund.update(fund)
         fund = fetched_fund
-    else:
-        if scanner.uses_fundamentals(ind["dsl"]):
-            from ..market.router import get_chain
+    elif needs_fund or include_quote_meta:
+        from ..market.router import get_chain
 
-            fund.update(await _fund_for_ticker(get_chain(), req.ticker))
-        if needs_tr and not fund.get("float_shares"):
-            from ..market.router import get_chain
-
-            qmeta = await _quote_meta_for_ticker(get_chain(), req.ticker)
+        chain = get_chain()
+        if needs_fund:
+            fund.update(await _fund_for_ticker(chain, req.ticker))
+        if include_quote_meta:
+            qmeta = await _quote_meta_for_ticker(chain, req.ticker)
             for k, v in qmeta.items():
                 if v is not None and k not in fund:
                     fund[k] = v
@@ -1023,6 +1040,9 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
     if df is None or len(df) == 0:
         log.warning("eval %s kline: empty/failed (ticker=%r, period=%s)", ind_id, req.ticker, req.period)
         return JSONResponse({"error": "无法获取K线数据（行情源不可达或代码无效）"}, status_code=404)
+    fund.setdefault("ticker", ticker)
+    if name and name != ticker:
+        fund.setdefault("name", name)
     pvals = _param_values(ind.get("params"), req.params)
     try:
         res = evaluate(ind["dsl"], df, fund, pvals)
@@ -1030,6 +1050,8 @@ async def eval_indicator(ind_id: str, req: EvalRequest, request: Request):
         return JSONResponse({"error": str(exc), "status": "data_insufficient"}, status_code=422)
     except DSLError as exc:
         return JSONResponse({"error": f"指标计算错误: {exc!s}"}, status_code=400)
+    if is_signal(res) and len(df) >= 30 and uses_barslast(ind["dsl"]):
+        res = res.fillna(False)
     if res.empty or bool(res.iloc[-1:].isna().any()):
         return JSONResponse(
             {"error": "最新指标预热或输入资料不足", "status": "data_insufficient"}, status_code=422
@@ -1081,7 +1103,12 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
         )
     if ind["kind"] != "signal":
         return JSONResponse({"error": "只能扫描 signal 类指标"}, status_code=400)
-    tickers = req.tickers or scanner.watchlist_pool(u)["tickers"]
+    pool = (
+        {"tickers": req.tickers, "ticker_names": req.ticker_names}
+        if req.tickers
+        else scanner.watchlist_pool(u)
+    )
+    tickers = pool["tickers"]
     if req.scope == "watchlist":
         tickers = tickers[:100]
     pvals = _param_values(ind.get("params"), req.params)
@@ -1089,17 +1116,25 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
     eff_dsl = {"and": [ind["dsl"], extra_dsl]} if extra_dsl is not None else ind["dsl"]
     matches = []
     amount_requirement = "all" if scanner.uses_amount(eff_dsl) else bool(req.min_turnover)
+    needs_fund = scanner.uses_fundamentals(eff_dsl)
+    needs_tr = uses_turnover_rate(eff_dsl)
+    needs_name = scanner.uses_security_name(eff_dsl)
+    names = {**scanner.reference_names(tickers), **pool["ticker_names"]} if needs_name else {}
     for tk in tickers:
+        name = names.get(tk)
         df, fund = await _build_df(
             tk,
             req.period,
             req.lookback,
-            include_fundamentals=scanner.uses_fundamentals(eff_dsl),
-            include_quote_meta=uses_turnover_rate(eff_dsl),
+            include_fundamentals=needs_fund,
+            include_quote_meta=needs_tr or (needs_name and (not name or name == tk)),
             **({"require_amount": amount_requirement} if amount_requirement else {}),
         )
         if df is None or len(df) == 0:
             continue
+        fund.setdefault("ticker", tk)
+        if name and name != tk:
+            fund.setdefault("name", name)
         turnover = float(df["amount"].iloc[-1]) if "amount" in df.columns else float("nan")
         if req.min_turnover and (not math.isfinite(turnover) or turnover < req.min_turnover):
             continue

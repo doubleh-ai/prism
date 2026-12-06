@@ -63,6 +63,14 @@ _PLATFORM_GUIDANCE_TOOLS = frozenset(
 _EXTERNAL_SOURCE_TOOLS = frozenset({"WebSearch", "WebFetch", "source_find", "source_read", "source_original"})
 
 
+def _run_has_documents(run_id: str) -> bool:
+    with get_db() as db:
+        return (
+            db.execute("SELECT 1 FROM research_documents WHERE run_id=? LIMIT 1", [run_id]).fetchone()
+            is not None
+        )
+
+
 def _should_enforce_original_gate(
     *, compact_mode: bool, calls: list[dict], refs: list[dict], user: str, run_id: str
 ) -> bool:
@@ -1741,6 +1749,7 @@ class NativeAgent:
                             and usage["tool_calls"] < limits.tool_calls
                             and end - time.monotonic() > model_review.MIN_REMAINING_SECONDS
                             and not cancel.is_set()
+                            and (refs or _run_has_documents(run_id))
                         ):
                             # The report is written; one bounded extra call may add
                             # source pages to the numbers the server registered for
@@ -1941,9 +1950,9 @@ class NativeAgent:
             if claimed:
                 signals = [(signal, "", "") for signal in sorted(friction_signals)]
                 signals.extend(
-                    ("tool_data_insufficient", name, code)
+                    ("tool_call_conflict" if code == "conflict" else "tool_data_insufficient", name, code)
                     for (name, code), count in tool_failures.items()
-                    if code == "data_insufficient" or count >= 2
+                    if code in {"conflict", "data_insufficient"} or count >= 2
                 )
                 if signals:
                     with contextlib.suppress(Exception):

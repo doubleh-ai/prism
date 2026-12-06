@@ -7,11 +7,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 TickerCode = Annotated[str, Field(pattern=r"^[0-9]{6}$")]
 CandidateTickers = Annotated[list[TickerCode], Field(min_length=1, max_length=200)]
 CandidateLabel = Annotated[str, Field(max_length=80)]
+SCAN_MARKETS = ("SH", "SZ", "BJ")
+SCAN_BOARDS = ("main", "gem", "star", "bse")
 
 
 class TranslateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    input: str = Field(..., min_length=1, max_length=1000)
+    input: str = Field(..., min_length=1, max_length=4000)
 
 
 class IndicatorCreate(BaseModel):
@@ -56,8 +58,8 @@ class ScanRequest(BaseModel):
     lookback: int = Field(default=120, ge=30, le=500)
     trigger_window: int = Field(default=5, ge=1, le=30)
     params: dict[str, Any] = Field(default_factory=dict)
-    markets: list[str] = Field(default_factory=lambda: ["SH", "SZ", "BJ"], max_length=3)
-    boards: list[str] = Field(default_factory=lambda: ["main", "gem", "star", "bse"], max_length=4)
+    markets: list[str] = Field(default_factory=lambda: list(SCAN_MARKETS), max_length=3)
+    boards: list[str] = Field(default_factory=lambda: list(SCAN_BOARDS), max_length=4)
     exclude_st: bool = True
     min_turnover: float = Field(default=0, ge=0, le=100000000000)
     require_vol_above_mavol: bool = False

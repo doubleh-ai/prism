@@ -225,6 +225,29 @@ def _seed_original_page(user, run_id, excerpt):
     return document, passage
 
 
+async def test_source_free_report_skips_claim_upgrade(engine, monkeypatch):
+    answer = "试盘线使用过去 20 日均量，成交量阈值为前一交易日的 3 倍。"
+
+    async def script(messages, **kwargs):
+        yield {"type": "usage", "input_tokens": 10, "output_tokens": 10}
+        yield {"type": "text_delta", "text": answer}
+        yield done(content=[{"type": "text", "text": answer}])
+
+    def unexpected_upgrade(*args):
+        pytest.fail("Source-free reports cannot attach original pages")
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    monkeypatch.setattr(runtime, "upgrade_candidates", unexpected_upgrade)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed"
+    assert outcome.text == answer
+    assert json.loads(outcome.message_payload)["refs"] == []
+    assert ledger.read_research_run(engine.user, engine.run["run_id"])["documents"] == []
+    assert last_usage(engine)["model_calls"] == 1
+    assert [event["phase"] for event in events(engine) if event["type"] == "model_started"] == ["research"]
+
+
 async def test_report_upgrade_round_fills_server_registered_source_pages(engine, monkeypatch):
     run_id = engine.run["run_id"]
     excerpt = "2025 年产能为 320 万吨，营业收入 128.6 亿元。"

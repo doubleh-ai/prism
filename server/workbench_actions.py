@@ -17,7 +17,15 @@ from .indicators import router as indicators
 from .indicators import scanner, translator
 from .indicators.dsl import uses_quant_pro_dsl, validate
 from .indicators.metadata import enrich_indicator
-from .indicators.models import CandidateLabel, CandidateTickers, IndicatorCreate, ScanRequest, TickerCode
+from .indicators.models import (
+    SCAN_BOARDS,
+    SCAN_MARKETS,
+    CandidateLabel,
+    CandidateTickers,
+    IndicatorCreate,
+    ScanRequest,
+    TickerCode,
+)
 from .watchlist import add_watchlist_items, get_watchlist
 from .work_lifecycle import LifecycleError, get_manager
 
@@ -63,7 +71,7 @@ class _Params(BaseModel):
 
 
 class CreateIndicatorParams(_Params):
-    input_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=1000)]
+    input_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=4000)]
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None = None
     universe: Literal["market", "watchlist"] = "market"
 
@@ -176,6 +184,18 @@ async def _create_indicator(context, params: CreateIndicatorParams, *, emit_inte
     }
 
 
+def _scan_plan_scope(selected: list[dict], field: str, defaults: tuple[str, ...]) -> list[str]:
+    valid = set(defaults)
+    combined = valid.copy()
+    for indicator in selected:
+        values = indicator["plan"].get(field)
+        if isinstance(values, list):
+            specified = {value for value in values if isinstance(value, str)} & valid
+            if specified:
+                combined &= specified
+    return [value for value in defaults if value in combined] or list(defaults)
+
+
 async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
     username = context["username"]
     require_user_feature(username, "quant_screener")
@@ -202,6 +222,8 @@ async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
         period=params.period,
         lookback=max(120, *(n if type(n) is int and 30 <= n <= 500 else 120 for n in lookbacks)),
         trigger_window=params.trigger_window,
+        boards=_scan_plan_scope(selected, "boards", SCAN_BOARDS),
+        markets=_scan_plan_scope(selected, "markets", SCAN_MARKETS),
         exclude_st=params.exclude_st,
         min_turnover=params.min_turnover,
         sort="recent_signal" if any(item["kind"] == "signal" for item in selected) else "latest_value",

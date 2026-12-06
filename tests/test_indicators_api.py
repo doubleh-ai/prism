@@ -229,7 +229,7 @@ async def test_build_df_falls_back_to_chart_cache_limit(monkeypatch):
     assert fake.kline_limits == [150, 120]
     assert df is not None
     assert df.iloc[-1]["close"] == 11.5
-    assert fund == {}
+    assert fund == {"ticker": "003000"}
 
 
 @pytest.mark.asyncio
@@ -322,6 +322,63 @@ async def test_eval_signal_returns_chart_events_and_params(client, auth_cookies,
     assert data["zones"]
     assert data["visual"]["color"] == "#22c55e"
     assert data["params"]["window"] == 2
+
+
+@pytest.mark.asyncio
+async def test_security_metadata_reaches_chart_and_scan(client, auth_cookies, monkeypatch):
+    from server.indicators import scanner
+    from server.market import router as market_router
+    from server.market.models import KLine, Quote
+
+    bar = {"timestamp": 1, "open": 10, "high": 11, "low": 9, "close": 10, "volume": 1000}
+    quote_calls = []
+
+    class FakeChain:
+        async def get_kline(self, ticker, *, period, limit):
+            return [KLine(**bar)], False
+
+        async def get_quote(self, ticker):
+            quote_calls.append(ticker)
+            return Quote(ticker=ticker, name="示例股份", price=10, timestamp=1, source="fake"), False
+
+    monkeypatch.setattr(market_router, "get_chain", FakeChain)
+    monkeypatch.setattr(scanner, "reference_names", lambda tickers: {})
+    formula = "XG:CODELIKE('600') AND NAMELIKE('股份');"
+    translated = await client.post("/api/indicators/translate", cookies=auth_cookies, json={"input": formula})
+    assert translated.status_code == 200, translated.text
+    created = await client.post("/api/indicators", cookies=auth_cookies, json=translated.json())
+    assert created.status_code == 200, created.text
+    indicator_id = created.json()["id"]
+
+    for kline in ([bar], None):
+        chart = await client.post(
+            f"/api/indicators/{indicator_id}/eval",
+            cookies=auth_cookies,
+            json={"ticker": "SH.600519", "kline": kline},
+        )
+        assert chart.status_code == 200, chart.text
+        assert chart.json()["latest"] is True
+
+    scan = await client.post(
+        f"/api/indicators/{indicator_id}/scan",
+        cookies=auth_cookies,
+        json={
+            "scope": "custom",
+            "tickers": ["600519", "600000"],
+            "ticker_names": {"600519": "示例股份", "600000": "示例银行"},
+        },
+    )
+    assert scan.status_code == 200, scan.text
+    assert [row["ticker"] for row in scan.json()["matches"]] == ["600519"]
+    assert quote_calls == ["SH.600519", "SH.600519"]
+
+
+def test_formula_plan_only_uses_required_code_exclusions():
+    from server.indicators.translator import translate
+
+    draft = translate("XG:NOT CODELIKE('689') AND (0=CODELIKE('301')) AND (NOT CODELIKE('92') OR CLOSE>10);")
+    assert draft["plan"]["boards"] == ["main", "bse"]
+    assert draft["plan"]["markets"] == ["SH", "SZ", "BJ"]
 
 
 def test_market_universe_filters_market_board_and_st():

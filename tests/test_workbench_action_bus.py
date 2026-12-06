@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from html import escape
 
 import pandas as pd
 import pytest
@@ -12,8 +13,9 @@ from server.agent import runtime, store
 from server.agent.tools import NativeTools
 from server.database import get_db
 from server.indicators import router as indicators
-from server.indicators import scanner
-from server.indicators.models import IndicatorCreate
+from server.indicators import scanner, translator
+from server.indicators.dsl import evaluate, validate
+from server.indicators.models import IndicatorCreate, TranslateRequest
 from server.platform_guide import lookup_platform_guide
 from server.research import create_research_run, read_research_run
 from server.research_context import EvidenceTracker, build_research_context
@@ -131,6 +133,114 @@ async def test_actions_respect_indicator_ownership_and_add_watchlist_idempotentl
     assert (await execute_workbench_action(context, "watchlist.add", args))["added"] == []
     assert [row["ticker"] for row in get_watchlist(username)] == ["000001"]
     assert not get_watchlist("peer")
+
+
+_BREAKOUT_FORMULA = """{ 指标名称：定妖起爆 }
+{ 适用周期：日线；适用范围：沪深主板 }
+{ 第一步：定义高位脉冲非涨停试盘线 }
+试盘线:=
+VOL>2*REF(MA(VOL,20),2) AND
+HIGH=HHV(HIGH,30) AND
+VOL>3*REF(VOL,1) AND
+CLOSE>OPEN AND
+CLOSE<ZTPRICE(REF(CLOSE,1),0.1);
+{ 第二步：锁定试盘日收盘基准线 }
+生命线:=
+REF(CLOSE,BARSLAST(试盘线));
+{ 第三步：定妖起爆 }
+定妖起爆:
+REF(COUNT(试盘线,20)>0,1) AND
+CLOSE>OPEN AND
+CLOSE=HHV(CLOSE,BARSLAST(试盘线)) AND
+CLOSE>生命线 AND
+REF(CLOSE,1)<=生命线 AND
+IF(CODELIKE('688'),0,1) AND
+IF(CODELIKE('30'),0,1) AND
+IF(CODELIKE('83'),0,1);"""
+
+
+@pytest.mark.parametrize("escaped", [False, True])
+async def test_tongdaxin_breakout_creates_evaluates_and_scans(escaped, client, auth_cookies, monkeypatch):
+    formula = _BREAKOUT_FORMULA
+    if escaped:
+        comment = "{ 导入说明\n" + "日线历史观测\n" * 120 + "}\n"
+        formula = f"```pascal\n{escape(comment + formula)}\n```"
+        assert 1000 < len(formula) <= 4000
+
+    draft = translator.translate(TranslateRequest(input=formula).input)
+    assert (draft["name"], draft["kind"], draft["source"]) == ("定妖起爆", "signal", "formula")
+    assert draft["plan"]["boards"] == ["main"]
+    assert draft["plan"]["markets"] == ["SH", "SZ"]
+    assert validate(draft["dsl"])
+
+    context = {"username": "testuser"}
+    created = await execute_workbench_action(context, "indicator.create", {"input_text": formula})
+    indicator_id = created["indicator_id"]
+    [indicator] = indicators.load_owned_indicators("testuser", [indicator_id])
+    assert indicator["dsl"] == draft["dsl"]
+    assert indicator["plan"]["boards"] == ["main"]
+
+    close = [10.0] * 37 + [10.5, 10.4, 10.7]
+    frame = pd.DataFrame(
+        {
+            "t": [1793404800 + 86400 * i for i in range(len(close))],
+            "open": [10.0] * 37 + [10.1, 10.5, 10.4],
+            "high": [10.1] * 37 + [10.8, 10.6, 10.9],
+            "low": [9.9] * 37 + [10.0, 10.3, 10.3],
+            "close": close,
+            "volume": [100] * 37 + [500, 100, 100],
+            "amount": [1000] * len(close),
+        }
+    )
+    for ticker in ("600519", "688001", "300750", "830799"):
+        expected = ticker == "600519"
+        result = evaluate(indicator["dsl"], frame, {"ticker": ticker})
+        assert bool(result.iloc[-1]) is expected
+        assert not result.iloc[:-1].fillna(False).any()
+        response = await client.post(
+            f"/api/indicators/{indicator_id}/eval",
+            cookies=auth_cookies,
+            json={"ticker": ticker, "kline": frame.to_dict("records")},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["latest"] is expected
+
+    evaluated = []
+
+    async def build_df(ticker, *args, **kwargs):
+        evaluated.append(ticker)
+        return frame, {}
+
+    async def universe():
+        return scanner._universe_from_frame(
+            pd.DataFrame(
+                {
+                    "code": ["600519", "000001", "688001", "300750", "830799"],
+                    "name": ["贵州茅台", "平安银行", "合成科创股", "合成创业股", "合成北交股"],
+                }
+            )
+        )
+
+    monkeypatch.setattr(indicators, "_build_df", build_df)
+    monkeypatch.setattr(scanner, "load_universe", universe)
+    second = indicators.create_owned_indicator(
+        "testuser",
+        IndicatorCreate(
+            name="沪市茅台",
+            kind="signal",
+            dsl={"namelike": "茅台"},
+            plan={"markets": ["SH", "BJ", "invalid"], "boards": ["main", "star", "invalid"]},
+        ),
+    )
+    scan = await execute_workbench_action(
+        context, "screener.scan", {"indicator_ids": [indicator_id, second["id"]], "trigger_window": 1}
+    )
+    job = scanner.get_job(scan["job_id"], "testuser")
+    assert job["config"]["boards"] == ["main"]
+    assert job["config"]["markets"] == ["SH"]
+    assert scan["status"] == "completed", job
+    assert evaluated == ["600519"]
+    assert [row["ticker"] for row in scan["results"]] == ["600519"]
 
 
 @pytest.mark.parametrize(("response_mode", "wait_seconds"), [("compact", 8), ("deep", 8), ("compact", 0)])

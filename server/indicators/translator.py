@@ -6,8 +6,21 @@ import re
 
 from .dsl import validate
 from .formula import compile_formula, formula_history, looks_like_formula
+from .models import SCAN_BOARDS, SCAN_MARKETS
 
 log = logging.getLogger("prism.indicators")
+
+_CODELIKE_BOARDS = {
+    "688": "star",
+    "689": "star",
+    "30": "gem",
+    "300": "gem",
+    "301": "gem",
+    "83": "bse",
+    "8": "bse",
+    "4": "bse",
+    "92": "bse",
+}
 
 _SCHEMA = """
 你是量化指标翻译器。把用户的自然语言、通达信/同花顺风格公式、或简单口语描述
@@ -79,8 +92,8 @@ def _base_plan(kind="signal", **extra):
         "combine": "all",
         "score": "recent_signal" if kind == "signal" else "latest_value",
         "direction": "desc",
-        "markets": ["SH", "SZ", "BJ"],
-        "boards": ["main", "gem", "star", "bse"],
+        "markets": list(SCAN_MARKETS),
+        "boards": list(SCAN_BOARDS),
         "exclude_st": True,
         "min_turnover": 0,
         "max_results": 100,
@@ -862,6 +875,28 @@ def _rule_translate(user_input: str) -> dict | None:
     return None
 
 
+def _formula_plan(kind: str, dsl: dict) -> dict:
+    plan = _base_plan(kind, lookback=min(500, max(120, formula_history(dsl) + 5)))
+    excluded = set()
+    pending = [dsl]
+    while pending:
+        match pending.pop():
+            case {"and": terms}:
+                pending.extend(terms)
+            case (
+                {"not": [{"codelike": prefix}]}
+                | {"if_else": [{"codelike": prefix}, {"const": 0}, {"const": 1}]}
+                | {"eq": [{"codelike": prefix}, {"const": 0}]}
+                | {"eq": [{"const": 0}, {"codelike": prefix}]}
+            ):
+                if board := _CODELIKE_BOARDS.get(prefix):
+                    excluded.add(board)
+    plan["boards"] = [board for board in plan["boards"] if board not in excluded] or plan["boards"]
+    if "bse" not in plan["boards"]:
+        plan["markets"].remove("BJ")
+    return plan
+
+
 def translate(user_input: str) -> dict | None:
     """Translate free text into a validated indicator definition."""
     if looks_like_formula(user_input):
@@ -874,7 +909,7 @@ def translate(user_input: str) -> dict | None:
                     kind,
                     user_input.strip()[:300],
                     dsl,
-                    plan=_base_plan(kind, lookback=min(500, max(120, formula_history(dsl) + 5))),
+                    plan=_formula_plan(kind, dsl),
                     source="formula",
                 )
             except (TypeError, ValueError, ArithmeticError, RecursionError):

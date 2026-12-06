@@ -15,6 +15,12 @@ _MAX_DIGEST_ROWS = 500
 _MAX_SQLITE_INT = 2**63 - 1
 _RELEASE_VERSION = re.compile(r"v[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}")
 _CLUSTERS = {
+    "agent.tool_call_conflict": (
+        "P0",
+        "Agent 工具调用标识或状态冲突",
+        "工具调用标识被不同请求复用，或工具返回状态冲突。",
+        "在 `server/agent/provider_gemini.py` 检查多轮调用标识，在 `server/agent/tools.py` 核对幂等状态。",
+    ),
     "agent.original_required": (
         "P0",
         "Agent 回答因原文证据不足被拦截",
@@ -105,6 +111,7 @@ _FRICTION_CLUSTERS = {
     "tool_budget_capped": "agent.tool_budget_capped",
     "concluding_tool_redirected": "agent.concluding_tool_redirected",
     "tool_data_insufficient": "agent.tool_data_insufficient",
+    "tool_call_conflict": "agent.tool_call_conflict",
 }
 _VERSION_LABELS = {
     "current_version": "当前版本",

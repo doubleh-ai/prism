@@ -16,6 +16,7 @@ from test_native_agent_tools import native as native
 
 from server.agent import runtime, tools
 from server.capabilities import ClaimsArgs
+from server.diagnostics import build_iteration_digest
 
 
 def test_pydantic_details_keep_field_paths_without_argument_values():
@@ -150,3 +151,33 @@ async def test_successful_tools_do_not_emit_tool_failed(engine, monkeypatch):
     outcome = await execute(engine)
     assert outcome.status in {"completed", "partial"}
     assert [event for event in events(engine) if event["type"] == "tool_failed"] == []
+
+
+async def test_single_tool_identifier_conflict_records_p0_friction(engine, monkeypatch):
+    requested = iter([("indicator_list", {}), ("platform_guide", {"topic": "copilot_actions"})])
+
+    async def script(messages, **kwargs):
+        call = next(requested, None)
+        if call is None:
+            yield {"type": "text_delta", "text": "合成答案：指标清单已读取。"}
+            yield done()
+            return
+        name, arguments = call
+        call_id = "duplicate-call-id"
+        yield {"type": "tool_call", "id": call_id, "name": name, "arguments": arguments}
+        yield done(
+            "tool_use", content=[{"type": "tool_use", "id": call_id, "name": name, "input": arguments}]
+        )
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    outcome = await execute(engine)
+
+    assert outcome.status == "completed"
+    failures = [event for event in events(engine) if event["type"] == "tool_failed"]
+    assert [(event["tool"], event["ui"]["error_code"]) for event in failures] == [
+        ("platform_guide", "conflict")
+    ]
+    digest = build_iteration_digest()
+    assert [(item["cluster_id"], item["priority"], item["occurrences"]) for item in digest["clusters"]] == [
+        ("agent.tool_call_conflict", "P0", 1)
+    ]

@@ -18,7 +18,15 @@ from typing import Any
 from ..database import get_db
 from ..market.clock import MARKET_TZ
 from ..work_lifecycle import LifecycleError, WorkHandle, get_manager
-from .dsl import DSLError, MissingData, evaluate, is_signal, uses_turnover_rate, uses_vol_ratio
+from .dsl import (
+    DSLError,
+    MissingData,
+    evaluate,
+    is_signal,
+    uses_barslast,
+    uses_turnover_rate,
+    uses_vol_ratio,
+)
 
 log = logging.getLogger("prism.indicator-scanner")
 
@@ -29,7 +37,13 @@ _TASKS: dict[str, WorkHandle] = {}
 _CANCEL_REQUESTED: set[str] = set()
 _GATES: dict[int, asyncio.Semaphore] = {}
 _MAX_SCAN_WORKERS = 4
-_WATCHLIST_CODE = re.compile(r"^(?:sh|sz|bj)?([0-9]{6})(?:\.(?:sh|sz|bj))?$", re.I)
+_ASHARE_CODE = re.compile(r"^(?:(?:sh|sz|bj)\.?)?([0-9]{6})(?:\.(?:sh|sz|bj))?$", re.I)
+
+
+def normalize_ticker(ticker: str) -> str:
+    ticker = ticker.strip()
+    match = _ASHARE_CODE.fullmatch(ticker)
+    return match[1] if match else ticker
 
 
 def _market_for_code(code: str) -> str:
@@ -164,7 +178,7 @@ def watchlist_pool(username: str) -> dict[str, Any]:
 
     names = {}
     for item in get_watchlist(username):
-        if code := _WATCHLIST_CODE.fullmatch(item["ticker"]):
+        if code := _ASHARE_CODE.fullmatch(item["ticker"]):
             names.setdefault(code[1], item["name"])
     return {"tickers": list(names)[:200], "ticker_names": names}
 
@@ -361,6 +375,14 @@ def uses_fundamentals(node: Any) -> bool:
         return any(uses_fundamentals(value) for value in node.values())
     if isinstance(node, (list, tuple)):
         return any(uses_fundamentals(value) for value in node)
+    return False
+
+
+def uses_security_name(node: Any) -> bool:
+    if isinstance(node, dict):
+        return "namelike" in node or any(uses_security_name(value) for value in node.values())
+    if isinstance(node, (list, tuple)):
+        return any(uses_security_name(value) for value in node)
     return False
 
 
@@ -659,6 +681,7 @@ async def _run_job(
             )
             all_formulas = [effective_dsl, *(item["dsl"] for item in additional_indicators)]
             needs_fund = uses_fundamentals(all_formulas)
+            needs_name = uses_security_name(all_formulas)
             min_fcap = config.get("min_float_mcap")
             max_fcap = config.get("max_float_mcap")
             needs_fcap = (min_fcap is not None and float(min_fcap) > 0) or (
@@ -685,7 +708,7 @@ async def _run_job(
                 needs_tr or needs_vr or needs_fcap or min_chg_cfg is not None or max_chg_cfg is not None
             ) and supports_quote_kwarg:
                 prefetched_quotes = await _prefetch_quote_meta_batch([r["ticker"] for r in rows])
-            elif exclude_candidate_st:
+            elif exclude_candidate_st or needs_name:
                 prefetched_quotes = await _prefetch_quote_meta_batch(
                     [row["ticker"] for row in rows if row["name"] == row["ticker"]]
                 )
@@ -829,6 +852,9 @@ async def _run_job(
                         if df is None or len(df) == 0:
                             raise RuntimeError("no kline")
                         fund = dict(fund or {})
+                        fund.setdefault("ticker", row["ticker"])
+                        if row["name"] and row["name"] != row["ticker"]:
+                            fund.setdefault("name", row["name"])
                         if q_snap:
                             if q_snap.get("float_shares") and not fund.get("float_shares"):
                                 fund["float_shares"] = q_snap["float_shares"]
@@ -886,6 +912,8 @@ async def _run_job(
                                 if extra_res.empty or not bool(extra_res.fillna(False).iloc[-1]):
                                     job["excluded"] = job.get("excluded", 0) + 1
                                     continue
+                        if is_signal(result) and len(df) >= 30 and uses_barslast(all_formulas):
+                            result = result.fillna(False)
                         if result.empty or result.iloc[-1:].isna().any():
                             raise MissingData("指标预热或输入资料不足")
                         job["evaluated"] = job.get("evaluated", 0) + 1
