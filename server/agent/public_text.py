@@ -26,6 +26,12 @@ _BEARER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*")
 _TOKEN = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{20,})\b")
 _PEM = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
 _THINK_TAG = re.compile(r"(?is)<(think|thinking|reasoning|analysis)\b[^>]*>.*?(?:</\1\s*>|\Z)")
+_DSML_MARKER = r"\s*[｜|]\s*DSML\s*[｜|]"
+_DSML_TAG = re.compile(
+    rf"<{_DSML_MARKER}\s*((?:function_)?calls|invoke|parameter)\b[^<>]*>"
+    rf".*?(?:</{_DSML_MARKER}\s*\1\s*>|\Z)|</?{_DSML_MARKER}[^<>]*(?:>|(?=<)|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
 _BUSINESS_FIELDS = ("question", "summary", "thesis", "narrative", "final_decision", "answer")
 
 
@@ -53,6 +59,7 @@ def _json_shaped(value):
 
 def _clean(value):
     value = _THINK_TAG.sub("", value)
+    value = _DSML_TAG.sub("", value)
     value = _PEM.sub("[已隐藏敏感信息]", value)
     value = _ASSIGNMENT.sub(lambda match: match.group(1) + "=[已隐藏敏感信息]", value)
     value = _BEARER.sub("Bearer [已隐藏敏感信息]", value)

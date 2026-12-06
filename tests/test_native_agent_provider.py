@@ -227,6 +227,167 @@ async def test_text_is_not_buffered_until_eof_and_early_close_releases_transport
     assert wire.closed
 
 
+def dsml_text_block(deltas, *, initial="", index=0, close=True):
+    data = frame("content_block_start", index=index, content_block={"type": "text", "text": initial})
+    data += b"".join(
+        frame("content_block_delta", index=index, delta={"type": "text_delta", "text": piece})
+        for piece in deltas
+    )
+    return data + frame("content_block_stop", index=index) if close else data
+
+
+def dsml_invoke(name, params="", *, prefix="｜DSML｜"):
+    return f'<{prefix}invoke name="{name}">{params}</{prefix}invoke>'
+
+
+def dsml_parameter(name, value, mode=None, *, prefix="｜DSML｜"):
+    string = f' string="{mode}"' if mode is not None else ""
+    return f'<{prefix}parameter name="{name}"{string}>{value}</{prefix}parameter>'
+
+
+@pytest.mark.parametrize(
+    "prefix,wrapper,reason",
+    [("｜DSML｜", "function_calls", "end_turn"), (" | DSML | ", "calls", "stop_sequence")],
+)
+async def test_fragmented_dsml_is_recovered_as_tool_use_without_streaming_markup(prefix, wrapper, reason):
+    claims = [{"kind": "fact", "entity": "拓普集团"}]
+    parameter = dsml_parameter("claims", json.dumps(claims, ensure_ascii=False), "FALSE", prefix=prefix)
+    invoke = dsml_invoke("research_record_claims", parameter, prefix=prefix)
+    text = f"<{prefix}{wrapper}>\n{invoke}\n</{prefix}{wrapper}>"
+    data = start() + dsml_text_block(text[1:], initial=text[0]) + stop(reason)
+    provider, wire, _ = source([data[i : i + 11] for i in range(0, len(data), 11)])
+    events = await collect(provider)
+    assert not any(event["type"] == "text_delta" for event in events)
+    assert wire.closed
+    call, done = events[-2:]
+    assert call == {
+        "type": "tool_call",
+        "id": "dsml_call_1",
+        "name": "research_record_claims",
+        "arguments": {"claims": claims},
+    }
+    assert done["stop_reason"] == "tool_use"
+    assert done["content"].continuation() == [
+        {"type": "tool_use", "id": call["id"], "name": call["name"], "input": call["arguments"]}
+    ]
+
+
+@pytest.mark.parametrize(
+    "deltas,reason,expected",
+    [
+        (("PE <", " 15 且 PB < 2"), "end_turn", ["PE ", "< 15 且 PB < 2"]),
+        (("a <", "b>"), "end_turn", ["a ", "<b>"]),
+        (("a <",), "end_turn", ["a ", "<"]),
+        (("a <",), "max_tokens", ["a ", "<"]),
+    ],
+)
+async def test_false_dsml_prefix_and_terminal_literal_angle_bracket_preserve_text(deltas, reason, expected):
+    data = start() + dsml_text_block(deltas, close=reason != "max_tokens") + stop(reason)
+    provider, _, _ = source([data])
+    events = await collect(provider)
+    assert [event["text"] for event in events if event["type"] == "text_delta"] == expected
+    assert events[-1]["stop_reason"] == reason
+    assert events[-1]["content"] == [{"type": "text", "text": "".join(deltas)}]
+
+
+async def test_dsml_max_tokens_preserves_complete_invoke_and_marks_truncated_invokes_invalid():
+    params = (
+        dsml_parameter("literal", " [1] ", "TRUE")
+        + dsml_parameter("object", ' {"n": 1} ')
+        + dsml_parameter("fallback", "[plain text]")
+        + dsml_parameter("number_as_text", " 2 ")
+    )
+    complete = dsml_invoke("market_quote", params)
+    no_parameter_end = dsml_invoke("market_kline", '<｜DSML｜parameter name="bars" string="false">[1')
+    no_invoke_end = '<｜DSML｜invoke name="market_fundamentals">'
+    data = (
+        start()
+        + dsml_text_block(
+            (f"先核实。 \n<｜DSML｜calls>{complete}{no_parameter_end}{no_invoke_end}",), close=False
+        )
+        + stop("max_tokens")
+    )
+    provider, _, _ = source([data])
+    events = await collect(provider)
+    calls = [event for event in events if event["type"] == "tool_call"]
+    assert [event["text"] for event in events if event["type"] == "text_delta"] == ["先核实。 \n"]
+    assert [call["name"] for call in calls] == ["market_quote", "market_kline", "market_fundamentals"]
+    assert calls[0]["arguments"] == {
+        "literal": " [1] ",
+        "object": {"n": 1},
+        "fallback": "[plain text]",
+        "number_as_text": " 2 ",
+    }
+    assert all(call["arguments"] is None and call["arguments_invalid"] for call in calls[1:])
+    assert events[-1]["stop_reason"] == "tool_use"
+    continuation = events[-1]["content"].continuation()
+    assert continuation[0] == {"type": "text", "text": "先核实。"}
+    assert [block["input"] for block in continuation[1:]] == [calls[0]["arguments"], {}, {}]
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        dsml_parameter("duplicate", "a") + dsml_parameter("duplicate", "b"),
+        dsml_parameter("bad_json", "nope", "false"),
+        dsml_parameter("nested_duplicate", '{"x":1,"x":2}', "false"),
+        dsml_parameter("", "empty name"),
+        dsml_parameter("x" * 129, "long name"),
+    ],
+)
+async def test_dsml_invalid_parameters_produce_single_invalid_call(params):
+    text = dsml_invoke("market_quote", params)
+    provider, _, _ = source([start() + dsml_text_block(text) + stop()])
+    events = await collect(provider)
+    call, done = events[-2:]
+    assert call["type"] == "tool_call" and call["arguments"] is None and call["arguments_invalid"]
+    assert done["content"].continuation()[0]["input"] == {}
+    assert not any(event["type"] == "text_delta" for event in events)
+
+
+async def test_dsml_recovery_reserves_prior_ids_and_tracks_later_wire_blocks():
+    text = dsml_invoke("invalid/tool/name") + dsml_invoke("market_quote") + dsml_invoke("market_kline")
+    data = start() + dsml_text_block((text,)) + dsml_text_block(("后续文字",), index=1) + stop()
+    provider, _, _ = source([data])
+    messages = [{"role": "user", "content": "查询"}]
+    first = await collect(provider, messages=messages)
+    first_blocks = first[-1]["content"].continuation()
+    assert [(block["id"], block["name"]) for block in first_blocks[:-1]] == [
+        ("dsml_call_1", "market_quote"),
+        ("dsml_call_2", "market_kline"),
+    ]
+    assert first_blocks[-1] == {"type": "text", "text": "后续文字"}
+    messages.extend(
+        [
+            {"role": "assistant", "content": first_blocks},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": block["id"], "content": "完成"}
+                    for block in first_blocks[:-1]
+                ],
+            },
+        ]
+    )
+    provider, _, _ = source([data])
+    second = await collect(provider, messages=messages)
+    assert [event["id"] for event in second if event["type"] == "tool_call"] == ["dsml_call_3", "dsml_call_4"]
+
+
+@pytest.mark.parametrize(
+    "max_blocks,max_bytes,code",
+    [(1, 1024, "provider_protocol_error"), (10, 80, "provider_tool_json_too_large")],
+)
+async def test_dsml_obeys_synthesized_block_and_tool_json_limits(max_blocks, max_bytes, code):
+    text = dsml_invoke("market_quote", dsml_parameter("ticker", "x" * 100)) + dsml_invoke("market_kline")
+    provider, _, _ = source(
+        [start() + dsml_text_block((text,)) + stop()],
+        limits=P.ProviderLimits(max_blocks=max_blocks, max_tool_json_bytes=max_bytes),
+    )
+    with pytest.raises(P.ProviderError, match=f"^{code}$"):
+        await collect(provider)
+
+
 def tool_stream(terminal=True, arguments='{"company":"中文","limit":2}'):
     data = start() + frame(
         "content_block_start",

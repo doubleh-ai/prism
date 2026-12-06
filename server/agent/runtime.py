@@ -37,7 +37,7 @@ from ..source_urls import redact_source_text, source_display_payload
 from ..work_lifecycle import Lease, Manager, WorkHandle
 from . import provider, store
 from .prompts import system_prompt
-from .public_text import public_answer_text
+from .public_text import _DSML_TAG, public_answer_text
 
 log = logging.getLogger(__name__)
 
@@ -807,6 +807,7 @@ class NativeAgent:
 
         def clean(text):
             key = model_cfg.get("api_key", "")
+            text = _DSML_TAG.sub("", text)
             return redact_source_text(text.replace(key, "[redacted]") if key else text)
 
         def emit(kind, ui=None, **fields):
@@ -822,6 +823,9 @@ class NativeAgent:
                 if final
                 else max((m.end() for m in re.finditer(r"[\s。，；！？、]", pending[:-256])), default=0)
             )
+            if not final and cut and (dsml := _DSML_TAG.search(pending)):
+                # Keep the whole stray block together so clean() can remove its payload.
+                cut = min(cut, dsml.start())
             if not cut:
                 return
             text, pending = clean(pending[:cut]), pending[cut:]
@@ -1353,6 +1357,7 @@ class NativeAgent:
                                 "\n本轮进入收尾阶段，不再调用工具或继续搜索。基于已经取得的资料，"
                                 "直接用简体中文回答用户问题，区分证据、阶段性判断和未知；列出尚未查证的关键缺口。"
                                 "资料不足时明确说明，不编造完整结论，不再描述下一步准备做什么。"
+                                "禁止输出任何工具调用标签（如 <｜DSML｜...>），直接输出简体中文正文。"
                             )
                     if wrap_up and not upgrade_round:
                         # The prompt above is shared with the call/time budget

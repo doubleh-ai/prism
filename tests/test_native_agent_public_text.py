@@ -83,6 +83,26 @@ def test_plain_markdown_remains_usable_and_known_private_tags_are_removed():
     assert public_answer_text("public\n<think>unterminated private") == "public"
 
 
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<｜DSML｜function_calls><｜DSML｜invoke name="example">private</｜DSML｜invoke></｜DSML｜function_calls>',
+        '< | dsml | invoke name="example">< | DSML | parameter name="data">private</ | DSML | parameter>'
+        "</ | DSML | invoke>",
+        "</ | DSML | calls>",
+        "<｜DSML｜...>",
+    ],
+)
+def test_legacy_dsml_markup_and_tool_arguments_are_removed(markup):
+    assert public_answer_text({"chunks": [{"t": "text", "c": f"公开{markup}正文"}]}) == "公开正文"
+
+
+def test_truncated_legacy_dsml_does_not_reveal_its_payload():
+    assert public_answer_text('公开正文\n< | DSML | calls>\n{"claims": ["private"') == "公开正文"
+    assert public_answer_text("公开正文\n<｜DSML｜inv") == "公开正文"
+    assert public_answer_text("PE < 15 且 PB < 2") == "PE < 15 且 PB < 2"
+
+
 def test_credentials_in_public_text_are_redacted_before_output_truncation():
     text = (
         "DEEPSEEK_API_KEY=synthetic-secret password='synthetic-password' "

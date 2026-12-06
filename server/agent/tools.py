@@ -20,6 +20,7 @@ import httpx
 from ..research_context import EvidenceTracker
 from ..source_urls import public_source_url, redact_source_text
 from ..work_lifecycle import Lease
+from .market_evidence import PLATFORM_SNAPSHOT_RENDERERS, ingest_platform_snapshot
 
 PLATFORM_TOOLS = (
     "futures_snapshot",
@@ -607,6 +608,7 @@ _MARKET_EVIDENCE = {
     "futures_spread": _spread_evidence,
     "futures_basis": _basis_evidence,
     "futures_spot_history": _spot_history_evidence,
+    **dict.fromkeys(PLATFORM_SNAPSHOT_RENDERERS, ingest_platform_snapshot),
 }
 
 
@@ -1276,7 +1278,7 @@ class NativeTools:
         Evidence bookkeeping must never fail the market-data tool itself.
         """
         observation = output.get("data")
-        if type(observation) is not dict:
+        if not isinstance(observation, (dict, list)):
             return
         call = {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
         try:
@@ -1303,6 +1305,11 @@ class NativeTools:
                 "original_obtained": document.get("original_obtained") is True,
             }
         )
+
+    async def _custom_market_output(self, name, arguments, call_id, data):
+        output = {"ok": True, "data": self._safe(data), "refs": [], "source_kind": "platform_data"}
+        await self._register_market_evidence(output, arguments, call_id, name, _MARKET_EVIDENCE[name])
+        return output
 
     async def _perform(self, name, arguments, call_id):
         if name in PLATFORM_TOOLS:
@@ -1344,7 +1351,7 @@ class NativeTools:
             data = await (
                 fetch_market_thermometer() if name == "market_thermometer" else fetch_curated_etf_pool()
             )
-            return {"ok": True, "data": self._safe(data), "refs": [], "source_kind": "platform_data"}
+            return await self._custom_market_output(name, arguments, call_id, data)
         if name == "platform_guide":
             from ..platform_guide import lookup_platform_guide
 
@@ -1416,35 +1423,34 @@ class NativeTools:
                 gcard = await futures_global.build_global_card(g_code, names, histories)
                 gmkt = dict((gcard.get("market") or {}).get("values") or {})
                 gmkt.pop("bars", None)
-                return {
-                    "ok": True,
-                    "data": self._safe(
-                        {
-                            "is_global": True,
-                            "code": gcard.get("code"),
-                            "name": gcard.get("name"),
-                            "exchange": gcard.get("exchange"),
-                            "exchange_name": gcard.get("exchange_name"),
-                            "quote_unit": gcard.get("quote_unit"),
-                            "role_note": gcard.get("role_note"),
-                            "usdcnh": gcard.get("usdcnh"),
-                            "market": {
-                                "status": (gcard.get("market") or {}).get("status"),
-                                "data_as_of": (gcard.get("market") or {}).get("data_as_of"),
-                                **gmkt,
-                            },
-                            "percentiles": gcard.get("percentiles"),
-                            "technicals": (gcard.get("technicals") or {}).get("values"),
-                            "card_insights": gcard.get("card_insights"),
-                            "parity": gcard.get("parity"),
-                            "cross_spreads": gcard.get("cross_spreads"),
-                            "domestic_peers": gcard.get("domestic_peers"),
-                            "entry_path": f"/futures?global={g_code}",
-                        }
-                    ),
-                    "refs": [],
-                    "source_kind": "platform_data",
-                }
+                return await self._custom_market_output(
+                    name,
+                    arguments,
+                    call_id,
+                    {
+                        "is_global": True,
+                        "code": gcard.get("code"),
+                        "name": gcard.get("name"),
+                        "exchange": gcard.get("exchange"),
+                        "exchange_name": gcard.get("exchange_name"),
+                        "quote_unit": gcard.get("quote_unit"),
+                        "role_note": gcard.get("role_note"),
+                        "usdcnh": gcard.get("usdcnh"),
+                        "market": {
+                            "status": (gcard.get("market") or {}).get("status"),
+                            "data_as_of": (gcard.get("market") or {}).get("data_as_of"),
+                            "source": (gcard.get("market") or {}).get("source"),
+                            **gmkt,
+                        },
+                        "percentiles": gcard.get("percentiles"),
+                        "technicals": (gcard.get("technicals") or {}).get("values"),
+                        "card_insights": gcard.get("card_insights"),
+                        "parity": gcard.get("parity"),
+                        "cross_spreads": gcard.get("cross_spreads"),
+                        "domestic_peers": gcard.get("domestic_peers"),
+                        "entry_path": f"/futures?global={g_code}",
+                    },
+                )
             enriched = futures_interpretation.enrich(await futures_workspace.card(code))
             mkt = (enriched.get("market") or {}).get("values") or {}
             compact = {
@@ -1455,6 +1461,7 @@ class NativeTools:
                 "market": {
                     "status": (enriched.get("market") or {}).get("status"),
                     "data_as_of": (enriched.get("market") or {}).get("data_as_of"),
+                    "source": (enriched.get("market") or {}).get("source"),
                     "close": mkt.get("close"),
                     "open": mkt.get("open"),
                     "high": mkt.get("high"),
@@ -1477,12 +1484,7 @@ class NativeTools:
                 "pre_interpretation": (enriched.get("research_brief") or {}).get("pre_interpretation"),
                 "notice": "期货研究V2.5平台核验快照；连续序列非可交易月份合约，具体期现与跨期可配合 futures_basis / futures_spread / futures_inventory 交叉核对。",
             }
-            return {
-                "ok": True,
-                "data": self._safe(compact),
-                "refs": [],
-                "source_kind": "platform_data",
-            }
+            return await self._custom_market_output(name, arguments, call_id, compact)
         if name == "dragon_tiger_summary":
             from .. import dragon_tiger
 
@@ -1490,20 +1492,18 @@ class NativeTools:
             req_date = str(arguments.get("date") or "").strip()
             if scope == "futures":
                 fut_lhb = await dragon_tiger.fetch_futures_lhb()
-                return {
-                    "ok": True,
-                    "data": self._safe(
-                        {
-                            "scope": "futures",
-                            "trade_date": fut_lhb.get("trade_date"),
-                            "summary": fut_lhb.get("summary"),
-                            "items": (fut_lhb.get("items") or [])[:20],
-                            "entry_path": "/prism?mode=lhb",
-                        }
-                    ),
-                    "refs": [],
-                    "source_kind": "platform_data",
-                }
+                return await self._custom_market_output(
+                    name,
+                    arguments,
+                    call_id,
+                    {
+                        "scope": "futures",
+                        "trade_date": fut_lhb.get("trade_date") or fut_lhb.get("data_as_of"),
+                        "summary": fut_lhb.get("summary"),
+                        "items": (fut_lhb.get("items") or [])[:20],
+                        "entry_path": "/prism?mode=lhb",
+                    },
+                )
             if scope == "stock_seats":
                 code6 = dragon_tiger.normalize_stock_seats_ticker(arguments["ticker"])
                 eff_date = req_date
@@ -1511,28 +1511,21 @@ class NativeTools:
                     board = await dragon_tiger.fetch_ashare_lhb("")
                     eff_date = str(board.get("trade_date") or "")
                 seats = await dragon_tiger.fetch_ashare_stock_seats(code6, eff_date)
-                return {
-                    "ok": True,
-                    "data": self._safe(seats),
-                    "refs": [],
-                    "source_kind": "platform_data",
-                }
+                return await self._custom_market_output(name, arguments, call_id, seats)
             board = await dragon_tiger.fetch_ashare_lhb(req_date)
-            return {
-                "ok": True,
-                "data": self._safe(
-                    {
-                        "scope": "ashare",
-                        "trade_date": board.get("trade_date"),
-                        "summary": board.get("summary"),
-                        "top_items": (board.get("items") or [])[:20],
-                        "source": board.get("source"),
-                        "entry_path": "/prism?mode=lhb",
-                    }
-                ),
-                "refs": [],
-                "source_kind": "platform_data",
-            }
+            return await self._custom_market_output(
+                name,
+                arguments,
+                call_id,
+                {
+                    "scope": "ashare",
+                    "trade_date": board.get("trade_date"),
+                    "summary": board.get("summary"),
+                    "top_items": (board.get("items") or [])[:20],
+                    "source": board.get("source"),
+                    "entry_path": "/prism?mode=lhb",
+                },
+            )
         if name == "persona_propose_trait":
             from ..preferences import propose_persona_trait
 
