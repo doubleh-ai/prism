@@ -684,11 +684,7 @@ Object.assign(App, {
       el.innerHTML = '<div class="market-scan-empty">' + (pending ? "正在扫描，命中结果会实时出现在这里" : incomplete ? "当前没有已取得的命中结果；覆盖不完整，不能据此判断全部股票均不满足条件" : "在已有效评估的范围内，当前条件暂无命中结果") + "</div>";
       return;
     }
-    var hasTkt = !this.hasFeature || this.hasFeature("exec_ticket");
-    var hasShd = !this.hasFeature || this.hasFeature("shadow_paper");
-    var actCount = 2 + (hasTkt ? 1 : 0) + (hasShd ? 1 : 0);
-    var actColW = actCount === 4 ? "204px" : (actCount === 3 ? "150px" : "96px");
-    var html = '<div class="market-scan-table" style="--scan-act-w:' + actColW + '"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>信号与量价指标</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
+    var html = '<div class="market-scan-table"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>信号与量价指标</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
     for (var i = 0; i < matches.length; i++) {
       var row = matches[i];
       var tickerArg = JSON.stringify(row.ticker || "").replace(/"/g, "&quot;");
@@ -709,12 +705,8 @@ Object.assign(App, {
       var reasonSubHtml = hasExtraReason ? ('<em>' + esc(rawReason) + '</em>') : '';
 
       var amtCell = esc(this._fmtScanTurnover(row.turnover)) + (row.float_market_cap != null ? ('<em class="scan-fcap">流通 ' + esc(String(row.float_market_cap)) + '亿</em>') : '');
-      var pxArg = row.price != null ? Number(row.price) : "null";
-      var tagArg = JSON.stringify(row.formula_tag || "选股命中").replace(/"/g, "&quot;");
-      var tktAct = hasTkt ? ('<button type="button" class="scan-row-btn" onclick="window.PrismTrade && window.PrismTrade.openTicketFor(' + tickerArg + "," + nameArg + "," + pxArg + ')">条件单</button>') : "";
-      var shdAct = hasShd ? ('<button type="button" class="scan-row-btn" onclick="window.PrismTrade && window.PrismTrade.openShadowBuyFor(' + tickerArg + "," + nameArg + "," + pxArg + "," + tagArg + ')">模拟买</button>') : "";
       var boardCn = this._fmtScanBoardLabel(row.market, row.board);
-      html += '<div class="market-scan-row"><span class="market-scan-stock"><b>' + esc(row.ticker || "") + "</b><em>" + esc(row.name || "") + '</em></span><span class="market-scan-board"><i class="market-board-tag">' + esc(boardCn) + '</i></span><span class="market-scan-price mono">' + (row.price == null ? "-" : Number(row.price).toFixed(2)) + '</span><span class="market-scan-signal"><div class="scan-sig-tags">' + sigChips + '</div>' + reasonSubHtml + '</span><span class="market-scan-turnover">' + amtCell + '</span><span class="market-scan-row-actions"><button type="button" class="scan-row-btn" onclick="App._openScanTicker(' + tickerArg + "," + nameArg + ')">行情</button>' + tktAct + shdAct + '<button type="button" class="scan-row-btn primary-soft" onclick="App._analyzeScanTicker(' + tickerArg + "," + nameArg + ')">分析</button></span></div>';
+      html += '<div class="market-scan-row"><span class="market-scan-stock"><b>' + esc(row.ticker || "") + "</b><em>" + esc(row.name || "") + '</em></span><span class="market-scan-board"><i class="market-board-tag">' + esc(boardCn) + '</i></span><span class="market-scan-price mono">' + (row.price == null ? "-" : Number(row.price).toFixed(2)) + '</span><span class="market-scan-signal"><div class="scan-sig-tags">' + sigChips + '</div>' + reasonSubHtml + '</span><span class="market-scan-turnover">' + amtCell + '</span><span class="market-scan-row-actions"><button type="button" class="scan-row-btn" onclick="App._openScanTicker(' + tickerArg + "," + nameArg + ')">行情</button><button type="button" class="scan-row-btn primary-soft" onclick="App._analyzeScanTicker(' + tickerArg + "," + nameArg + ')">分析</button></span></div>';
     }
     el.innerHTML = html + "</div>";
   },

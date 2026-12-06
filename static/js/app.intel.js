@@ -756,10 +756,7 @@
         '<div class="pa-field">' +
           '<div class="pa-field-top">' +
             '<label>核心持仓标的（选填，方便 Agent 针对性排雷）</label>' +
-            '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
-              ((!window.App || !window.App.hasFeature || window.App.hasFeature('holdings_ocr')) ? '<button type="button" class="market-qc-btn-secondary" onclick="window.PrismPrivateAgent.close();window.PrismTrade&&window.PrismTrade.openOcrSync()">持仓截图识别</button>' : '') +
-              '<button type="button" class="market-qc-btn-secondary" id="paAddHoldingBtn">＋ 添加标的</button>' +
-            '</div>' +
+            '<button type="button" class="market-qc-btn-secondary" id="paAddHoldingBtn">＋ 添加标的</button>' +
           '</div>' +
           '<div id="paHoldingsRows" class="pa-holdings-rows"></div>' +
         '</div>' +

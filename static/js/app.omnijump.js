@@ -111,8 +111,7 @@
     { name: '圈内情报', mode: 'intel' },
     { name: '研究与复盘', mode: 'reports' },
     { name: '全市场选股', mode: 'market', marketTab: 'screener', gate: 'quant_screener' },
-    { name: '指标实验室', mode: 'market', marketTab: 'library', gate: 'indicator_lab' },
-    { name: '实盘与模拟', mode: 'trade', gate: 'exec_ticket,shadow_paper,holdings_ocr' }
+    { name: '指标实验室', mode: 'market', marketTab: 'library', gate: 'indicator_lab' }
   ];
   const FILTERS = {
     all: '全部',

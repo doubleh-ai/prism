@@ -51,6 +51,20 @@ async def test_removed_work_endpoints_are_unavailable(client, auth_cookies):
         assert (await client.get(path, cookies=auth_cookies)).status_code == 404
 
 
+async def test_retired_market_workspace_bookmark_loads_the_market_shell(client, auth_cookies):
+    response = await client.get(
+        "/prism", params={"mode": "trade"}, cookies=auth_cookies, follow_redirects=True
+    )
+    assert response.status_code == 200
+    assert 'id="appShell" data-mode="market"' in response.text
+    for method, path in (
+        ("GET", "/api/trade/shadow/state"),
+        ("POST", "/api/trade/sizing-ticket"),
+        ("POST", "/api/trade/holdings-ocr/parse"),
+    ):
+        assert (await client.request(method, path, cookies=auth_cookies)).status_code == 404
+
+
 async def test_knowledge_bookmark_redirects_to_decision_journal_without_echoing_untrusted_query(
     client, auth_cookies
 ):

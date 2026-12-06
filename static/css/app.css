@@ -1507,7 +1507,7 @@ html.dark .quote-chip--down .quote-chip__pct,html.dark .market-qv-chg--down,html
 .market-scan-empty{min-height:220px;display:flex;align-items:center;justify-content:center;text-align:center;color:var(--text3);font-size:11px;padding:20px}
 .market-scan-empty.compact{min-height:72px}
 .market-scan-table{min-width:720px}
-.market-scan-row{display:grid;grid-template-columns:minmax(96px,.82fr) 70px 64px minmax(190px,1.88fr) 86px var(--scan-act-w,204px);gap:10px;align-items:center;padding:10px 14px;border-top:1px solid var(--border);font-size:11.5px;color:var(--text2)}
+.market-scan-row{display:grid;grid-template-columns:minmax(96px,.82fr) 70px 64px minmax(190px,1.88fr) 86px 96px;gap:10px;align-items:center;padding:10px 14px;border-top:1px solid var(--border);font-size:11.5px;color:var(--text2)}
 .market-scan-row>span{min-width:0}
 .market-scan-row:first-child{border-top:0}
 .market-scan-row-head{position:sticky;top:0;z-index:2;background:var(--bg3);font-size:10px;color:var(--text3);font-weight:600;padding-top:8px;padding-bottom:8px}

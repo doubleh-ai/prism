@@ -25,8 +25,6 @@ from .agent.runtime import init_runtime_db
 from .analysis_engine import _sse as _analysis_sse
 from .analysis_engine import get_analysis_record, require_analysis_execution
 from .analysis_graph import router as graph_router
-from .ashare_trade import init_ashare_trade_db
-from .ashare_trade import router as ashare_trade_router
 from .auth import (
     hash_password,
     is_admin_user,
@@ -163,7 +161,6 @@ init_journal_hub_db()
 init_private_agent_db()
 init_model_routes_db()
 init_event_radar_db()
-init_ashare_trade_db()
 init_dragon_tiger_db()
 sync_ops_provider_credentials()
 if os.environ.get("PRISM_SINGLE_WORKER") == "1":
@@ -423,10 +420,6 @@ async def prism_page(request: Request):
         return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
     if req_mode == "indicators" and not has_user_feature(u, "indicator_lab"):
         return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
-    if req_mode == "trade" and not any(
-        has_user_feature(u, fk) for fk in ("exec_ticket", "shadow_paper", "holdings_ocr")
-    ):
-        return RedirectResponse("/prism?mode=market", headers={"Cache-Control": "no-store"})
     return HTMLResponse(render_template("app.html"), headers={"Cache-Control": "no-store"})
 
 
@@ -530,7 +523,6 @@ _UI_ACTIVITY_RULES = {
     "intel": {"open"},
     "private_agent": {"open"},
     "industry": {"open"},
-    "trade": {"open"},
     "lhb": {"open"},
 }
 
@@ -988,7 +980,6 @@ async def api_chat_cancel(request: Request):
 # ── Market data (v0.6) ──
 
 app.include_router(market_router)
-app.include_router(ashare_trade_router)
 app.include_router(dragon_tiger_router)
 app.include_router(intel_router)
 app.include_router(private_router)

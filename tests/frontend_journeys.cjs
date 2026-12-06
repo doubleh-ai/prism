@@ -279,23 +279,29 @@ async function copilotHistoryClosesAndSyncsTrigger() {
   }
 }
 
-async function tradingAndDragonTigerTabsRefreshCopilot() {
+async function retiredWorkspaceFallsBackToMarket() {
+  for (const [requestedMode, savedPillar] of [['trade', 'reports'], [null, 'trade']]) {
+    const {app, ctx, doc} = env();
+    const params = new URLSearchParams();
+    if (requestedMode) params.set('mode', requestedMode);
+    ctx.location.search = params.toString();
+    ctx.localStorage.getItem = key => key === 'prism-last-pillar:test-owner' ? savedPillar : null;
+    doc.documentElement.style.setProperty = () => {};
+    app.api = async url => url === '/api/me' ? response({user: 'test-owner'}) : {ok: false};
+
+    await app.init();
+
+    assert.equal(app._mode, 'market');
+    assert.equal(app._marketWorkspaceTab, 'quote');
+    assert.equal(doc.getElementById('marketPanel').style.display, 'flex');
+    assert.match(doc.getElementById('marketPanelInner').innerHTML, /选择或搜索标的开始看盘/);
+  }
+}
+
+async function dragonTigerTabsRefreshCopilot() {
   const {app, ctx, doc} = env();
   const summary = () => doc.getElementById('copilotLauncherSub').textContent;
   app.msgs = [{role: 'user', content: '复盘'}];
-  app.hasFeature = () => true;
-  app.api = async () => ({ok: false});
-  app._mode = 'trade';
-  ctx.PrismTrade.renderWorkspace();
-  assert.match(summary(), /A股T\+1影子模拟盘/);
-  ctx.PrismTrade.setTab('ticket');
-  assert.match(summary(), /以损定量条件单/);
-  ctx.PrismTrade.setTab('ocr');
-  assert.match(summary(), /持仓截图识别同步/);
-  assert.equal(app._currentPageContext().surface, 'ashare_trade');
-  assert.equal(app._buildContextualStarters(app._currentPageContext()).length, 2);
-  assert.match(doc.getElementById('copilotCtxLabel').textContent, /持仓截图识别同步/);
-
   app._mode = 'lhb';
   const futures = element(), ashare = element(), row = element();
   futures.setAttribute('data-lhb-tab', 'futures');
@@ -510,4 +516,4 @@ async function switchedConversationCoalescesFragmentedTableChunks() {
   assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

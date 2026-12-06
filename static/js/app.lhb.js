@@ -192,7 +192,6 @@
         '</div>' +
         '<div class="lhb-detail-acts">' +
           '<button type="button" class="lhb-act-btn" data-lhb-kline="' + esc(cur.ticker) + '">看K线</button>' +
-          '<button type="button" class="lhb-act-btn" data-lhb-ticket="' + esc(cur.ticker) + '">算条件单</button>' +
           '<button type="button" class="lhb-act-btn primary" data-lhb-ask="' + esc(cur.ticker) + '" data-lhb-name="' + esc(cur.name) + '">Agent拆解席位</button>' +
         '</div>' +
       '</div>' +
@@ -554,15 +553,6 @@
           var tk = kBtn.getAttribute('data-lhb-kline');
           App.switchMode('market');
           if (App._selectStock) App._selectStock(tk);
-          return;
-        }
-        var tBtn = ev.target.closest('[data-lhb-ticket]');
-        if (tBtn) {
-          var tk2 = tBtn.getAttribute('data-lhb-ticket');
-          App.switchMode('trade');
-          if (window.PrismTrade && window.PrismTrade.openSizingForTicker) {
-            window.PrismTrade.openSizingForTicker(tk2);
-          }
           return;
         }
         var aBtn = ev.target.closest('[data-lhb-ask]');

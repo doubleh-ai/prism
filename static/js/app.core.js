@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '224',
+  _clientAssetVersion: '225',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -177,9 +177,6 @@ var App = {
     } else if (reqMode === 'intel') {
       this._mode = '';
       this.switchMode('intel');
-    } else if (reqMode === 'trade' && this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) {
-      this._mode = '';
-      this.switchMode('trade');
     } else if (reqMode === 'reports' || params.has('claim')) {
       this._researchLibraryTab = 'journal';
       this._mode = '';
@@ -192,7 +189,7 @@ var App = {
       this._marketWorkspaceTab = 'library';
       this._mode = '';
       this.switchMode('market');
-    } else if (reqMode === 'market' || linkedTicker) {
+    } else if (params.has('mode') || linkedTicker) {
       this._marketWorkspaceTab = 'quote';
       this._mode = '';
       this.switchMode('market');
@@ -206,9 +203,6 @@ var App = {
     } else if (savedPillar === 'intel') {
       this._mode = '';
       this.switchMode('intel');
-    } else if (savedPillar === 'trade' && this.hasFeature('exec_ticket,shadow_paper,holdings_ocr')) {
-      this._mode = '';
-      this.switchMode('trade');
     } else if (savedPillar === 'reports') {
       this._mode = '';
       this.switchMode('reports');

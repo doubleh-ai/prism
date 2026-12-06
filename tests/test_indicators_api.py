@@ -570,7 +570,7 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     from server.database import get_db
 
     with get_db() as db:
-        for u in ("regular_viewer", "vip_trader", "admin"):
+        for u in ("regular_viewer", "formula_user", "admin"):
             db.execute(
                 "INSERT OR REPLACE INTO users(username, password_hash) VALUES(?, ?)",
                 [u, hash_password("pass123456")],
@@ -578,22 +578,16 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     reg_cookies = {"token": create_session("regular_viewer")}
     admin_cookies = {"token": create_session("admin")}
 
-    # 1. Default state: regular user is closed across all 5 sub-features; admin is enabled
+    # Research features are disabled by default for regular users and enabled for admins.
     me_reg = (await client.get("/api/me", cookies=reg_cookies)).json()
     assert me_reg["features"] == {
         "quant_screener": False,
         "indicator_lab": False,
-        "exec_ticket": False,
-        "shadow_paper": False,
-        "holdings_ocr": False,
     }
     me_adm = (await client.get("/api/me", cookies=admin_cookies)).json()
     assert me_adm["features"] == {
         "quant_screener": True,
         "indicator_lab": True,
-        "exec_ticket": True,
-        "shadow_paper": True,
-        "holdings_ocr": True,
     }
 
     # Direct URL navigation to /prism?mode=screener redirects regular user to /prism?mode=market
@@ -648,12 +642,12 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
             "daily_calls_limit": 88,
             "monthly_budget_usd": 12.5,
             "preferred_model": "",
-            "feature_flags": {"quant_screener": True, "exec_ticket": False},
+            "feature_flags": {"quant_screener": True, "indicator_lab": False},
         },
     )
     assert grant_res.status_code == 200
     assert grant_res.json()["quota"]["features"]["quant_screener"] is True
-    assert grant_res.json()["quota"]["features"]["exec_ticket"] is False
+    assert grant_res.json()["quota"]["features"]["indicator_lab"] is False
 
     # Immediately unlocked: /api/me reflects grant, seed_version=2 templates backfill, scan & translate return 200
     assert (await client.get("/api/me", cookies=reg_cookies)).json()["features"]["quant_screener"] is True
@@ -673,26 +667,24 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
         "/api/admin/users-batch/quota",
         headers=ops_headers,
         json={
-            "usernames": ["regular_viewer", "vip_trader"],
+            "usernames": ["regular_viewer", "formula_user"],
             "quota_mode": "keep",
             "preferred_model_mode": "keep",
-            "feature_modes": {"quant_screener": "disable", "exec_ticket": "enable", "shadow_paper": "enable"},
+            "feature_modes": {"quant_screener": "disable", "indicator_lab": "enable"},
         },
     )
     assert batch_res.status_code == 200
     users_list = (await client.get("/api/admin/users", headers=ops_headers)).json()
-    assert len(users_list["feature_catalog"]) == 5
+    assert {feature["key"] for feature in users_list["feature_catalog"]} == {
+        "quant_screener",
+        "indicator_lab",
+    }
     by_u = {u["username"]: u for u in users_list["users"]}
     assert by_u["regular_viewer"]["daily_calls_limit"] == 88
     assert by_u["regular_viewer"]["monthly_budget_usd"] == pytest.approx(12.5)
-    assert by_u["regular_viewer"]["features"] == {
-        "quant_screener": False,
-        "indicator_lab": False,
-        "exec_ticket": True,
-        "shadow_paper": True,
-        "holdings_ocr": False,
-    }
-    assert by_u["vip_trader"]["features"]["exec_ticket"] is True
-    assert by_u["vip_trader"]["features"]["holdings_ocr"] is False
-    # Revoked quant_screener immediately returns 403 again!
+    assert by_u["regular_viewer"]["features"] == {"quant_screener": False, "indicator_lab": True}
+    assert by_u["formula_user"]["features"] == {"quant_screener": False, "indicator_lab": True}
+    # Batch changes take effect immediately and independently.
     assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403
+    nav_lab = await client.get("/prism?mode=indicators", cookies=reg_cookies, follow_redirects=False)
+    assert nav_lab.status_code == 200

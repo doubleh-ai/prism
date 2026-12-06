@@ -568,15 +568,6 @@
           summary: (window.PrismLhb && window.PrismLhb.getContextSummary) ? window.PrismLhb.getContextSummary() : '盘后龙虎榜与主力席位中心'
         };
       }
-      if (mode === 'trade') {
-        return {
-          surface: 'ashare_trade',
-          response_mode: rmode,
-          summary: window.PrismTrade && window.PrismTrade.getContextSummary
-            ? window.PrismTrade.getContextSummary()
-            : '实盘与模拟交易中心'
-        };
-      }
       return { surface: mode, response_mode: rmode, summary: 'Prism 投研工作台' };
     },
 
@@ -660,24 +651,6 @@
             title: '排查风向事件对自选股池的影响',
             sub: '交叉比对最新政策/产业快讯与我当前关注标的的利好利空敞口',
             prompt: '请将最新风向快讯与我的自选股池及持仓底牌做交叉比对，简明列出直接受益或需要警惕冲击的标的。',
-            skill: 'prism-research',
-            mode: 'compact'
-          }
-        ];
-      }
-      if (ctx.surface === 'ashare_trade') {
-        return [
-          {
-            title: '核对条件单仓位',
-            sub: '按入场价、止损价和最大亏损计算可买手数',
-            prompt: '请帮我按入场价、止损价和单笔最大亏损核算 A 股条件单手数。缺少参数时先向我确认。',
-            skill: 'prism-research',
-            mode: 'compact'
-          },
-          {
-            title: '复盘 T+1 模拟持仓',
-            sub: '核对可卖数量、成本与持仓风险',
-            prompt: '请读取我的 A 股 T+1 模拟盘，核对可卖数量、持仓成本和风险集中度。',
             skill: 'prism-research',
             mode: 'compact'
           }

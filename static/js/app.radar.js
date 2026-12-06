@@ -1125,9 +1125,7 @@
     'KDJ 随机摆动 (9,3,3)': { t: 'KDJ 短线超买超卖灵敏度', d: 'K/D > 80（或 J > 100）进入短线超买过热区，K/D < 20（或 J < 0）进入超卖区；单边强趋势中会出现钝化，最适合震荡市抓拐点。' },
     'BOLL 布林通道 (20,2)': { t: 'BOLL 波动率通道与带宽收口', d: '上轨为短线压力、下轨为支撑、中轨为 20 日均线。当带宽（Bandwidth）极度收窄时代表多空蓄势收敛，往往预示即将选择方向大变盘。' },
     'RSI 强弱 & ATR 波幅风控': { t: 'RSI14 强弱 × ATR14 波幅 × ADX 趋势度', d: 'RSI14 衡量多空力道（>50偏强）；ATR14（14日平均真实波幅）直接给出每日正常波动点数，实盘常以 1.5~2 倍 ATR 设止损避免被正常洗盘扫出；ADX≥25 代表单边趋势确立。' },
-    '交易所会员排名': { t: '交易所盘后前 20 主力席位龙虎榜', d: '上期所、上期能源、大商所、郑商所等每日收盘后公布的成交量与多空持仓前 20 名期货公司席位，用于透视机构与产业主力增减仓方向。' },
-    '平仓胜率': { t: '已平仓交易历史胜率', d: '模拟盘中已完成卖出平仓且扣除印花税、佣金后实现正收益的笔数占比。' },
-    '以损定量算仓': { t: '机构风控核心：按最大可承受亏损反推买多少股', d: '先定“这笔看错最多亏总资金的 1.5%”，再除以（买入价 − 止损价）算出安全股数——止损越宽买得越少，从根源杜绝单票重仓大亏。' }
+    '交易所会员排名': { t: '交易所盘后前 20 主力席位龙虎榜', d: '上期所、上期能源、大商所、郑商所等每日收盘后公布的成交量与多空持仓前 20 名期货公司席位，用于透视机构与产业主力增减仓方向。' }
   };
 
   function matchPrismGlossary(rawText) {
@@ -1475,7 +1473,7 @@
               (it.public_reply ? ('<div class="fb-reply">处理回复：' + _fbEsc(it.public_reply) + '</div>') : '') +
             '</div>';
           }).join('')
-        : '<div class="trade-empty-clean"><b>暂无历史反馈记录</b><span>你提交的界面异常或建议会在此展示处理状态。</span></div>';
+        : '<div class="fb-hist-empty"><b>暂无历史反馈记录</b><span>你提交的界面异常或建议会在此展示处理状态。</span></div>';
       body.innerHTML = tabsHtml + '<div class="fb-hist-list">' + rowsHtml + '</div>';
     } else {
       var prevTitle = (document.getElementById('fbTitleInp') && document.getElementById('fbTitleInp').value) || '';
@@ -1491,7 +1489,7 @@
           '<label class="persona-field"><span>详细说明 / 复现步骤</span><textarea id="fbDescInp" rows="3" maxlength="4000" required placeholder="请简述你看到的异常现象或期望改进方式…">' + _fbEsc(prevDesc) + '</textarea></label>' +
           '<div class="fb-shot-box">' +
             (_fbState.imageDataUrl
-              ? ('<div class="fb-shot-preview"><img src="' + _fbEsc(_fbState.imageDataUrl) + '" alt="问题截图"><div><strong>已附问题截图</strong><span>将随反馈加密直传运维台，不进入聊天记录</span></div><button type="button" class="trade-mini-btn danger" id="fbClearShotBtn">移除截图</button></div>')
+              ? ('<div class="fb-shot-preview"><img src="' + _fbEsc(_fbState.imageDataUrl) + '" alt="问题截图"><div><strong>已附问题截图</strong><span>将随反馈加密直传运维台，不进入聊天记录</span></div><button type="button" class="fb-shot-remove" id="fbClearShotBtn">移除截图</button></div>')
               : ('<label class="fb-dropzone"><input type="file" id="fbShotInp" accept="image/png,image/jpeg,image/webp" hidden><span>在此直接按 <b>Ctrl+V / ⌘V</b> 粘贴问题截图，或<u>点击选择图片</u>（选填）</span></label>')) +
           '</div>' +
           '<div class="fb-meta-bar">自动附带诊断上下文：<code>' + _fbEsc(pagePath + modeHint) + '</code> · 版本 <code>' + _fbEsc(ver || 'current') + '</code> · 视口 <code>' + _fbEsc(vp) + '</code>' + (diagCount ? (' · 近期前端诊断 ' + diagCount + ' 条') : '') + '</div>' +
@@ -1648,9 +1646,6 @@
     '.reports-lib-hero',
     '.reports-lib-card',
     '.platform-call-card',
-    '.trade-metric-cell',
-    '.trade-card',
-    '.trade-ticket-hero',
     '.cp-starter-card',
     '.persona-arch-card',
     '.persona-tpl-card',

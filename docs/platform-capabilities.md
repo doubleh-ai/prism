@@ -13,6 +13,8 @@ Prism Native dispatches tools in-process through `server/agent/tools.py` and `se
 
 Native tools can read market data, indicators, industry context, owned reports, watchlists and existing task status. Source and knowledge tools have their own bounded readers. A run can record its own research scope, claims and relation candidates. Starting Astock or scans and translating arbitrary indicator code are not in the Native allowlist.
 
+`platform_guide` returns navigation and operating instructions for the seven research workspaces and the shared Copilot. Use `topic: "all"` for the catalog or supply a topic or short query for relevant sections.
+
 Astock remains a third-party Python engine outside the owned research runtime; only its owned saved history is available. The retired Vibe feature has been removed from the application, including its routes, frontend assets and write paths; its historical rows are retained but no longer read.
 
 ## Quantitative market reads

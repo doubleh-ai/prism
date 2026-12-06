@@ -58,10 +58,13 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
         assert not hit, f"Stale copy '{hit.group(0)}' found in {p.relative_to(root)}"
 
     # 2. Agent platform_guide.py counts, valid URLs, and routing
+    overview = CHAPTERS["overview"]
+    assert "七大核心工作区" in overview["summary"]
+    numbered_sections = re.findall(r"^([0-9]+)\. ", "\n".join(overview["sections"]), re.MULTILINE)
+    assert numbered_sections == list("1234567")
     assert str(dom_n) in CHAPTERS["futures_global"]["summary"]
     assert str(glb_n) in CHAPTERS["futures_global"]["summary"]
     valid_modes = {
-        "chat",
         "market",
         "lhb",
         "radar",
@@ -70,12 +73,10 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
         "screener",
         "indicators",
         "library",
-        "trade",
     }
     blob = str(CHAPTERS)
     for m_param in re.findall(r"/prism\?mode=([a-z0-9_]+)", blob):
         assert m_param in valid_modes, f"Invalid mode '{m_param}' in platform_guide.py"
-    assert "trade_suite" in lookup_platform_guide(query="怎么用T+1模拟盘")["matched_topics"]
     assert "lhb_board" in lookup_platform_guide(query="盘后龙虎榜怎么看")["matched_topics"]
     assert "screener_indicators" in lookup_platform_guide(query="指标实验室在哪里")["matched_topics"]
     for query in ("如何查看防雷日历", "ETF份额净申购底背离", "估值分位和股息率"):
@@ -84,9 +85,9 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
 
     # 3. Guided tours (`app.tour.js` + `futures.js`) and Hover Glossary (`app.radar.js`)
     tour_js = (root / "static/js/app.tour.js").read_text("utf-8")
-    for mode in ("market", "lhb", "radar", "intel", "reports", "screener", "indicators", "trade"):
-        assert re.search(rf"\b{mode}\s*:", tour_js), f"Missing `?` tour branch for mode '{mode}'"
+    assert set(re.findall(r"^    ([a-z]+): \[", tour_js, re.MULTILINE)) == valid_modes - {"library"}
     futures_js = (root / "static/js/futures.js").read_text("utf-8")
+    assert "七大工作区" in tour_js and "七大工作区" in futures_js
     assert "OVERVIEW_TOUR_STEPS" in futures_js and "DETAIL_TOUR_STEPS" in futures_js
     assert "radar.total_products" in futures_js
     radar_js = (root / "static/js/app.radar.js").read_text("utf-8")
@@ -96,7 +97,6 @@ def test_platform_guide_tours_glossary_and_counts_stay_synchronized():
         "折合实物量",
         "进口平价",
         "MACD 趋势动能 (12,26,9)",
-        "以损定量算仓",
         "限售解禁",
         "份额净申赎",
         "聪明钱底背离",

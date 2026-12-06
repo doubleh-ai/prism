@@ -7,7 +7,7 @@ Object.assign(App, {
   _tourSteps: {
     market: [
       {sel:".icon-rail-btn[data-workbench-view='market']",title:"多维 K 线与筹码复盘",text:"支持 60分/日/周/月前复权切换、BOLL 与 VPOC 筹码峰支撑阻力、MACD/KDJ/RSI 联动副图，并自动为本人持仓标出成本与止损线。"},
-      {sel:"#omniJumpBtn",title:"全域速查与秒跳 (/ 或 ⌘P)",text:"在任意页面点击顶栏『速查 /』或直接按 / 与 ⌘P，即可跨市场秒搜沪深北 A 股、个人自选、80 个国内期货主力、16 个全球外盘基准与八大工作区一键直达。"},
+      {sel:"#omniJumpBtn",title:"全域速查与秒跳 (/ 或 ⌘P)",text:"点击顶栏『速查 /』或按 /、⌘P，可跨市场搜索沪深北 A 股、自选股、80 个国内期货主力与 16 个全球外盘基准，也可直达七大工作区。"},
       {sel:"#marketEtfFlowsBox",title:"ETF 份额申赎与底背离观测",text:"回到市场全景，可核对核心 ETF 的份额申赎金额、单位净值和披露日期。价格回落、成交量偏低而份额持续净申购时会标出底背离。点击 ETF 卡片打开详情。"},
       {sel:"#marketThermometer",title:"市场情绪温度计",text:"在市场全景查看沪深京 A 股涨跌家数、涨跌停和炸板率。情绪温度综合上涨占比、涨跌停强弱、封板表现与收盘量能。"},
       {sel:"#marketValuationPercentiles, #marketRiskCalendar",title:"五年估值分位与防雷日历",text:"选择个股后，在核心估值查看 PE、PB 与股息率的五年历史分位，在下方防雷日历查看财报预约及改期、限售解禁、分红除权。"},
@@ -15,7 +15,6 @@ Object.assign(App, {
       {sel:"#marketIndicatorDock",title:"量价体检与胜率回测",text:"自动解算趋势均线、MACD/RSI 动能、筹码峰分位与 5 日均量特征，支持一句话快测历史 T+5 / T+10 胜率。",proTitle:"换手×量比四象限体检与胜率回测",proText:"自动结合实时换手率、量比、5日均量线站稳态与 60 日高低分位给出四象限与实战口诀诊断，支持一句话快测 T+5 / T+10 胜率并一键跳转全市场选股。"},
       {sel:".icon-rail-btn[data-workbench-view='screener']",gate:"quant_screener",title:"全市场量价换手选股舱",text:"支持「成交量在5日线之上 + 换手率>6% + 量比2.8~3.8」等实战战法一键配参，叠加真阳线防长上影、站上 MA20 与流通市值过滤，秒级扫描沪深京 A 股。"},
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
-      {sel:".icon-rail-btn[data-workbench-view='trade']",gate:"exec_ticket,shadow_paper,holdings_ocr",title:"实盘算仓与 T+1 模拟舱",text:"按稳健风控算准 A 股合法手数与双创 ±2% 笼子保护价，生成同花顺/东方财富条件单配方，并在 T+1 影子模拟盘中对账真实税费净值，亦可在随行 Agent 中直接自然语言调用。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
       {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"打开随行 Agent，在输入框下方点「综合研究」即可选择工作流。研究板块或概念时，可让 Agent 批量比较候选股的量价强弱。"},
@@ -49,15 +48,11 @@ Object.assign(App, {
       {sel:".journal-kpi-grid",title:"跨资产判断胜率统计",text:"统一汇总你在 A 股个股与商品期货中登记的多空观点，按最新真实行情客观统计印证率。"},
       {sel:".journal-bias-banner",title:"画像联动诊断与深度复盘",text:"系统自动识别你的多空偏差倾向，可一键交由随行 Agent 生成阶段性复盘改进建议。"},
     ],
-    trade: [
-      {sel:".trade-nav-tabs",title:"三大实盘协同模块（按权限独立解锁）",text:"可在 A 股 T+1 影子模拟盘、以损定量条件单配方、同花顺/东财持仓截图识别之间一键切换。"},
-      {sel:"#tradeTabMount",title:"零交易密码托管 · Agent 半自动协同",text:"自动处理 A 股 100/200 股手数、双创 ±2% 价格笼子、万 5 印花税与 T+1 隔日交收；支持一键复制条件单到手机，也可在右侧随行 Agent 中直接自然语言算仓或模拟记账。"},
-    ],
     lhb: [
       {sel:".lhb-top-tabs",title:"A 股龙虎榜 × 期货主力持仓双榜合一",text:"一站式查看沪深北每日收盘异动公开龙虎榜，或一键切换至上期所/上期能源/郑商所前 20 名会员多空持仓龙虎榜。"},
       {sel:".lhb-hero",title:"盘后全市场主力资金一页总结",text:"自动统计当日上榜家数、龙虎榜总净额、机构专用席位净买入总额与抢筹榜首，也可切换历史披露日回溯。"},
       {sel:".lhb-filter-bar",title:"机构抢筹与散户集中营快速筛选",text:"支持按机构净买、资金净流入、净流出排雷或双创弹性筛选，并可实时搜索股票代码、简称或上榜原因。"},
-      {sel:"#lhbSeatInspector",title:"买五 vs 卖五营业部席位穿透",text:"点击任意上榜股票即展示买方前五与卖方前五席位柱状拆解，自动识别机构专用、北向、知名游资及拉萨散户T0集中营，并可一键跳转K线或算条件单。"},
+      {sel:"#lhbSeatInspector",title:"买五 vs 卖五营业部席位穿透",text:"点击任意上榜股票即展示买方前五与卖方前五席位柱状拆解，自动识别机构专用、北向、知名游资及拉萨散户T0集中营，并可一键跳转 K 线。"},
     ],
   },
 

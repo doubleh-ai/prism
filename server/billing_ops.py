@@ -142,27 +142,6 @@ USER_FEATURE_DEFS: tuple[dict[str, str], ...] = (
         "short": "指标实验室",
         "desc": "解锁指标实验室自定义公式管理、参数精调及高阶量价口诀自然语言翻译",
     },
-    {
-        "key": "exec_ticket",
-        "group": "大A实盘与模拟协同",
-        "label": "以损定量执行单与条件单配方",
-        "short": "算仓条件单",
-        "desc": "自动算准A股100/200股手数、涨跌停与双创±2%价格笼子、同花顺/东方财富条件单配方及手机推送",
-    },
-    {
-        "key": "shadow_paper",
-        "group": "大A实盘与模拟协同",
-        "label": "A股 T+1 影子模拟盘",
-        "short": "T+1模拟盘",
-        "desc": "独立虚拟资金账本：支持选股/个股一键模拟建仓，真实计入万5印花税、5元最低佣金、T+1隔日解冻与净值曲线",
-    },
-    {
-        "key": "holdings_ocr",
-        "group": "大A实盘与模拟协同",
-        "label": "持仓截图一键识别同步",
-        "short": "截图识持仓",
-        "desc": "粘贴/上传同花顺或东方财富持仓截图，内存多模态解析阅后即焚，核对后自动同步底牌与K线成本止损虚线",
-    },
 )
 USER_FEATURE_KEYS: tuple[str, ...] = tuple(item["key"] for item in USER_FEATURE_DEFS)
 
@@ -226,14 +205,7 @@ def _parse_stored_feature_flags(raw: Any) -> dict[str, bool]:
         parsed = {}
     if not isinstance(parsed, dict):
         return {}
-    out: dict[str, bool] = {}
-    if isinstance(parsed.get("trade_copilot"), bool):
-        for sub_k in ("exec_ticket", "shadow_paper", "holdings_ocr"):
-            out[sub_k] = parsed["trade_copilot"]
-    for k in USER_FEATURE_KEYS:
-        if k in parsed and isinstance(parsed[k], bool):
-            out[k] = parsed[k]
-    return out
+    return {key: parsed[key] for key in USER_FEATURE_KEYS if isinstance(parsed.get(key), bool)}
 
 
 def _normalize_feature_flags_input(flags: dict[str, bool]) -> dict[str, bool]:

@@ -464,6 +464,17 @@ async def _compute_ashare_lhb(clean_date: str, cache_key: str, scope: tuple[str,
     return result
 
 
+def normalize_stock_seats_ticker(raw: str) -> str:
+    """Read a six-digit ticker from the forms accepted by the seat lookup tool."""
+    ticker = raw.strip().upper()
+    ticker = re.sub(r"^(SH|SZ|BJ)", "", ticker)
+    ticker = re.sub(r"\.(SH|SZ|BJ)$", "", ticker)
+    if re.fullmatch(r"\d{6}", ticker):
+        return ticker
+    match = re.search(r"(?<!\d)([0368]\d{5}|43\d{4}|92\d{4}|5[168]\d{4}|159\d{3})(?!\d)", ticker)
+    return match.group(1) if match else ""
+
+
 async def fetch_ashare_stock_seats(ticker: str, trade_date: str) -> dict:
     scope = _ensure_cache_scope()
     code6 = re.sub(r"\D", "", str(ticker or ""))[-6:]

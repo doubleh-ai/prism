@@ -6,6 +6,14 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Removed
+
+- 移除 A 股模拟撮合、券商条件委托参数生成和持仓截图同步，以及相应的工作区入口、接口和随行 Agent 工具。
+
+### Changed
+
+- 行情和选股结果聚焦市场观察与研究分析。旧工作区链接回到行情，平台手册和导览按七大工作区更新，静态资源统一至 `?v=225`。
+
 ## [v0.29.0] - 2026-12-06
 
 ### Added
