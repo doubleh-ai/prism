@@ -249,15 +249,18 @@ async def test_radar_push_config_is_ops_only_masks_secret_and_sends_bark_timesen
 def test_top_level_shell_chrome_and_option_c_brand_contract():
     from pathlib import Path
 
+    from server.release import client_asset_version
+
     root = Path(__file__).resolve().parent.parent
     app_html = (root / "templates/app.html").read_text(encoding="utf-8")
     futures_html = (root / "templates/futures.html").read_text(encoding="utf-8")
     favicon_svg = (root / "static/favicon.svg").read_text(encoding="utf-8")
     mark_svg = (root / "static/prism-mark.svg").read_text(encoding="utf-8")
+    asset_ver = client_asset_version()
 
     assert 'class="sidebar-foot"' not in app_html
     for html in (app_html, futures_html):
-        assert "favicon.svg?v=227" in html
+        assert f"favicon.svg?v={asset_ver}" in html
         assert "radarTopbarPill" in html
         assert "topbar-account-btn" in html
         assert 'id="versionTag"' in html
