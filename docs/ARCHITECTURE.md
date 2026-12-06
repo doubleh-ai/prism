@@ -106,6 +106,16 @@ SQLite 路径由 `server/config.py` 的 `STOCK_DATA_DIR` 和 `server/database.py
 
 最终公开消息和报告写入时再次校验账号有效、会话未删除且仍属该用户。删除或停用不会授权运行器重建内容。`public_text.py` 从历史结构中提取公开回答，过滤私有思考、签名和不支持的结构；提供方续接所需的私有块只在当轮内存中使用。
 
+## 诊断迭代摘要
+
+原文证据拦截通过终态投递进入 `diagnostic_events`。工具标签恢复、调用额度耗尽、收尾轮工具重定向与工具数据缺口在执行结束时记录，字段限于固定信号、工具和错误代码等结构化信息。
+
+管理员可通过 `GET /api/admin/diagnostics/iteration-digest` 获取按优先级排序的根因和中文 Markdown，也可在诊断包的 `iteration_digest` 字段中读取摘要。默认查看当前版本，从诊断和活动记录各采样最新的 200 条匹配项。活动记录标为慢请求或耗时达到 3 秒时纳入慢请求汇总。传入 `include_historical=true` 可纳入旧版本与未归属版本。
+
+修复发布并验证后，可用 `POST /api/admin/diagnostics/resolve-batch` 提交 `{"ids": [1, 2]}` 关闭对应的诊断事件。仅来自活动记录的汇总没有可关闭的事件 ID。
+
+在仓库根目录运行 `python scripts/summarize_diagnostics.py` 可从本地 SQLite 读取摘要。用 `--from-bundle <path>` 读取已导出的诊断包，用 `--json` 输出结构化结果。两种方式均可离线运行，旧版诊断包按其中已保存的记录汇总。
+
 ## 知识保存与“自演进”的当前边界
 
 [`knowledge.py`](../server/agent/knowledge.py) 直接读取账号内研究版本和报告，以有界文本匹配返回候选及原日期，排除本轮，遵守删除与停用边界。它没有独立向量索引、模型权重更新或跨账号公共知识池。

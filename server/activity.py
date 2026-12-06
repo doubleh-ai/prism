@@ -17,7 +17,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from . import config
 from .database import get_db, record_activity, username_from_request_token
-from .release import client_asset_version
+from .release import APP_VERSION, client_asset_version
 
 log = logging.getLogger("prism.activity")
 
@@ -437,6 +437,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             and response.headers.get("X-Prism-Execution-Policy") == "native-only-analysis-disabled"
             and request.url.path in {"/api/analysis/start", "/api/internal/capabilities/call"}
         )
+        diagnostic_recorded = False
         if response.status_code >= 500 and not expected_policy_rejection:
             try:
                 from .diagnostics import record_diagnostic
@@ -455,6 +456,7 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                         "request_id": response.headers.get("X-Request-ID", ""),
                     },
                 )
+                diagnostic_recorded = True
             except Exception:
                 log.debug("HTTP diagnostic record failed", exc_info=True)
         if request.url.path.startswith("/api/"):
@@ -474,7 +476,16 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             ):
                 return response
             status = "success" if response.status_code < 400 else "failed"
-            meta = {**spec.meta, "method": request.method.upper(), "status_code": response.status_code}
+            meta = {
+                **spec.meta,
+                "method": request.method.upper(),
+                "status_code": response.status_code,
+                "app_version": APP_VERSION,
+            }
+            if diagnostic_recorded:
+                meta["diagnostic_recorded"] = True
+            if expected_policy_rejection:
+                meta["policy_rejection"] = True
             ops_principal = getattr(request.state, "ops_principal", "")
             if ops_principal:
                 meta["via"] = f"ops_sso:{ops_principal}"

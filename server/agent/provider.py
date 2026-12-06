@@ -812,6 +812,7 @@ class _Message:
                     "type": "done",
                     "stop_reason": self.stop_reason,
                     "content": AssistantContent(public, self.blocks),
+                    "dsml_recovered": self.dsml_tool_calls,
                     "usage_complete": self.usage_seen == {"input_tokens", "output_tokens"}
                     and self.final_output_usage,
                 },

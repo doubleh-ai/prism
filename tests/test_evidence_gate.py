@@ -14,13 +14,14 @@ import pytest
 from test_native_agent_runtime_review import done, execute
 from test_native_agent_runtime_review import engine as engine
 
-from server.agent import runtime
+from server.agent import runtime, store
 from server.database import get_db
 from server.research import (
     create_research_run,
     finalize_research_run,
     read_research_run,
     record_claims,
+    register_report_claims,
 )
 from server.research.evidence_gate import (
     claim_involves_financial_number,
@@ -479,6 +480,106 @@ def test_gate_classifies_report_body_numbers_without_claims():
     assert original_evidence_missing([], [], policy) is False
 
 
+@pytest.mark.parametrize(
+    "comparator",
+    [
+        "≥",
+        "≤",
+        ">=",
+        "<=",
+        ">",
+        "<",
+        "大于",
+        "小于",
+        "高于",
+        "低于",
+        "不低于",
+        "不高于",
+        "不少于",
+        "不超过",
+        "至少",
+        "至多",
+        "门槛",
+        "阈值",
+        "上限",
+        "下限",
+    ],
+)
+def test_screening_comparators_do_not_require_original(comparator):
+    text = f"流通市值{comparator} 25 亿元，换手率>6%且成交量>10万手。"
+
+    assert not report_needs_original([], text)
+    assert not claim_involves_financial_number({"statement": text})
+    assert not claim_involves_financial_number(
+        {"origin": "server_extract", "statement": text, "value": "25", "unit": "亿元"}
+    )
+
+
+@pytest.mark.parametrize(
+    "fact",
+    [
+        "2025年甲公司营业收入为25亿元。",
+        "成交量为5000手。",
+        "回购1200万股。",
+        "公司拟以1,200万元收购标的资产。",
+        "成交金额为120 USD。",
+    ],
+)
+def test_financial_facts_alongside_screening_rules_still_require_original(fact):
+    text = f"流通市值≥25亿元，{fact}"
+    assert report_needs_original([], text)
+    assert original_evidence_missing([], [], text)
+
+
+def test_explicit_structured_claim_still_requires_original_with_comparative_statement():
+    claim = {"statement": "甲公司实际流通市值≥25亿元。", "value": "25", "unit": "亿元"}
+    assert claim_involves_financial_number(claim)
+    assert claim_involves_financial_number({**claim, "origin": "server_extract", "model_registered": True})
+
+
+def test_finalize_screening_rules_preserves_narrative_with_legacy_extract():
+    run_id = _run("gate-screening", question="如何设定筛选条件？")
+    text = "右侧防坑（真阳线防长上影+站上MA20+流通市值≥25亿），对 5300+ 只股票扫描"
+    # Simulate a persisted extraction from an older build which lost the
+    # comparator before saving the amount.
+    register_report_claims(USER, run_id, "25亿")
+
+    assert not report_needs_original([], text)
+    revision = finalize_research_run(USER, run_id, text)
+
+    assert revision["acceptance_status"] != "blocked"
+    assert revision["narrative"] == text
+
+
+def test_platform_scope_enforces_gate_for_external_discovery_and_registered_claims():
+    run_id = _run("gate-platform-scope")
+    kwargs = {
+        "compact_mode": False,
+        "calls": [{"capability_id": "platform_guide"}],
+        "refs": [],
+        "user": USER,
+        "run_id": run_id,
+    }
+
+    assert not runtime._should_enforce_original_gate(**kwargs)
+    assert runtime._should_enforce_original_gate(**{**kwargs, "calls": [{"capability_id": "market_quote"}]})
+    assert runtime._should_enforce_original_gate(
+        **{**kwargs, "calls": [*kwargs["calls"], {"capability_id": "source_find", "status": "failed"}]}
+    )
+    assert runtime._should_enforce_original_gate(**{**kwargs, "refs": [{"source_kind": "external_web"}]})
+    _insert_document(run_id, {"document_id": "doc-platform-scope", "source_kind": "external_web"}, [])
+    assert runtime._should_enforce_original_gate(**kwargs)
+
+    run_id = _run("gate-platform-explicit-claim")
+    kwargs["run_id"] = run_id
+    text = "营业收入为120亿元。"
+    register_report_claims(USER, run_id, text)
+    assert not runtime._should_enforce_original_gate(**kwargs)
+    record_claims(USER, run_id, [{"kind": "fact", "statement": text, "value": "120", "unit": "亿元"}])
+    assert runtime._should_enforce_original_gate(**kwargs)
+    assert not runtime._should_enforce_original_gate(**{**kwargs, "compact_mode": True})
+
+
 # ---- runtime: the withheld body never reaches the persisted message ---------
 
 
@@ -556,3 +657,60 @@ async def test_runtime_replaces_blocked_report_with_evidence_notice(engine, monk
     assert "original_source_missing" in revision["gaps"]
     assert len(saved["documents"]) == 1
     assert len(saved["claims"]) == 1
+
+
+@pytest.mark.parametrize("value", ["流通市值≥25亿元", "示例流通市值参数为25亿元"])
+async def test_deep_runtime_preserves_platform_guidance(engine, monkeypatch, value):
+    engine.run = store.create_run(
+        engine.user,
+        engine.conv,
+        "如何在指标实验室中配置筛选规则？",
+        "synthetic-model",
+        "research",
+        page_context={"response_mode": "deep"},
+    )
+    body = f"在指标实验室中保存公式：{value}，默认最多返回100只。"
+    steps = iter(
+        [
+            ("platform_guide", {"topic": "screener_indicators"}),
+            ("indicator_list", {}),
+            ("watchlist_get", {}),
+        ]
+    )
+    used_tools = []
+
+    async def script(messages, **kwargs):
+        if [spec["name"] for spec in kwargs["tools"]] == ["research_record_claims"]:
+            # The numeric example can produce an advisory source-upgrade pass.
+            yield done()
+            return
+        if used_tools:
+            result = json.loads(messages[-1]["content"][0]["content"])
+            assert result["ok"]
+            assert result["call"]["capability_id"] == used_tools[-1]
+        step = next(steps, None)
+        if step is None:
+            yield {"type": "text_delta", "text": body}
+            yield done(content=[{"type": "text", "text": body}])
+            return
+        name, arguments = step
+        used_tools.append(name)
+        call_id = "guidance-call-" + str(len(used_tools))
+        yield {"type": "tool_call", "id": call_id, "name": name, "arguments": arguments}
+        yield done(
+            "tool_use",
+            content=[{"type": "tool_use", "id": call_id, "name": name, "input": arguments}],
+        )
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    outcome = await execute(engine)
+    payload = json.loads(outcome.message_payload)
+    saved = read_research_run(engine.user, engine.run["run_id"])
+    revision = saved["report_revisions"][-1]
+
+    assert used_tools == ["platform_guide", "indicator_list", "watchlist_get"]
+    assert outcome.status == "completed"
+    assert outcome.error_code is None
+    assert outcome.text == payload["text"] == revision["narrative"] == body
+    assert payload["research"]["response_mode"] == "deep"
+    assert revision["acceptance_status"] != "blocked"

@@ -884,6 +884,13 @@ def _records(db, table, run_id):
     ]
 
 
+def read_original_gate_evidence(username: str, run_id: str) -> tuple[list[dict], list[dict]]:
+    """Read the owner-scoped documents and claims used to scope the original gate."""
+    with get_db() as db:
+        _owned(db, username, run_id)
+        return _records(db, "research_documents", run_id), _records(db, "research_claims", run_id)
+
+
 def read_research_run(username: str, run_id: str) -> dict:
     init_research_db()
     from .history_checks import cross_run_checks
@@ -1356,6 +1363,8 @@ def _upgrade_claim(existing: dict, candidate: dict) -> dict:
     the model already verified.
     """
     upgraded = dict(existing)
+    if existing.get("origin") == "server_extract":
+        upgraded["model_registered"] = True
     for field, value in candidate.items():
         if field in {"claim_id", "created_at", "run_id", "claim_key", "origin"}:
             continue

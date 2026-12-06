@@ -160,6 +160,8 @@ async def test_deep_ashare_report_runs_recovered_dsml_claim_pass_and_passes_evid
 
     with get_db() as db:
         saved_message = db.execute("SELECT content FROM messages WHERE id=?", [outcome.message_id]).fetchone()
+        (event,) = db.execute("SELECT kind, message, occurrences FROM diagnostic_events").fetchall()
+    assert tuple(event) == ("agent_quality_friction", "Agent friction: dsml_tool_recovered", 1)
     assert saved_message[0] == outcome.message_payload
     assert json.loads(saved_message[0])["report_status"] == revision["acceptance_status"]
     assert "DSML" not in saved_message[0]

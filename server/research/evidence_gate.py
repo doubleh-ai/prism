@@ -23,21 +23,22 @@ withheld. The classification rule is shared with that server registration.
 from __future__ import annotations
 
 import re
+import unicodedata
 
-from .reconciliation import _claim_key, _report_numbers, _unit_text, report_number_claims
+from .reconciliation import (
+    _claim_key,
+    _report_numbers,
+    _unit_text,
+    is_report_body_claim,
+    mask_threshold_numbers,
+    report_number_claims,
+)
 
 # ``quantities`` normalizes monetary units to dimensions named ``amount*``
 # (amount, amount_per_t); an explicit currency code is equally decisive.
 _MONEY_DIMENSION = "amount"
 # Trading lots and share counts are transaction numbers even without a currency.
 _TRADING_UNIT = re.compile(r"(?:万亿|亿|万|千)?(?:股|手)\Z")
-_TRADING_NUMBER = re.compile(
-    r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{1,80})(?:\.\d{1,24})?\s*(?:万亿|亿|万|千)?\s*(?:股|手)"
-)
-_CURRENCY_NUMBER = re.compile(
-    r"(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d{1,80})(?:\.\d{1,24})?\s*(?:CNY|RMB|USD|HKD|EUR)\b",
-    re.IGNORECASE,
-)
 _RANGE = "range"
 
 
@@ -71,16 +72,19 @@ def claim_involves_financial_number(claim) -> bool:
     """
     if not isinstance(claim, dict):
         return False
+    statement = claim.get("statement")
+    body_extraction = claim.get("origin") == "server_extract" and claim.get("model_registered") is not True
+    if isinstance(statement, str) and (body_extraction or claim.get("value") is None):
+        normalized = unicodedata.normalize("NFKC", statement)
+        if mask_threshold_numbers(normalized) != normalized:
+            # Structured values copied from prose can describe screening bounds.
+            # Reclassify that statement after the same filtering as the report.
+            return any(_financial_key(key) for key in _report_numbers(statement))
     if isinstance(claim.get("unit"), str) and _TRADING_UNIT.fullmatch(_unit_text(claim["unit"])):
         return True
     if _financial_key(_claim_key(claim)):
         return True
-    statement = claim.get("statement")
-    if not isinstance(statement, str):
-        return False
-    if _TRADING_NUMBER.search(statement) or _CURRENCY_NUMBER.search(statement):
-        return True
-    return any(_financial_key(key) for key in _report_numbers(statement))
+    return isinstance(statement, str) and any(_financial_key(key) for key in _report_numbers(statement))
 
 
 def _report_body_claims(text, claims) -> list[dict]:
@@ -108,9 +112,14 @@ def report_needs_original(claims, text: str | None = None) -> bool:
     so a report that states a financial number is gated even when no claim was
     registered or upgraded for it before finalization.
     """
-    if isinstance(claims, list) and any(claim_involves_financial_number(claim) for claim in claims):
+    registered = [claim for claim in claims if isinstance(claim, dict)] if isinstance(claims, list) else []
+    if isinstance(text, str) and text.strip():
+        # Older extraction placeholders stored only the number, losing any
+        # preceding comparator. Rebuild them from the report when it is present.
+        registered = [claim for claim in registered if not is_report_body_claim(claim)]
+    if any(claim_involves_financial_number(claim) for claim in registered):
         return True
-    return any(claim_involves_financial_number(claim) for claim in _report_body_claims(text, claims))
+    return any(claim_involves_financial_number(claim) for claim in _report_body_claims(text, registered))
 
 
 def original_document_obtained(documents) -> bool:
