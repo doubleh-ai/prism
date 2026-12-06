@@ -78,12 +78,17 @@ conversation-scoped capability service.
 
 ### Market research tools
 
-The catalog has 18 tools. `tools/list` provides the full input schemas and
+The catalog has 22 tools. `tools/list` provides the full input schemas and
 advertises every tool as read-only and non-destructive.
 
 | Tool | Arguments | Result |
 |---|---|---|
-| `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, adjustment, units, Shanghai observation date, and provider provenance with freshness. The provider chain can use another source or return stale cached observations. If no source can supply bars, `status` is `unavailable`. |
+| `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, `adjustment`, `effective_adjustment`, `cache_hit`, units, Shanghai observation date, and provider provenance with freshness. An index returns `effective_adjustment: "none"` for every adjustment request. Missing bars yield `status: "unavailable"`. |
+| `ashare_kline_batch` | `symbols` (1–30 stock, ETF or index codes), optional `period` and `adjustment` as in `ashare_kline`, and `limit` (5–500, default 250 per symbol). | Single-series results in input order, `symbol_count`, `cache_hit_count`, and `unavailable_symbols`. Fetch concurrency is limited to eight symbols. |
+| `market_thermometer` | No arguments. | Equity and representative futures observations plus `breadth_summary` with advance/decline counts and ratio, limit counts, failed limit-up rate, sentiment score and regime, status, and observation date. |
+| `market_breadth_sentiment` | Optional `include_sectors` (default `true`). | Shanghai, Shenzhen and Beijing A-share advance/decline breadth, regular price-limit statistics, turnover and 20-session baseline, weighted sentiment score, and optional industry leaders and laggards. The Sina industry fallback requires matching Sina index dates. Includes methodology, date, provenance, and unavailable fields. |
+| `margin_and_capital_flows` | Optional `symbols` (1–30 six-digit stock or ETF codes) and `days` (5–60, default 20 disclosure observations). | `market_margin` gives Shanghai and Shenzhen financing balance and its 5- and 20-session changes. Optional per-security rows give financing balance, 5- and 20-session net financing buys, same-day `margin_buy_turnover_pct`, provider-reported main net inflow when available, and a crowding tag. |
+| `futures_term_structure` | Optional `symbols` (1–20 domestic futures varieties). Omission selects 16 core varieties. | Near, dominant and deferred contract prices, spread percentage, linear annualized long roll yield, and warehouse receipt coverage. Restricted or uncovered exchange reports can fall back to same-session Sina settlement or closing quotes. Convertible receipts must match the official settlement date. Sina curves can use receipts up to three calendar days older, with both dates reported. |
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs and available tier, score, theme, echo count, window tag, direction, and tape verdict. Tier filtering and enrichment require the corresponding stored fields. |
 | `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Valuation, financial metrics, currency, source, timestamp, and freshness in `items`. A genuine financial `reporting_period` is preserved when available. `unavailable_fields` lists fields with `null` values, while observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
@@ -93,7 +98,39 @@ advertises every tool as read-only and non-destructive.
 | `dragon_tiger_overview` | `kind` (`ashare`, `futures`, `both`, default `both`), optional A-share `date` (`YYYY-MM-DD`), and `limit` (1–40 per list, default 15). | The requested `ashare` and/or `futures` sections include observation dates and public sources. `ashare` preserves disclosure summaries and flags for institutional buying and retail concentration. `futures` preserves member positioning changes. |
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
 | `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices, public source, and units, plus `aligned_basis` and `missing_dates`. Each array is bounded by `limit`. |
-| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 18 tools. Per-tool data includes state, call count, most recent successful timestamp, latency and a bounded error code. |
+| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 22 tools. Per-tool data includes state, call count, most recent successful timestamp, latency and a bounded error code. |
+
+Daily K lines and finalized spot-history observations share
+`market_series_cache.db` under the configured data directory (`STOCK_DATA_DIR`).
+The daily store uses the effective adjustment and the Shanghai trading date.
+Same-day bars are eligible after 15:35 Shanghai time on weekdays. If an
+incremental adjusted tail differs from the most recent overlapping cached close
+by over 0.05%, the chain refetches the requested window before replacing the
+old adjusted series. Spot history persists confirmed `no_publication` and
+`not_listed` days and retries transient failures on later reads.
+
+Breadth uses regular price limits of 10% for the main board, 20% for STAR
+Market and ChiNext, and 30% for the Beijing Stock Exchange. Limit statistics
+exclude ST, *ST and identifiable special sessions. The failed limit-up rate is
+the share of stocks that touched their upper limit and later traded below it.
+Turnover uses the combined Shanghai Composite and Shenzhen Component value.
+The response publishes score weights and the inputs used.
+
+The Shanghai and Shenzhen financing total subtracts the same-day Beijing
+exchange amounts from the combined disclosure. The financing field uses
+`RZYE`, and combined financing and securities lending uses `RZRQYE` in a
+separate field. A date or source gap leaves affected fields null. The
+`not_margin_eligible` status requires confirmation from a dated exchange list.
+
+The term structure uses active contracts from a single exchange bulletin.
+The dominant contract has the largest daily volume, with open interest and
+code breaking ties. The deferred contract is the third active delivery month,
+or the second when only two are available. The annualized roll yield equals
+`(near_price - deferred_price) / near_price * (12 / month_gap) * 100`.
+The squeeze tag uses the published thresholds in `methodology` and requires
+same-day warehouse and open-interest values with compatible units. DCE
+settlement coverage includes soybean meal and iron ore. Its warehouse
+observations use the separately attributed secondary source.
 
 Health states are `idle`, `healthy`, `cache_hit`, `degraded`, `no_data`,
 `timeout`, `error` and `recovered`. Fresh partial batches with observations count
@@ -686,8 +723,9 @@ Real-time quote.
 K-line bars. Query params: `period` ∈ `1d|1w|1m|5m|15m|30m|60m`
 (default `1d`); `limit` 1..500 (default `120`);
 `adjustment` ∈ `none|qfq|hfq` (default `none`, unadjusted).
-Provider fallbacks and caches must match the requested adjustment. Unsupported
-adjusted sources fail explicitly rather than returning a different series.
+Index requests use unadjusted levels. For stocks and ETFs, provider fallbacks
+and caches match the requested adjustment. The response reports the effective
+series adjustment.
 
 - 200: `{"ticker": "...", "period": "1d", "stale": false, "adjustment": "none",
   "kline": [{"timestamp": ..., "open": ..., "high": ..., "low": ...,
@@ -766,6 +804,8 @@ Health check for the provider chain.
 ### Cache & failover semantics
 
 - TTL: `quote=60s`, `kline=300s`, `fundamentals=86400s` (configurable).
+- Settled daily K lines also use the persistent market-series cache described
+  in [Standalone read-only MCP](#standalone-read-only-mcp).
 - Each cache key is per-provider: `quote:akshare:600519`,
   `quote:baostock:600519`, etc. — one provider's failure doesn't
   poison another's cache.

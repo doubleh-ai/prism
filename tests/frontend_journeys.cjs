@@ -358,11 +358,13 @@ async function marketOverviewCockpitAndJournalVaultRenderSafely() {
   const emptyHtml=doc.getElementById('marketPanelInner').innerHTML;
   assert.match(emptyHtml,/选择或搜索标的开始看盘/);
   assert.match(emptyHtml,/id="marketEtfFlowsBox"/);
+  assert.match(emptyHtml,/id="marketThermometer"/);
   app._watchlist=[{ticker:'300750',name:'<script>bad()</script>宁德时代',price:250.5,pct:2.35}];
   app._showMarketEmpty();
   const marketHtml=doc.getElementById('marketPanelInner').innerHTML;
   assert.match(marketHtml,/我的自选股/);
   assert.match(marketHtml,/id="marketEtfFlowsBox"/);
+  assert.match(marketHtml,/id="marketThermometer"/);
   assert(!marketHtml.includes('<script>'));
   app.api=async()=>response({
     stats:{total:2,supported:1,contradicted:0,pending:1,equity_total:1,futures_total:1,win_rate_pct:100,bias_hint:'多空平衡'},
@@ -371,6 +373,34 @@ async function marketOverviewCockpitAndJournalVaultRenderSafely() {
   await app._loadDecisionJournal();
   const journalHtml=doc.getElementById('journalVaultPanel').innerHTML;
   assert.match(journalHtml,/累计记录判断/);assert(!journalHtml.includes('<img'));assert(journalHtml.includes('&lt;img'));
+}
+async function marketThermometerRendersZeroMissingAndStale() {
+  const {app,ctx}=env();
+  const scans=[];
+  ctx.PrismGlossary.scan=box=>scans.push(box);
+  const queue=delayed(app),box=element(), secondBox=element();
+  const current=app._loadMarketThermometer(box), shared=app._loadMarketThermometer(secondBox);
+  assert.equal(queue.length,1);
+  assert.equal(queue[0].url,'/api/market/thermometer?bg=1');
+  queue[0].resolve(response({breadth_summary:{
+    status:'stale',advancers:0,decliners:102,limit_up_count:0,limit_down_count:21,
+    broken_limit_rate_pct:0,sentiment_score:0,sentiment_regime:'<script>不可信内容</script>',
+    data_as_of:'2026-12-01T15:00:00+08:00',
+  }}));
+  await Promise.all([current,shared]);
+  const html=box.querySelector('.market-thermometer__body').innerHTML;
+  for(const label of ['涨跌家数','涨跌停','炸板率','情绪温度'])assert(html.includes(label));
+  assert.match(html,/涨 0 \/ 跌 102/);
+  assert.match(html,/0\.0%/);
+  assert.match(html,/0 分/);
+  assert.match(html,/2026-12-01 15:00（上海时间） · 行情已延迟/);
+  assert(!html.includes('<script>'));
+  assert.deepEqual(scans,[box,secondBox]);
+  app.user='other-owner';
+  const missing=app._loadMarketThermometer(box);
+  queue[1].resolve(response({breadth_summary:{status:'unavailable'}}));
+  await missing;
+  assert.match(box.querySelector('.market-thermometer__body').innerHTML,/市场广度暂不可用/);
 }
 async function marketSensorsKeepLatestSelectionAndSurfaceCoverage() {
   const {app,ctx,doc}=env();
@@ -480,4 +510,4 @@ async function switchedConversationCoalescesFragmentedTableChunks() {
   assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,tradingAndDragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

@@ -335,6 +335,12 @@ def test_catalogue_requires_no_lease_and_matches_real_definition_schema(native, 
     catalogue = T.native_catalog()
     assert type(catalogue) is list
     assert {row["id"] for row in catalogue} == {row["name"] for row in expected}
+    assert {
+        "ashare_kline_batch",
+        "market_breadth_sentiment",
+        "margin_and_capital_flows",
+        "futures_term_structure",
+    } <= {row["id"] for row in catalogue if row["read_only"]}
     assert {r["id"]: r["input_schema"] for r in catalogue} == {r["name"]: r["input_schema"] for r in expected}
     assert all(
         {"label", "description", "source_kind", "read_only", "target_view"} <= set(row) for row in catalogue

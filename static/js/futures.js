@@ -1432,7 +1432,7 @@ const DETAIL_TOUR_STEPS = [
     sel: '.futures-insight-box, .futures-tech-matrix, .futures-seats-tug',
     title: '现货基差成因 · 仓单折算 · 五维技术指标与前20会员席位',
     text: '自动定性现货升贴水成因与收敛推演、将郑商所“张”折算为实物吨位，同时展开均线/MACD/KDJ/BOLL/RSI&ATR 五维技术指标解读及交易所前 20 主力多空席位对比。',
-    note: '鼠标悬停带虚线的专业指标名称可随时查看白话释义。',
+    note: '可让随行 Agent 比较近月、主力和远月的结算价及展期收益率。仓单与持仓同日且单位可换算时，才给出仓单覆盖比例。',
   },
   {
     sel: '.futures-interpretation, .futures-card-market',

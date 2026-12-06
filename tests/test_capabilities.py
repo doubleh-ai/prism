@@ -78,6 +78,40 @@ def test_ashare_observations_requires_a_closed_batch_of_one_to_thirty_symbols():
             tool.schema.model_validate(arguments)
 
 
+async def test_large_kline_dispatch_keeps_every_symbol_and_latest_bars(scoped_run, monkeypatch):
+    from server.agent.tools import MAX_OUTPUT_BYTES
+    from server.market import kline_reads
+
+    symbols = [str(600000 + index) for index in range(30)]
+    bars = [
+        {
+            "timestamp": index,
+            "close": 100,
+            "provenance": {"source_url": "https://finance.sina.com.cn/" + "x" * 160},
+        }
+        for index in range(500)
+    ]
+
+    async def upstream(symbols, **kwargs):
+        assert kwargs["limit"] == 500
+        return {
+            "items": [{"symbol": code, "status": "available", "bars": bars} for code in symbols],
+            "symbol_count": len(symbols),
+            "unavailable_symbols": [],
+        }
+
+    monkeypatch.setattr(kline_reads, "ashare_kline_batch", upstream)
+    result = await call(scoped_run, "ashare_kline_batch", {"symbols": symbols, "limit": 500})
+    assert result["ok"]
+    value = result["data"]
+    assert value["truncated"] is True
+    assert [row["symbol"] for row in value["items"]] == symbols
+    for item in value["items"]:
+        assert item["bars_available"] == 500
+        assert item["bars"][-1]["timestamp"] == 499
+    assert len(json.dumps(result, ensure_ascii=False).encode()) < MAX_OUTPUT_BYTES
+
+
 async def test_bridge_auth_checks_loopback_origin_forwarding_expiry_and_owner(scoped_run, bridge_client):
     path = "/api/internal/capabilities/tools"
     declared = await bridge_client.get(path)

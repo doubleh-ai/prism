@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '222',
+  _clientAssetVersion: '224',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -716,6 +716,13 @@ document.addEventListener('click', function(e) {
 });
 document.addEventListener('keydown', function(e) {
   if (e.key !== 'Escape' || e.isComposing) return;
+  var tt = document.getElementById('tourTip');
+  if (tt && tt.style.display === 'flex' && App._closeTour) {
+    e.preventDefault();
+    e.stopPropagation();
+    App._closeTour();
+    return;
+  }
   var sd = document.getElementById('skillDrawer');
   if (!sd || sd.style.display !== 'block') return;
   e.preventDefault();

@@ -30,9 +30,13 @@ from .database import check_rate_limit, get_db
 from .market.sensor_args import (
     AShareCalendarArgs,
     AShareObservationArgs,
+    BreadthSentimentArgs,
     EquityValuationArgs,
     EtfShareFlowArgs,
+    KlineBatchArgs,
+    MarginCapitalFlowsArgs,
 )
+from .request_validation import ClosedModel
 from .source_urls import source_display_payload
 from .work_lifecycle import Lease, LifecycleError, current_lease, get_manager
 
@@ -151,6 +155,10 @@ FuturesSymbol = Literal[
 
 class FuturesArgs(Arguments):
     symbol: FuturesSymbol
+
+
+class FuturesTermStructureArgs(ClosedModel):
+    symbols: list[FuturesSymbol] | None = Field(default=None, min_length=1, max_length=20)
 
 
 class InventoryArgs(Arguments):
@@ -547,6 +555,14 @@ _TOOLS = (
         "futures",
     ),
     Capability(
+        "futures_term_structure",
+        "期货期限结构与仓单",
+        "读取近月、主力及远月合约价格，计算价差、年化展期收益和日期与单位可核对的仓单覆盖。交易所结算日报受限或未覆盖时可使用新浪同日合约行情。留空查询核心品种。",
+        FuturesTermStructureArgs,
+        "platform_market",
+        "futures",
+    ),
+    Capability(
         "market_quote",
         "查询行情",
         "查询一个代码的报价，保留来源与时间。",
@@ -599,6 +615,30 @@ _TOOLS = (
         "查询 K 线",
         "查询日、周或月 K 线，最多500根；支持 A 股代码与期货连续合约代码（如 RB0，连续序列非可交易合约）。",
         KlineArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "ashare_kline_batch",
+        "批量查询 A 股、ETF 与指数 K 线",
+        "并发读取最多 30 个标的的日、周、月 K 线，附实际复权方式、来源及缓存状态。Agent 对较大的结果保留每个标的的近期样本。",
+        KlineBatchArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "market_breadth_sentiment",
+        "全市场涨跌广度与情绪",
+        "读取 A 股涨跌家数、涨跌停、炸板率、相对成交额、情绪温度和可选行业强弱，附数据口径和缺失字段。",
+        BreadthSentimentArgs,
+        "platform_market",
+        "market",
+    ),
+    Capability(
+        "margin_and_capital_flows",
+        "融资杠杆与资金拥挤度",
+        "读取沪深融资余额和 5/20 日变化，可同时查询最多 30 个标的的融资净买入、融资买入占成交比及可用的主力净流入。",
+        MarginCapitalFlowsArgs,
         "platform_market",
         "market",
     ),
@@ -1265,6 +1305,33 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
 
         value = source_display_payload(await fetch_equity_valuation_percentiles(**data))
         return value, target, f"已查询 {len(data['symbols'])} 个标的的五年估值分位"
+    if name == "ashare_kline_batch":
+        from .agent.tools import MAX_OUTPUT_BYTES
+        from .market.kline_reads import ashare_kline_batch, fit_batch_for_conversation
+
+        value = await ashare_kline_batch(**data)
+        count = sum(row["status"] == "available" for row in value["items"])
+        return (
+            fit_batch_for_conversation(value, MAX_OUTPUT_BYTES - 4000),
+            target,
+            f"取得 {count}/{value['symbol_count']} 个标的的 K 线",
+        )
+    if name == "market_breadth_sentiment":
+        from .market_breadth import fetch_market_breadth_sentiment
+
+        value = await fetch_market_breadth_sentiment(**data)
+        regime = value.get("sentiment_regime")
+        return value, target, f"市场情绪：{regime}" if regime else "市场情绪评分暂缺"
+    if name == "margin_and_capital_flows":
+        from .market.margin_flows import fetch_margin_and_capital_flows
+
+        value = await fetch_margin_and_capital_flows(**data)
+        return value, target, "沪深融资余额与标的融资资金观测"
+    if name == "futures_term_structure":
+        from .futures_term_structure import snapshot as term_structure
+
+        value = await term_structure(**data)
+        return value, target, f"期货期限结构检查了 {value['symbol_count']} 个品种"
     if name.startswith("market_"):
         from .market.factory import get_chain
 

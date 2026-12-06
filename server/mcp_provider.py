@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-import math
 import re
 import sqlite3
 import time
@@ -15,11 +14,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
 from threading import Lock
-from typing import Annotated, Literal, Self
+from typing import Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import AfterValidator, Field, ValidationError, model_validator
+from pydantic import Field, ValidationError, model_validator
 
 from . import (
     config,
@@ -27,23 +26,30 @@ from . import (
     futures,
     futures_global,
     futures_spot_history,
+    futures_term_structure,
     futures_workspace,
+    market_breadth,
     market_thermometer,
 )
-from .capabilities import FuturesSymbol, safe_result
+from .capabilities import FuturesSymbol, FuturesTermStructureArgs, safe_result
 from .database import get_db
 from .internal_tokens import load_tokens
 from .market.clock import MARKET_TZ
 from .market.factory import get_chain
-from .market.models import KLine, PriceAdjustment, describe_kline
+from .market.kline_reads import ashare_kline, ashare_kline_batch
+from .market.margin_flows import fetch_margin_and_capital_flows
+from .market.models import PriceAdjustment
 from .market.provider import NoProviderAvailable, ProviderError
 from .market.sensor_args import (
     AShareCalendarArgs,
     AShareCode,
+    BreadthSentimentArgs,
     CalendarDate,
     EquityValuationArgs,
     EtfShareFlowArgs,
-    ashare_code,
+    KlineBatchArgs,
+    MarginCapitalFlowsArgs,
+    QuoteCode,
 )
 from .private_agent import _has_table, _jload
 from .release import APP_VERSION, _read_deployed_revision
@@ -87,16 +93,6 @@ def _authorize(request: Request) -> None:
 
 
 router = APIRouter(prefix="/api/internal/mcp", dependencies=[Depends(_authorize)])
-
-
-def _quote_code(symbol: str) -> str:
-    lowered = symbol.lower()
-    if lowered in market_thermometer.INDEXES:
-        return lowered
-    return ashare_code(lowered)
-
-
-QuoteCode = Annotated[str, Field(pattern=r"^(?:sh|sz|bj)?[0-9]{6}$"), AfterValidator(_quote_code)]
 
 
 class ObservationArgs(ClosedModel):
@@ -170,41 +166,6 @@ class ToolCall(ClosedModel):
 
 class CallRequest(ToolCall):
     request_id: str = Field(default="", max_length=128)
-
-
-def _valid_bar(bar: KLine) -> bool:
-    return (
-        all(math.isfinite(value) for value in (bar.low, bar.open, bar.close, bar.high, bar.volume))
-        and 0 < bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
-        and bar.volume >= 0
-    )
-
-
-async def ashare_kline(symbol: str, period: str, limit: int, adjustment: PriceAdjustment = "none") -> dict:
-    provider_period = {"daily": "1d", "weekly": "1w", "monthly": "1m"}[period]
-    try:
-        raw, stale = await get_chain().get_kline(
-            symbol, period=provider_period, limit=limit, adjustment=adjustment
-        )
-    except NoProviderAvailable:
-        raw, stale = [], False
-    bars = sorted((bar for bar in raw if _valid_bar(bar)), key=lambda bar: bar.timestamp)[-limit:]
-    provenance = describe_kline(bars, stale=stale)
-    timestamp = provenance["data_timestamp"]
-    data_as_of = datetime.fromtimestamp(timestamp, MARKET_TZ).date().isoformat() if timestamp else None
-    return _public_urls(
-        {
-            "status": "available" if bars else "unavailable",
-            "symbol": symbol,
-            "period": period,
-            "adjustment": adjustment,
-            "data_as_of": data_as_of,
-            "timezone": "Asia/Shanghai",
-            "units": {"price": "CNY", "volume": "shares", "turnover": "CNY"},
-            "bars": [bar.model_dump(mode="json") for bar in bars],
-            "provenance": provenance,
-        }
-    )
 
 
 async def ashare_fundamentals(symbols: list[str]) -> dict:
@@ -611,6 +572,8 @@ def circle_public_intel(limit: int) -> list[dict]:
 _RECOVERABLE_STATES = frozenset({"timeout", "error", "no_data", "degraded"})
 _SAFE_NO_DATA_CODES = frozenset(
     {
+        "automated_access_restricted",
+        "insufficient_settled_contracts",
         "access_denied",
         "challenge_unsolved",
         "contract_not_supported",
@@ -668,8 +631,13 @@ def _observe_result(data) -> tuple[str, str | None]:
         status = data.get("status")
         if status == "stale" or data.get("stale") is True:
             return "degraded", "stale_data"
+        cache_hit = (
+            data.get("cached") is True
+            or data.get("cache_hit") is True
+            or (bool(data.get("symbol_count")) and data.get("cache_hit_count") == data["symbol_count"])
+        )
         if status == "partial":
-            if data.get("cached") is True:
+            if cache_hit:
                 return "cache_hit", None
             items = data.get("items")
             if isinstance(items, list) and items:
@@ -680,7 +648,9 @@ def _observe_result(data) -> tuple[str, str | None]:
         ):
             code = data.get("error_code")
             return "no_data", code if isinstance(code, str) and code in _SAFE_NO_DATA_CODES else "no_data"
-        if data.get("cached") is True:
+        if isinstance(data.get("provenance"), dict) and data["provenance"].get("stale") is True:
+            return "degraded", "stale_data"
+        if cache_hit:
             return "cache_hit", None
     return "healthy", None
 
@@ -754,6 +724,26 @@ _TOOLS = {
         "读取 A 股及 ETF 的公开报价。", QuoteArgs, market_thermometer.fetch_autopilot_quotes
     ),
     "ashare_kline": Tool("读取 A 股及 ETF 的 OHLCV、复权方式和数据来源。", KlineArgs, ashare_kline),
+    "ashare_kline_batch": Tool(
+        "并发读取最多 30 个 A 股、ETF 或指数的 OHLCV，附实际复权方式与缓存状态。",
+        KlineBatchArgs,
+        ashare_kline_batch,
+    ),
+    "market_breadth_sentiment": Tool(
+        "读取 A 股涨跌广度、涨跌停、炸板率、相对成交额与情绪温度。",
+        BreadthSentimentArgs,
+        market_breadth.fetch_market_breadth_sentiment,
+    ),
+    "margin_and_capital_flows": Tool(
+        "读取沪深融资余额及标的融资净买入、买入占成交比与主力资金观测。",
+        MarginCapitalFlowsArgs,
+        fetch_margin_and_capital_flows,
+    ),
+    "futures_term_structure": Tool(
+        "读取近月、主力、远月期限结构、年化展期收益及仓单覆盖。交易所数据缺失时可使用新浪同日合约行情。",
+        FuturesTermStructureArgs,
+        futures_term_structure.snapshot,
+    ),
     "ashare_fundamentals": Tool("批量读取 A 股估值及财务指标。", FundamentalsArgs, ashare_fundamentals),
     "ashare_calendar": Tool(
         "读取财报预约、限售解禁及除权除息披露。", AShareCalendarArgs, ashare_calendar_read

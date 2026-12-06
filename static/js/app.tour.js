@@ -9,6 +9,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-workbench-view='market']",title:"多维 K 线与筹码复盘",text:"支持 60分/日/周/月前复权切换、BOLL 与 VPOC 筹码峰支撑阻力、MACD/KDJ/RSI 联动副图，并自动为本人持仓标出成本与止损线。"},
       {sel:"#omniJumpBtn",title:"全域速查与秒跳 (/ 或 ⌘P)",text:"在任意页面点击顶栏『速查 /』或直接按 / 与 ⌘P，即可跨市场秒搜沪深北 A 股、个人自选、80 个国内期货主力、16 个全球外盘基准与八大工作区一键直达。"},
       {sel:"#marketEtfFlowsBox",title:"ETF 份额申赎与底背离观测",text:"回到市场全景，可核对核心 ETF 的份额申赎金额、单位净值和披露日期。价格回落、成交量偏低而份额持续净申购时会标出底背离。点击 ETF 卡片打开详情。"},
+      {sel:"#marketThermometer",title:"市场情绪温度计",text:"在市场全景查看沪深京 A 股涨跌家数、涨跌停和炸板率。情绪温度综合上涨占比、涨跌停强弱、封板表现与收盘量能。"},
       {sel:"#marketValuationPercentiles, #marketRiskCalendar",title:"五年估值分位与防雷日历",text:"选择个股后，在核心估值查看 PE、PB 与股息率的五年历史分位，在下方防雷日历查看财报预约及改期、限售解禁、分红除权。"},
       {sel:"#marketChainAnchor",title:"四层穿透式产业链与顺价锚",text:"融合财报 F10 主营构成与微笑曲线毛利水位、近 60 日上下游相关系数与 T-1 领先识别、大宗商品成本/顺价极性叠图，并支持一键穿透二阶隐性卡脖子环节与高频跟踪路标。"},
       {sel:"#marketIndicatorDock",title:"量价体检与胜率回测",text:"自动解算趋势均线、MACD/RSI 动能、筹码峰分位与 5 日均量特征，支持一句话快测历史 T+5 / T+10 胜率。",proTitle:"换手×量比四象限体检与胜率回测",proText:"自动结合实时换手率、量比、5日均量线站稳态与 60 日高低分位给出四象限与实战口诀诊断，支持一句话快测 T+5 / T+10 胜率并一键跳转全市场选股。"},
@@ -110,8 +111,9 @@ Object.assign(App, {
       (this._tourStepsActive.length) + '</span></div>' +
       '<div class="tour-tip-body">' + esc(step.text) + '</div>' +
       '<div class="tour-tip-acts">' +
-      (this._tourIdx > 0 ? '<button class="tour-btn" onclick="App._prevTourStep()">← 上一步</button>' : '') +
-      '<button class="tour-btn tour-btn-next" onclick="App._nextTourStep()">' +
+      (this._tourIdx < this._tourStepsActive.length - 1 ? '<button type="button" class="tour-btn" onclick="App._closeTour()">跳过</button>' : '') +
+      (this._tourIdx > 0 ? '<button type="button" class="tour-btn" onclick="App._prevTourStep()">← 上一步</button>' : '') +
+      '<button type="button" class="tour-btn tour-btn-next" onclick="App._nextTourStep()">' +
       (this._tourIdx < this._tourStepsActive.length - 1 ? '下一步 →' : '知道了') + '</button>' +
       '</div>';
 

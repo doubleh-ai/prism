@@ -20,6 +20,7 @@ _ASHARE_SCREENING = (
     "先确认候选标的及其 6 位代码，把最多 30 个代码合并到一次 ashare_observations 调用；"
     "避免逐股调用 market_quote 或 market_kline。按需补充 equity_valuation_percentiles、"
     "ashare_calendar 或 dragon_tiger_summary，保留工具额度用于核心查证，及时进入结论汇总。"
+    "比较多个标的的历史价格时用 ashare_kline_batch。需要判断市场参与度或融资拥挤度时，可分别查询 market_breadth_sentiment 和 margin_and_capital_flows。"
     "说明候选范围、行情日期及排序依据，明确标出过期或缺失数据。"
     "关键数值缺少所需原文时，仍可给出证据支持的相对强弱顺序，并标明尚待核实的数值。\n"
 )
@@ -95,6 +96,7 @@ def system_prompt(context: dict, workflow: str, *, search_available: bool, compa
             "集运欧线对照SCFIS欧洲基本港结算指数、运力和指数发布日至合约结算的窗口。"
             "weekly_research 为有日期的调查样本，按 known 核对引用时点，historical 表示仅作历史回放。区分数据所属期与可知日。核对同合约的基差变化由现货还是期货驱动，近月相对远月是否更强。"
             "futures_spread 的 active_pair 提供排除当月和次月后的成交活跃合约对；跨日先固定两腿再比较。"
+            "查询期限结构或多个品种的展期收益时调用 futures_term_structure，核对合约月份、观察日期和价格类型，并检查仓单与持仓的日期和单位。"
             "基差与月差共用期价，不能算作独立需求证据。指出缺少哪份能区分供给与需求的报告；证据分歧时可以建议等待。"
             "仅在可核对的同合约、滞后入场、含成本的历史验证支持时引用策略表现，不能从曲线斜率推出单边预期收益。"
             "有官方仓单时引用对应表名、范围、单位及数据日期，不能据此推断全部库存。"

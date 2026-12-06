@@ -279,9 +279,11 @@ async def test_czce_reads_use_the_published_era_and_report_absence():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
         current = await inventory.read_czce(client, "SR", CZCE_DAY, _deadline())
+        cotton_yarn = await inventory.read_inventory(client, "CY", CZCE_DAY, _deadline())
         legacy = await inventory.read_czce(client, "SR", CZCE_LEGACY_DAY, _deadline())
     assert (current["quantity"], current["change"]) == (17577, -325)
     assert current["source_url"].endswith("FutureDataWhsheet.xlsx")
+    assert (cotton_yarn["quantity"], cotton_yarn["unit"], cotton_yarn["segment"]) == (4, "张", "棉纱")
     assert (legacy["quantity"], legacy["change"]) == (32626, 6288)
     assert legacy["source_url"].endswith("FutureDataWhsheet.txt")
 

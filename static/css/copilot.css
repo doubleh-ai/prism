@@ -7353,6 +7353,8 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
   }
   .copilot-shell .composer-bar__left {
     flex: 1 1 100%;
+    flex-wrap: wrap !important;
+    row-gap: 6px !important;
   }
   .copilot-shell .composer-bar__right {
     flex: 1 1 100%;
@@ -7361,8 +7363,10 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
   }
   .copilot-shell .composer-bar select,
   #futuresCopilotModel {
+    flex: 1 1 142px !important;
     max-width: none !important;
-    min-width: 96px !important;
+    min-width: 142px !important;
+    padding: 0 30px 0 11px !important;
   }
 }
 

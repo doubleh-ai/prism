@@ -281,12 +281,15 @@ def _with_etf_divergences(thermometer):
 
 
 async def fetch_market_thermometer():
+    from .market_breadth import fetch_breadth_summary, summarize_breadth
+
     cached = _CACHE.get("thermometer")
-    if cached and time.monotonic() - cached[0] < 120:
-        return _with_etf_divergences(cached[1])
-    indexes, wind_vane = await asyncio.gather(
+    if cached and time.monotonic() - cached[0] < (120 if cached[1].get("up_count") is not None else 5):
+        return _with_etf_divergences({"breadth_summary": summarize_breadth(None), **cached[1]})
+    indexes, wind_vane, breadth = await asyncio.gather(
         _observations(list(INDEXES.items())),
         get_manager().run_blocking("market", extract_futures_wind_vane),
+        fetch_breadth_summary(),
     )
     primary = indexes[:3]
     available = [row for row in primary if row["status"] == "available" and row["above_ma20"] is not None]
@@ -314,10 +317,11 @@ async def fetch_market_thermometer():
         "indexes": [{**row, "close": row["price"]} for row in primary],
         "turnover_yi": turnover,
         "vol_vs_mavol5_ratio": ratio,
-        "up_count": None,
-        "down_count": None,
-        "limit_up_count": None,
-        "limit_down_count": None,
+        "up_count": breadth["advancers"],
+        "down_count": breadth["decliners"],
+        "limit_up_count": breadth["limit_up_count"],
+        "limit_down_count": breadth["limit_down_count"],
+        "breadth_summary": breadth,
         "futures_wind_vane": wind_vane,
     }
     _CACHE["thermometer"] = (time.monotonic(), result)

@@ -30,6 +30,7 @@ from .exchange_futures import LIMIT, _contract_summary, _number
 
 BASE = "http://www.dce.com.cn/dcereport/publicweb/dailystat/"
 URLS = {"daily": BASE + "dayQuotes", "warehouse": BASE + "wbillWeeklyQuotes"}
+DAILY_PRODUCTS = {"M": "豆粕", "I": "铁矿石"}
 
 CHALLENGE_LIMIT = 64 * 1024
 CHALLENGE_MARKERS = (b"$_ts", b"r='m'")
@@ -100,17 +101,18 @@ def _metadata(raw, day, kind, provenance):
     }
 
 
-def parse_daily(raw: bytes, day: date):
+def parse_daily(raw: bytes, day: date, *, symbol: str = "M"):
     rows, provenance = _report(raw, day, "daily")
+    name = DAILY_PRODUCTS[symbol]
+    contract_pattern = re.compile(rf"{symbol}\d{{4}}", re.IGNORECASE)
     contracts, seen = [], set()
     for row in rows:
-        name = row.get("variety")
-        if name != "豆粕":
+        if row.get("variety") != name:
             continue
         contract = row.get("contractId")
         if contract is None or contract == "" or contract in ("小计", "合计", "总计"):
             continue
-        if not isinstance(contract, str) or not re.fullmatch(r"[mM]\d{4}", contract):
+        if not isinstance(contract, str) or not contract_pattern.fullmatch(contract):
             raise ValueError("invalid DCE contract")
         contract = contract.lower()
         year, month = 2000 + int(contract[1:3]), int(contract[3:])
@@ -209,7 +211,7 @@ def _unavailable(day, kind, failure):
     return value
 
 
-async def _read(client, day, deadline, kind):
+async def _read(client, day, deadline, kind, *, symbol="M"):
     payload = {"tradeDate": day.strftime("%Y%m%d"), "varietyId": "all"}
     if kind == "daily":
         payload.update(contractId="", lang="zh", optionSeries="", statisticsType="0", tradeType="1")
@@ -248,7 +250,9 @@ async def _read(client, day, deadline, kind):
                     if len(raw) + len(chunk) > LIMIT:
                         raise ValueError("exchange report size")
                     raw.extend(chunk)
-            return (parse_daily if kind == "daily" else parse_warehouse)(bytes(raw), day)
+            if kind == "daily":
+                return parse_daily(bytes(raw), day, symbol=symbol)
+            return parse_warehouse(bytes(raw), day)
     except (
         httpx.HTTPError,
         ValueError,
@@ -264,8 +268,8 @@ async def _read(client, day, deadline, kind):
         return _unavailable(day, kind, failure)
 
 
-async def read_daily(client, day, deadline):
-    return await _read(client, day, deadline, "daily")
+async def read_daily(client, day, deadline, *, symbol="M"):
+    return await _read(client, day, deadline, "daily", symbol=symbol)
 
 
 async def read_warehouse(client, day, deadline):
