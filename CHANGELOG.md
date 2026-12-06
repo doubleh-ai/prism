@@ -4,7 +4,7 @@ All notable changes to Prism are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [v0.30.0] - 2026-12-07
 
 ### Added
 
