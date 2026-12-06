@@ -399,8 +399,8 @@
       ['all', '全部', counts.total || 0],
       ['T0', '<i class="radar-dot t0"></i>T0', counts.T0 || 0],
       ['T1', '<i class="radar-dot t1"></i>T1', counts.T1 || 0],
-      ['GLOBAL', '<i class="radar-dot global"></i>全球', counts.global || 0],
-      ['watchlist', '自选', watchCount],
+      ['GLOBAL', '<i class="radar-dot global"></i>全球一手', counts.global || 0],
+      ['watchlist', '命中自选', watchCount],
       ['T2', '<i class="radar-dot t2"></i>T2', counts.T2 || 0]
     ];
     if (sideEl) {
@@ -434,7 +434,7 @@
     }
 
     var mobileFilterHtml =
-      '<div class="radar-mobile-filters" aria-label="手机端风向筛选">' +
+      '<div class="radar-mobile-filters" aria-label="风向筛选">' +
         filters.map(function (f) {
           return '<button type="button" class="radar-chip' + (state.tierFilter === f[0] ? ' active' : '') + '" onclick="window.PrismRadar.setTier(\'' + f[0] + '\')">' +
             f[1] + ' ' + f[2] + '</button>';
@@ -455,7 +455,7 @@
         headerHtml +
         '<div class="radar-warroom__empty">' +
           '<h3>当前筛选下暂无风向快讯</h3>' +
-          '<p>可点击左侧「立即巡检」拉取全球与国内最新一手电报，或切换至「全部快讯」查看。</p>' +
+          '<p>点击「巡检」拉取最新一手电报，或切换至「全部」查看。</p>' +
         '</div>';
       return;
     }
@@ -469,7 +469,7 @@
       var hasWatch = ev.watchlist_hits && ev.watchlist_hits.length;
       var ai = ev.playbook && ev.playbook.ai_enrichment;
       return (
-        '<button type="button" class="radar-feed-row' + (isSel ? ' active' : '') + ' radar-feed-row--' + tierCls + '" onclick="window.PrismRadar.selectEvent(\'' + escAttr(ev.id) + '\')">' +
+        '<button type="button" class="radar-feed-row' + (isSel ? ' active' : '') + ' radar-feed-row--' + tierCls + '" onclick="window.PrismRadar.selectEvent(\'' + escAttr(ev.id) + '\', true)">' +
           '<div class="radar-feed-row__top">' +
             '<span class="radar-tier-badge ' + tierCls + '">' + esc(ev.tier) + '</span>' +
             (ev.region === 'GLOBAL' ? '<span class="radar-global-tag" title="全球一手源">GLOBAL</span>' : '') +
@@ -485,10 +485,10 @@
 
     roomEl.innerHTML =
       headerHtml +
-      '<div class="radar-warroom__list" aria-label="实时风向快讯流">' + listHtml + '</div>' +
-      '<div class="radar-warroom__detail" aria-label="作战剧本详情">' +
+      '<div class="radar-warroom__detail" aria-label="作战剧本详情" tabindex="-1">' +
         renderPlaybookCardHtml(activeEv, true) +
-      '</div>';
+      '</div>' +
+      '<div class="radar-warroom__list" aria-label="实时风向快讯流">' + listHtml + '</div>';
   }
 
   function renderFeedList() {
@@ -651,9 +651,17 @@
       navigateToPrism('/prism?mode=radar');
     },
 
-    selectEvent: function (eventId) {
+    selectEvent: function (eventId, reveal) {
       state.selectedId = eventId || '';
       renderWorkspaceView();
+      if (!reveal) return;
+      var room = document.getElementById('radarWarroom');
+      var detail = room && room.querySelector('.radar-warroom__detail');
+      var list = room && room.querySelector('.radar-warroom__list');
+      if (detail && list && detail.getBoundingClientRect().bottom <= list.getBoundingClientRect().top) {
+        detail.focus({preventScroll: true});
+        detail.scrollIntoView({block: 'start'});
+      }
     },
 
     openTapeTarget: function (kind, code) {

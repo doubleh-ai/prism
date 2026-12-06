@@ -238,7 +238,7 @@
         '<div class="lhb-verdict" data-tone="' + esc(detail.verdict_tone || 'neutral') + '">' +
           '<strong>席位博弈定性：</strong>' + esc(detail.verdict || '') +
         '</div>' +
-        '<div class="lhb-seats-split">' +
+        '<div class="lhb-seat-cols">' +
           renderSeatSideTable('买方前五席位（主买力量）', detail.buy_seats || [], 'buy') +
           renderSeatSideTable('卖方前五席位（兑现抛压）', detail.sell_seats || [], 'sell') +
         '</div>';
@@ -337,7 +337,7 @@
           '</div>' +
         '</div>' +
         '<ul class="lhb-summary-bullets">' + bulletsHtml + '</ul>' +
-        '<div class="lhb-kpi-ribbon">' +
+        '<div class="lhb-kpi-ribbon lhb-kpis">' +
           '<div class="lhb-kpi"><span>上榜异动家数</span><strong>' + (sum.total_stocks || 0) + ' 家</strong><small>涨停/大涨 ' + (sum.limit_up_count || 0) + ' · 大跌 ' + (sum.limit_down_count || 0) + '</small></div>' +
           '<div class="lhb-kpi"><span>全榜资金净额</span><strong class="' + ((sum.total_net_cny || 0) >= 0 ? 'up' : 'down') + '">' + esc(fmtAmt(sum.total_net_cny)) + '</strong><small>榜单总成交 ' + esc(fmtAmtPlain(sum.total_deal_cny || 0)) + '</small></div>' +
           '<div class="lhb-kpi"><span class="prism-tip-host" tabindex="0" data-prism-tip-static="1" data-prism-tip-t="机构专用席位净额" data-prism-tip-d="汇总当日所有上榜个股中『机构专用』席位（公募、险资、专户等机构交易单元）的买入总额减卖出总额。">机构专用净额 ?</span><strong class="' + ((sum.inst_net_cny || 0) >= 0 ? 'up' : 'down') + '">' + esc(fmtAmt(sum.inst_net_cny)) + '</strong><small>净买 ' + (sum.inst_buy_stocks || 0) + ' 家 · 净卖 ' + (sum.inst_sell_stocks || 0) + ' 家</small></div>' +

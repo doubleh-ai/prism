@@ -6,11 +6,13 @@
   const entryKey = 'prism_agent_entry_mode';
   const execKey = 'prism_copilot_exec_mode';
   const followKey = 'prism_copilot_follow';
+  const chromeKey = 'prism_presplit_chrome';
   const modules = {
     quote: '行情', futures: '期货', lhb: '龙虎榜', radar: '风向', intel: '情报',
     screener: '选股', library: '指标库', reports: '复盘'
   };
   let actions = {};
+  let preSplitChrome;
 
   function byId(id) { return document.getElementById(id); }
 
@@ -22,10 +24,26 @@
     try { return (session ? sessionStorage : localStorage).getItem(key); } catch (error) { return null; }
   }
 
+  function defaultDockWidth() {
+    return window.innerWidth >= 1120 ? Math.round(Math.min(720, Math.max(480, window.innerWidth * 0.46))) : 480;
+  }
+
+  function savedDockWidth() {
+    const width = parseInt(read('prism-copilot-width') || '', 10);
+    return width >= 380 && width <= 920 ? width : 0;
+  }
+
+  function maxDockDragWidth(workbench, viewportWidth) {
+    let chromeWidth = 0;
+    for (const el of workbench?.querySelectorAll(':scope > .icon-rail, :scope > .sidebar') ?? []) {
+      chromeWidth += el.offsetWidth || 0;
+    }
+    return Math.min(920, Math.max(380, viewportWidth - Math.max(300, chromeWidth + 240)));
+  }
+
   // This script runs in the head, before either workspace can paint its shell.
   if (window.innerWidth > 900) {
-    const width = parseInt(read('prism-copilot-width') || '', 10);
-    if (width >= 380 && width <= 920) root.style.setProperty('--copilot-w', width + 'px');
+    root.style?.setProperty?.('--copilot-w', (savedDockWidth() || defaultDockWidth()) + 'px');
     const state = read('prism_copilot_state', true);
     if (state === 'docked' || state === 'expanded') {
       root.dataset.copilotRestore = state;
@@ -33,10 +51,43 @@
     }
   }
 
+  function savedSplitChrome() {
+    if (preSplitChrome) return preSplitChrome;
+    try { return JSON.parse(read(chromeKey, true)); } catch (error) { return null; }
+  }
+
+  function reclaimChrome(workbench, withSidebar, hydrating = false) {
+    if (!workbench || !(window.innerWidth > 900)) return;
+    if (!savedSplitChrome()) {
+      preSplitChrome = {
+        railCollapsed: workbench.classList.contains('rail-collapsed') ||
+          (hydrating && read('prism-rail-collapsed') === '1'),
+        sidebarCollapsed: workbench.classList.contains('collapsed') ||
+          ((!withSidebar || hydrating) && read('prism-sidebar-collapsed') === '1')
+      };
+      write(chromeKey, JSON.stringify(preSplitChrome), true);
+    }
+    workbench.classList.add('rail-collapsed');
+    if (withSidebar) workbench.classList.add('collapsed');
+  }
+
+  function restoreChrome(workbench, withSidebar) {
+    const saved = savedSplitChrome();
+    if (!saved && !(window.innerWidth > 900)) return;
+    preSplitChrome = null;
+    try { sessionStorage.removeItem(chromeKey); } catch (error) {}
+    if (!workbench) return;
+    workbench.classList.toggle('rail-collapsed', saved?.railCollapsed ?? (read('prism-rail-collapsed') === '1'));
+    if (withSidebar) {
+      workbench.classList.toggle('collapsed', saved?.sidebarCollapsed ?? (read('prism-sidebar-collapsed') === '1'));
+    }
+  }
+
   function hydrateDock(workbenchId, shellId, launcherId) {
     const state = root.dataset.copilotRestore;
     if (!state) return;
     const workbench = byId(workbenchId);
+    reclaimChrome(workbench, workbenchId === 'appShell', true);
     workbench?.classList.add('copilot-split');
     workbench?.classList.toggle('copilot-wide', state === 'expanded');
     byId(shellId)?.setAttribute('data-copilot-state', state);
@@ -63,7 +114,7 @@
   }
 
   function setEntryVariant(value, persist = true) {
-    const variant = value === 'edge' || value === 'rail' ? value : 'spotlight';
+    const variant = ['spotlight', 'edge', 'rail', 'topbar'].includes(value) ? value : 'spotlight';
     root.dataset.agentEntry = variant;
     if (persist) write(entryKey, variant);
     syncButtons(document, 'data-entry-variant', variant);
@@ -133,7 +184,13 @@
   function preview(closeCopilot) {
     close();
     closeCopilot?.();
-    document.querySelector('.topbar-agent-pill')?.focus({preventScroll: true});
+    const selector = '#copilotLauncher, #futuresCopilotLauncher, #railAgentBtn, #futuresRailAgentBtn, ' +
+      '#topbarAgentBtn, #futuresTopbarAgentBtn';
+    for (const trigger of document.querySelectorAll(selector)) {
+      if (trigger.hidden || (typeof trigger.getClientRects === 'function' && !trigger.getClientRects().length)) continue;
+      trigger.focus({preventScroll: true});
+      break;
+    }
   }
 
   function onSettingsClick(event) {
@@ -286,6 +343,7 @@
   }
 
   window.PrismAgentSettings = {
-    configure, hydrateDock, open, updateEntry, renderWelcome, syncControls, syncStatus
+    configure, defaultDockWidth, hydrateDock, maxDockDragWidth, open, reclaimChrome, renderWelcome,
+    restoreChrome, savedDockWidth, syncControls, syncStatus, updateEntry
   };
 })();

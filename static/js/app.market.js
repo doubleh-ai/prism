@@ -29,6 +29,20 @@ Object.assign(App, {
   _klineResizeBound: false,
   _tickerNames: {},   // ticker → name cache, populated from search results
 
+  _hasContextSidebar: function() {
+    return this._mode === 'radar' ||
+      (this._mode === 'reports' && this._researchLibraryTab === 'reports') ||
+      (this._mode === 'market' && (!this._marketWorkspaceTab || this._marketWorkspaceTab === 'quote'));
+  },
+
+  _syncContextSidebar: function() {
+    var sideMarket = document.getElementById('sidebarMarket');
+    var toggle = document.getElementById('sidebarToggleBtn');
+    var available = this._hasContextSidebar();
+    if (sideMarket) sideMarket.style.display = this._mode === 'market' && available ? '' : 'none';
+    if (toggle) toggle.hidden = !available;
+  },
+
   switchMode: function(mode) {
     if (!['market', 'reports', 'radar', 'intel', 'lhb'].includes(mode)) mode = 'market';
     if (mode === this._mode) return;
@@ -40,7 +54,6 @@ Object.assign(App, {
     }
     var shell = document.getElementById('appShell');
     if (shell) shell.setAttribute('data-mode', mode);
-    var sideMarket = document.getElementById('sidebarMarket');
     var sideReports = document.getElementById('sidebarReports');
     var sideRadar = document.getElementById('sidebarRadar');
     var panelMarket = document.getElementById('marketPanel');
@@ -48,7 +61,7 @@ Object.assign(App, {
     var panelRadar = document.getElementById('radarPanel');
     var panelIntel = document.getElementById('intelPanel');
     var panelLhb = document.getElementById('lhbPanel');
-    if (sideMarket) sideMarket.style.display = mode === 'market' ? '' : 'none';
+    this._syncContextSidebar();
     if (sideReports) sideReports.style.display = mode === 'reports' ? '' : 'none';
     if (sideRadar) sideRadar.style.display = mode === 'radar' ? '' : 'none';
     if (panelMarket) panelMarket.style.display = mode === 'market' ? 'flex' : 'none';
@@ -66,7 +79,6 @@ Object.assign(App, {
       }
     } catch (e) {}
 
-    var compact = this._isCompactViewport && this._isCompactViewport();
     var btns = document.querySelectorAll('.icon-rail-btn[data-mode]');
     for (var i = 0; i < btns.length; i++) {
       btns[i].classList.toggle('active', btns[i].getAttribute('data-mode') === mode);
@@ -113,6 +125,7 @@ Object.assign(App, {
     this._currentName = '';
     this._currentLatestPrice = null;
     this._invalidateKline();
+    this._observeKlineWidth(null);
     this._renderWatchlist();
     this._showMarketEmpty();
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
@@ -416,6 +429,8 @@ Object.assign(App, {
   },
   _renderWatchlist: function() {
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
+    var card = this._currentTicker && document.querySelector('#marketPanelInner .market-quote-card');
+    if (card) this._renderQuoteWatchlist(card, this._currentTicker);
     var el = document.getElementById('watchlist');
     if (!el) return;
     var count = document.getElementById('watchlistCount');
@@ -605,16 +620,56 @@ Object.assign(App, {
     this._indicatorEvalSeq = (this._indicatorEvalSeq || 0) + 1;
   },
   _stockAsideTab: 'chain',
+  _stockAsidePanels: {chain: 'marketChainAnchor', quant: 'marketIndicatorDock', valuation: 'marketValuationPanel'},
   _setStockAsideTab: function(tab) {
-    if (tab !== 'chain' && tab !== 'quant') return;
+    if (!Object.hasOwn(this._stockAsidePanels, tab)) return;
     this._stockAsideTab = tab;
-    var chainEl = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketChainAnchor') : null;
-    var quantEl = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketIndicatorDock') : null;
-    if (chainEl && chainEl.classList) chainEl.classList.toggle('aside-tab-hidden', tab !== 'chain');
-    if (quantEl && quantEl.classList) quantEl.classList.toggle('aside-tab-hidden', tab !== 'quant');
-    var btns = typeof document !== 'undefined' && document.querySelectorAll ? document.querySelectorAll('[data-stock-aside-tab]') : [];
+    if (typeof document === 'undefined') return;
+    Object.entries(this._stockAsidePanels).forEach(function(entry) {
+      var panel = document.getElementById(entry[1]);
+      if (panel) panel.classList.toggle('aside-tab-hidden', entry[0] !== tab);
+    });
+    var btns = document.querySelectorAll('[data-stock-aside-tab]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].classList.toggle('active', btns[i].getAttribute('data-stock-aside-tab') === tab);
+      var active = btns[i].getAttribute('data-stock-aside-tab') === tab;
+      btns[i].classList.toggle('active', active);
+      btns[i].setAttribute('aria-selected', String(active));
+      btns[i].tabIndex = active ? 0 : -1;
+    }
+  },
+  _onStockAsideKeydown: function(event) {
+    var tabs = Object.keys(this._stockAsidePanels);
+    var index = tabs.indexOf(this._stockAsideTab);
+    switch (event.key) {
+      case 'ArrowLeft': index = (index + tabs.length - 1) % tabs.length; break;
+      case 'ArrowRight': index = (index + 1) % tabs.length; break;
+      case 'Home': index = 0; break;
+      case 'End': index = tabs.length - 1; break;
+      default: return;
+    }
+    event.preventDefault();
+    this._setStockAsideTab(tabs[index]);
+    document.getElementById('market-aside-tab-' + tabs[index]).focus();
+  },
+  _renderQuoteWatchlist: function(card, ticker) {
+    var switcher = card.querySelector('.market-qc-switcher');
+    var watchButton = card.querySelector('.market-qc-watch');
+    var code = this._normalizeTicker(ticker);
+    var watched = this._findWatchIndex(code) >= 0;
+    if (switcher) {
+      switcher.hidden = !this._watchlist.length;
+      var options = '<option value="" disabled="">切换自选股</option>' + this._watchlist.map(function(row) {
+        var label = row.name && row.name !== row.ticker ? row.name + ' ' + row.ticker : row.ticker;
+        return '<option value="' + escAttr(row.ticker) + '">' + esc(label) + '</option>';
+      }).join('');
+      if (switcher.innerHTML !== options) switcher.innerHTML = options;
+      var selected = watched ? code : '';
+      if (switcher.value !== selected) switcher.value = selected;
+    }
+    if (watchButton) {
+      watchButton.textContent = watched ? '✓ 已自选' : '⊕ 加自选';
+      watchButton.setAttribute('aria-pressed', String(watched));
+      watchButton.title = watched ? '从自选中移除' : '添加到自选';
     }
   },
   _fmtVolume: function(v) {
@@ -629,37 +684,74 @@ Object.assign(App, {
     var inner = document.getElementById('marketPanelInner');
     if (!inner) return;
     var curAside = this._stockAsideTab || 'chain';
+    var panels = this._stockAsidePanels;
+    var labels = {chain: '产业链与商品锚', quant: '量价体检与回测', valuation: '防雷与估值分位'};
+    var tabs = Object.keys(panels).map(function(tab) {
+      var active = tab === curAside;
+      return '<button type="button" role="tab" id="market-aside-tab-' + tab + '" class="market-aside-tab' + (active ? ' active' : '') + '"' +
+        ' data-stock-aside-tab="' + tab + '" aria-controls="' + panels[tab] + '" aria-selected="' + active + '" tabindex="' + (active ? '0' : '-1') + '"' +
+        ' onclick="App._setStockAsideTab(\'' + tab + '\')">' + labels[tab] + (tab === 'quant' ? '<span id="marketAsideQuantBadge"></span>' : '') + '</button>';
+    }).join('');
+    function panelAttrs(tab, className) {
+      return ' id="' + panels[tab] + '" class="' + className + (curAside === tab ? '' : ' aside-tab-hidden') + '" role="tabpanel" aria-labelledby="market-aside-tab-' + tab + '"';
+    }
     inner.innerHTML =
       '<div class="market-detail-layout"><div class="market-detail-primary">' +
-        '<div class="market-quote-card"><div class="market-loading-state">加载 ' + esc(ticker) + ' 行情中…</div></div>' +
-        '<div class="market-fundamentals market-fund-strip"></div>' +
-        '<section id="marketRiskCalendar" class="market-risk-calendar" aria-labelledby="marketRiskCalendarTitle">' +
-          '<div class="market-risk-calendar__head"><h4 id="marketRiskCalendarTitle">防雷日历</h4>' +
-          '<span>财报预约 · <span tabindex="0">限售解禁</span> · 分红除权</span></div>' +
-          '<div class="market-risk-calendar__body" aria-live="polite"><p class="market-sensor-note">披露同步中…</p></div></section>' +
+        '<div class="market-quote-card"><div class="market-qc-head">' +
+          '<div class="market-qc-identity">' +
+            '<button type="button" class="market-qc-btn-secondary" onclick="App._backToMarketCockpit()" title="返回市场全景驾驶舱">← 全景</button>' +
+            '<select class="market-qc-switcher" aria-label="切换自选股" hidden></select>' +
+            '<span class="market-qc-symbol"><span class="market-qc-code">' + esc(ticker) + '</span><span class="market-qc-name">' + esc(name || '') + '</span></span>' +
+            '<span class="market-qc-price">—</span><span class="market-qc-chg" hidden></span><span class="market-qc-stale" hidden>过期数据</span>' +
+          '</div>' +
+          '<div class="market-qc-actions">' +
+            '<button type="button" class="market-qc-btn-secondary market-qc-watch">⊕ 加自选</button>' +
+            '<button type="button" class="market-qc-btn-secondary" onclick="App.openEquityJudgmentModal()">＋ 记多空判断</button>' +
+            '<button type="button" class="market-qc-ask" onclick="App._askAboutStock()">Agent 诊股</button>' +
+          '</div></div>' +
+          '<div class="market-qc-data"><p class="market-sensor-note">行情同步中…</p></div>' +
+        '</div>' +
         '<div class="market-kline-wrap"></div>' +
       '</div><aside class="market-detail-aside">' +
-        '<div class="market-aside-tabs" role="tablist">' +
-          '<button type="button" class="market-aside-tab' + (curAside === 'chain' ? ' active' : '') + '" data-stock-aside-tab="chain" onclick="App._setStockAsideTab(\'chain\')">产业链与商品锚</button>' +
-          '<button type="button" class="market-aside-tab' + (curAside === 'quant' ? ' active' : '') + '" data-stock-aside-tab="quant" onclick="App._setStockAsideTab(\'quant\')">量价体检与回测<span id="marketAsideQuantBadge"></span></button>' +
+        '<div class="market-aside-tabs" role="tablist" aria-label="个股研究" onkeydown="App._onStockAsideKeydown(event)">' + tabs + '</div>' +
+        '<div' + panelAttrs('chain', 'market-chain-anchor') + '><h4>产业链与商品锚</h4><div class="market-fund-unavailable">同步中…</div></div>' +
+        '<div' + panelAttrs('quant', 'market-indicator-dock') + '></div>' +
+        '<div' + panelAttrs('valuation', 'market-valuation-panel') + '>' +
+          '<div class="market-fundamentals market-fund-strip"></div>' +
+          '<section id="marketRiskCalendar" class="market-risk-calendar" aria-labelledby="marketRiskCalendarTitle">' +
+            '<div class="market-risk-calendar__head"><h4 id="marketRiskCalendarTitle">防雷日历</h4>' +
+            '<span>财报预约 · <span tabindex="0">限售解禁</span> · 分红除权</span></div>' +
+            '<div class="market-risk-calendar__body" aria-live="polite"><p class="market-sensor-note">披露同步中…</p></div>' +
+          '</section>' +
         '</div>' +
-        '<div class="market-chain-anchor' + (curAside !== 'chain' ? ' aside-tab-hidden' : '') + '" id="marketChainAnchor"><h4>产业链与商品锚</h4><div class="market-fund-unavailable">同步中…</div></div>' +
-        '<div class="market-indicator-dock' + (curAside !== 'quant' ? ' aside-tab-hidden' : '') + '" id="marketIndicatorDock"></div>' +
       '</aside></div>';
+    var card = inner.querySelector('.market-quote-card');
+    this._renderQuoteWatchlist(card, ticker);
+    var self = this;
+    card.querySelector('.market-qc-switcher').addEventListener('change', function(event) {
+      var index = self._findWatchIndex(event.target.value);
+      if (index < 0) return;
+      var stock = self._watchlist[index];
+      if (stock.ticker !== self._normalizeTicker(ticker)) self._selectStock(stock.ticker, stock.name);
+    });
+    card.querySelector('.market-qc-watch').addEventListener('click', function() {
+      if (self._findWatchIndex(ticker) >= 0) self._removeFromWatchlist(ticker);
+      else self._addToWatchlist(ticker, self._currentName);
+    });
     this._loadMarketRiskCalendar(ticker, inner.querySelector('#marketRiskCalendar'), sequence);
     if (this._renderIndicatorDock) this._renderIndicatorDock();
     if (this._loadPrivateStockAnnotations) this._loadPrivateStockAnnotations(ticker);
-    var r;
-    try { r = await this.api('/api/quote/' + encodeURIComponent(ticker)); }
-    catch (error) { r = {ok:false}; }
+    var q;
+    try {
+      var r = await this.api('/api/quote/' + encodeURIComponent(ticker));
+      if (r.ok) q = await r.json();
+    } catch (error) {}
     if (sequence !== this._marketSelectionSeq || (this._currentTicker && ticker !== this._currentTicker)) return;
-    var card = inner.querySelector('.market-quote-card');
-    if (!r.ok) {
-      card.innerHTML = '<div class="market-error-state">暂无 ' + esc(ticker) + ' 的行情数据<button onclick="App._selectStock(' + JSON.stringify(ticker).replace(/"/g,'&quot;') + ',' + JSON.stringify(name||'').replace(/"/g,'&quot;') + ')">重试</button></div>';
+    var dataEl = card.querySelector('.market-qc-data');
+    if (!q) {
+      dataEl.innerHTML = '<div class="market-error-state">暂无行情数据<button type="button" onclick="App._selectStock(App._currentTicker, App._currentName)">重试</button></div>';
       return;
     }
-    var q = await r.json();
-    if (sequence !== this._marketSelectionSeq || (this._currentTicker && ticker !== this._currentTicker)) return;
     var officialName = String(q.name || '').trim();
     if (officialName && officialName !== ticker) {
       this._currentName = officialName;
@@ -677,31 +769,22 @@ Object.assign(App, {
     var big = (q.price != null && Number(q.price) >= 100);
     var price = (q.price == null) ? '—' : Number(q.price).toFixed(big ? 2 : 3);
     var chgNum = q.change;
-    var chg = (chgNum == null) ? '—' : (Number(chgNum) >= 0 ? '+' : '') + Number(chgNum).toFixed(Math.abs(Number(chgNum)) >= 100 ? 2 : 3);
+    var chg = (chgNum == null) ? '—' : (Number(chgNum) >= 0 ? '+' : '') + Number(chgNum).toFixed(big || Math.abs(Number(chgNum)) >= 100 ? 2 : 3);
     var pct = (q.change_pct == null) ? '—' : (Number(q.change_pct) >= 0 ? '+' : '') + Number(q.change_pct).toFixed(2) + '%';
-    var cls = (q.change_pct != null && Number(q.change_pct) >= 0) ? 'up' : 'down';
-    var stale = q.stale ? '<span class="market-qc-stale">·过期数据</span>' : '';
-    var self = this;
+    card.querySelector('.market-qc-name').textContent = redactSourceText(this._currentName || name || '');
+    card.querySelector('.market-qc-price').textContent = price;
+    card.querySelector('.market-qc-stale').hidden = !q.stale;
+    var changeEl = card.querySelector('.market-qc-chg');
+    changeEl.textContent = chg + ' (' + pct + ')';
+    changeEl.hidden = chgNum == null && q.change_pct == null;
+    if (q.change_pct != null) changeEl.classList.add(Number(q.change_pct) >= 0 ? 'market-qc-chg--up' : 'market-qc-chg--down');
     function cell(label, val) {
       var v = (val == null || val === '') ? '—' : esc(String(val));
       return '<div class="market-qc-cell"><span class="market-qc-cell__label">' + label + '</span><span class="market-qc-cell__val">' + v + '</span></div>';
     }
     var f2 = function(v) { return (v == null) ? null : Number(v).toFixed(2); };
-    card.innerHTML =
-      '<div class="market-qc-head">' +
-        '<button type="button" class="market-qc-btn-secondary" onclick="App._backToMarketCockpit()" title="返回市场全景驾驶舱">← 全景</button>' +
-        '<span class="market-qc-code">' + esc(ticker) + '</span>' +
-        '<span class="market-qc-name">' + esc(officialName || name || '') + '</span>' +
-        '<div class="market-qc-actions">' +
-          '<button type="button" class="market-qc-btn-secondary" onclick="App.openEquityJudgmentModal()">＋ 记多空判断</button>' +
-          '<button type="button" class="market-qc-ask" onclick="App._askAboutStock()">Agent 诊股</button>' +
-        '</div>' +
-      '</div>' +
-      '<div class="market-qc-price-row">' +
-        '<span class="market-qc-price">' + price + '</span>' +
-        '<span class="market-qc-chg market-qc-chg--' + cls + '">' + chg + ' (' + pct + ')</span>' +
-        stale +
-      '</div>' +
+    var provenance = '数据来源：' + (q.source || '—') + ' · ' + this._quoteTimeLabel(q);
+    dataEl.innerHTML =
       '<div class="market-qc-grid">' +
         cell('今开', f2(q.open)) + cell('最高', f2(q.high)) + cell('最低', f2(q.low)) +
         cell('昨收', f2(q.prev_close)) + cell('成交量', q.volume != null ? self._fmtVolume(q.volume) : null) +
@@ -709,8 +792,7 @@ Object.assign(App, {
         cell('换手率', q.turnover_rate != null ? (Number(q.turnover_rate).toFixed(2) + '%') : null) +
         cell('量比', q.volume_ratio != null ? Number(q.volume_ratio).toFixed(2) : null) +
       '</div>' +
-      '<div class="market-qc-src">数据来源: ' + esc(q.source || '—') + ' · ' +
-        esc(this._quoteTimeLabel(q)) + '</div>';
+      '<div class="market-qc-src" title="' + escAttr(provenance) + '">' + esc(provenance) + '</div>';
   },
   _quoteTimeLabel: function(q) {
     var timestamp = q.data_timestamp;
@@ -960,6 +1042,27 @@ Object.assign(App, {
       this._klineChart.dispatchAction({type: 'dataZoom', startValue: startV, endValue: endV});
     } catch (e) {}
   },
+  _observeKlineWidth: function(container) {
+    if (this._klineResizeObserver) this._klineResizeObserver.disconnect();
+    this._klineResizeObserver = null;
+    if (!container || typeof ResizeObserver === 'undefined') return;
+    var width = container.clientWidth;
+    var pending = false;
+    var self = this;
+    var observer = new ResizeObserver(function(entries) {
+      var nextWidth = entries[0].contentRect.width;
+      if (nextWidth === width) return;
+      width = nextWidth;
+      if (!width || pending) return;
+      pending = true;
+      requestAnimationFrame(function() {
+        pending = false;
+        if (width && self._klineResizeObserver === observer && self._klineChart) self._klineChart.resize();
+      });
+    });
+    this._klineResizeObserver = observer;
+    observer.observe(container);
+  },
   _renderKline: async function(ticker, period, limit) {
     if (ticker !== this._currentTicker) return;
     var effectiveAdj = period === '60m' ? 'none' : (this._currentAdjustment || 'qfq');
@@ -980,6 +1083,7 @@ Object.assign(App, {
     var inner = document.getElementById('marketPanelInner');
     var wrap = inner ? inner.querySelector('.market-kline-wrap') : null;
     if (!wrap) return;
+    this._observeKlineWidth(null);
     var periods = [['60m', '60分'], ['1d', '日线'], ['1w', '周线'], ['1m', '月线']];
     var tabs = periods.map(function(p) {
       return '<button class="market-kline-period' + (p[0] === period ? ' active' : '') + '" onclick="App._renderKline(' + JSON.stringify(ticker).replace(/"/g,'&quot;') + ',' + JSON.stringify(p[0]).replace(/"/g,'&quot;') + ')">' + p[1] + '</button>';
@@ -1069,6 +1173,7 @@ Object.assign(App, {
     this._klineLoadedKey = ticker + ':' + period + ':' + (data.adjustment || effectiveAdj);
     this._klineIdentity = {ticker:ticker,period:period,limit:limit,adjustment:data.adjustment || effectiveAdj,request_id:sequence,data_as_of:data.data_timestamp || null};
     this.renderKlineChart(chartDiv, kline);
+    this._observeKlineWidth(chartDiv);
     if (this._klineCompare && !this._klineCompare.map) this._refreshKlineCompareSeries();
   },
   _toggleKlineSeries: function(name, visible) {

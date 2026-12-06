@@ -2,7 +2,6 @@
 (function () {
   'use strict';
 
-  var DEFAULT_COPILOT_W = 480;
   var AUTO_WIDE_COPILOT_W = 700;
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
@@ -141,13 +140,17 @@
     }
   }
 
+  function defaultDockWidth() {
+    return window.PrismAgentSettings?.defaultDockWidth?.() ?? 480;
+  }
+
   var origNewConv = App.newConv;
   var restoredDock = window.PrismAgentSettings?.hydrateDock?.('appShell', 'copilotShell', 'copilotLauncher');
 
   Object.assign(App, {
     _copilotState: restoredDock || 'closed',
     _copilotSplit: true,
-    _copilotUserWidth: 0,
+    _copilotUserWidth: window.PrismAgentSettings?.savedDockWidth?.() ?? 0,
     _copilotAutoWidened: false,
     _copilotResponseMode: 'compact',
     _personaData: null,
@@ -160,17 +163,8 @@
 
     _initCopilot: function () {
       var self = this;
-      try {
-        var savedW = parseInt(localStorage.getItem('prism-copilot-width') || '', 10);
-        if (savedW >= MIN_COPILOT_W && savedW <= MAX_COPILOT_W) {
-          this._copilotUserWidth = savedW;
-          setCssVar('--copilot-w', savedW + 'px');
-        } else {
-          setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-        }
-      } catch (e) {
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-      }
+      if (this._copilotUserWidth) setCssVar('--copilot-w', this._copilotUserWidth + 'px');
+      else this._syncDefaultCopilotWidth();
 
       var chatInp = document.getElementById('input');
       if (chatInp && !chatInp._prismImgPasteBound) {
@@ -250,20 +244,27 @@
       } catch (e) {}
     },
 
+    _syncDefaultCopilotWidth: function () {
+      if (!this._copilotUserWidth && !this._copilotAutoWidened) {
+        setCssVar('--copilot-w', defaultDockWidth() + 'px');
+      }
+    },
+
     _bindCopilotResizer: function () {
       var handle = document.getElementById('copilotResizer');
       if (!handle || typeof handle.addEventListener !== 'function') return;
       var self = this;
+      var appShell = document.getElementById('appShell');
       var dragging = false;
+      var maxAllowed = MAX_COPILOT_W;
 
       handle.addEventListener('dblclick', function (ev) {
         ev.preventDefault();
         self._copilotUserWidth = 0;
         self._copilotAutoWidened = false;
         try { localStorage.removeItem('prism-copilot-width'); } catch (e) {}
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        self._syncDefaultCopilotWidth();
         if (self._copilotState === 'expanded') self.openCopilot('docked', true);
-        var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.remove('copilot-auto-wide');
         setTimeout(function () {
           if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
@@ -274,6 +275,7 @@
         if (ev.button !== 0) return;
         ev.preventDefault();
         dragging = true;
+        maxAllowed = window.PrismAgentSettings?.maxDockDragWidth?.(appShell, window.innerWidth || 1440) ?? MAX_COPILOT_W;
         if (handle.setPointerCapture) {
           try { handle.setPointerCapture(ev.pointerId); } catch (e) {}
         }
@@ -283,7 +285,6 @@
         if (self._copilotState === 'expanded') {
           self._copilotState = 'docked';
           var shell = document.getElementById('copilotShell');
-          var appShell = document.getElementById('appShell');
           if (shell) shell.setAttribute('data-copilot-state', 'docked');
           if (appShell) appShell.classList.remove('copilot-wide');
           try { sessionStorage.setItem('prism_copilot_state', 'docked'); } catch (e) {}
@@ -293,7 +294,6 @@
       handle.addEventListener('pointermove', function (ev) {
         if (!dragging) return;
         var vw = window.innerWidth || 1440;
-        var maxAllowed = Math.min(MAX_COPILOT_W, Math.max(MIN_COPILOT_W, vw - 260));
         var nextW = Math.round(Math.max(MIN_COPILOT_W, Math.min(maxAllowed, vw - ev.clientX)));
         self._copilotUserWidth = nextW;
         self._copilotAutoWidened = false;
@@ -335,9 +335,10 @@
       }
       var shouldWiden = hasRichBlock || longText;
       if (shouldWiden && !this._copilotAutoWidened) {
-        this._copilotAutoWidened = true;
         var vw = window.innerWidth || 1440;
-        var targetW = Math.min(AUTO_WIDE_COPILOT_W, Math.max(DEFAULT_COPILOT_W, vw - 300));
+        var targetW = Math.min(AUTO_WIDE_COPILOT_W, vw - 300);
+        if (targetW <= defaultDockWidth()) return;
+        this._copilotAutoWidened = true;
         setCssVar('--copilot-w', targetW + 'px');
         var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.add('copilot-auto-wide');
@@ -350,13 +351,22 @@
 
     openCopilot: function (nextState, silentFocus) {
       var target = nextState === 'expanded' ? 'expanded' : 'docked';
+      var wasClosed = this._copilotState === 'closed';
       this._copilotState = target;
+      this._syncDefaultCopilotWidth();
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
       var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', target);
-      if (launcher) launcher.hidden = true;
+      if (launcher) {
+        launcher.hidden = true;
+        launcher.setAttribute('aria-expanded', 'true');
+      }
       if (appShell) {
+        if (wasClosed && this._copilotSplit) {
+          window.PrismAgentSettings?.reclaimChrome?.(appShell, true);
+          this._syncSidebarToggleUi?.();
+        }
         appShell.classList.toggle('copilot-split', !!this._copilotSplit);
         appShell.classList.toggle('copilot-wide', target === 'expanded');
       }
@@ -367,7 +377,7 @@
       var self = this;
       setTimeout(function () {
         if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
-        if (!silentFocus) {
+        if (!silentFocus && self._copilotState !== 'closed') {
           var inp = document.getElementById('input');
           if (inp) inp.focus();
         }
@@ -376,14 +386,22 @@
 
     closeCopilot: function () {
       this._closeCopilotHistory();
+      var wasOpen = this._copilotState !== 'closed';
       this._copilotState = 'closed';
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
       var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', 'closed');
-      if (launcher) launcher.hidden = false;
+      if (launcher) {
+        launcher.hidden = false;
+        launcher.setAttribute('aria-expanded', 'false');
+      }
       if (appShell) {
         appShell.classList.remove('copilot-split', 'copilot-wide', 'copilot-auto-wide');
+        if (wasOpen && this._copilotSplit) {
+          window.PrismAgentSettings?.restoreChrome?.(appShell, true);
+          this._syncSidebarToggleUi?.();
+        }
       }
       try { sessionStorage.setItem('prism_copilot_state', 'closed'); } catch (e) {}
       this._syncCopilotEntry();
@@ -410,7 +428,6 @@
       }
       if (this._copilotState === 'expanded') {
         this._copilotAutoWidened = false;
-        if (!this._copilotUserWidth) setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
         this.openCopilot('docked', true);
       } else {
         this.openCopilot('expanded', true);
@@ -1376,11 +1393,13 @@
     }
   });
 
+  window.addEventListener('resize', function () { App._syncDefaultCopilotWidth(); });
+
   if (typeof origNewConv === 'function') {
     App.newConv = async function () {
       if (this._copilotAutoWidened && !this._copilotUserWidth) {
         this._copilotAutoWidened = false;
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        this._syncDefaultCopilotWidth();
         var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.remove('copilot-auto-wide');
       }

@@ -2,10 +2,8 @@
 (function () {
   'use strict';
 
-  var DEFAULT_COPILOT_W = 480;
   var AUTO_WIDE_COPILOT_W = 700;
   var MIN_COPILOT_W = 380;
-  var MAX_COPILOT_W = 920;
   var WORKSPACE_PATHS = {
     quote: '/prism?mode=market',
     lhb: '/prism?mode=lhb',
@@ -67,7 +65,7 @@
     account: '',
     openState: 'closed',
     split: true,
-    userWidth: 0,
+    userWidth: window.PrismAgentSettings?.savedDockWidth?.() ?? 0,
     autoWidened: false,
     convId: '',
     restoringConv: null,
@@ -100,6 +98,12 @@
     var root = document.documentElement;
     if (root && root.style && typeof root.style.setProperty === 'function') {
       root.style.setProperty(name, val);
+    }
+  }
+
+  function syncDefaultDockWidth() {
+    if (!state.userWidth && !state.autoWidened) {
+      setCssVar('--copilot-w', window.PrismAgentSettings.defaultDockWidth() + 'px');
     }
   }
 
@@ -243,6 +247,7 @@
       fShell.classList.toggle('copilot-split', splitOn);
       fShell.classList.toggle('copilot-wide', state.openState === 'expanded');
     }
+    syncRailToggle();
     try {
       sessionStorage.setItem('prism_copilot_state', state.openState);
     } catch (e) {}
@@ -263,9 +268,11 @@
   function maybeAutoWiden(accText) {
     if (state.openState !== 'docked' || state.userWidth > 0 || state.autoWidened) return;
     if (accText.length > 560 || accText.indexOf('| ---') >= 0 || accText.indexOf('|---') >= 0) {
-      state.autoWidened = true;
       var vw = window.innerWidth || 1440;
-      setCssVar('--copilot-w', Math.min(AUTO_WIDE_COPILOT_W, Math.max(DEFAULT_COPILOT_W, vw - 280)) + 'px');
+      var targetW = Math.min(AUTO_WIDE_COPILOT_W, vw - 280);
+      if (targetW <= window.PrismAgentSettings.defaultDockWidth()) return;
+      state.autoWidened = true;
+      setCssVar('--copilot-w', targetW + 'px');
     }
   }
 
@@ -1043,14 +1050,21 @@
   }
 
   function openCopilot(nextState) {
-    state.openState = nextState || 'docked';
+    if (state.openState === 'closed' && state.split) {
+      window.PrismAgentSettings.reclaimChrome(document.getElementById('futuresShell'), false);
+    }
+    state.openState = nextState === 'expanded' ? 'expanded' : 'docked';
+    syncDefaultDockWidth();
     syncBodyLayout();
     restoreSavedConversation();
     var inp = document.getElementById('futuresCopilotInput');
-    if (inp) setTimeout(function () { inp.focus(); }, 60);
+    if (inp) setTimeout(function () { if (state.openState !== 'closed') inp.focus(); }, 60);
   }
 
   function closeCopilot() {
+    if (state.openState !== 'closed' && state.split) {
+      window.PrismAgentSettings.restoreChrome(document.getElementById('futuresShell'), false);
+    }
     state.openState = 'closed';
     syncBodyLayout();
   }
@@ -1064,6 +1078,15 @@
     window.PrismAgentSettings.open();
   }
 
+  function syncRailToggle() {
+    var fShell = document.getElementById('futuresShell');
+    var railBtn = document.getElementById('futuresRailCollapseBtn');
+    if (!fShell || !railBtn) return;
+    var collapsed = fShell.classList.contains('rail-collapsed');
+    railBtn.setAttribute('aria-expanded', String(!collapsed));
+    railBtn.title = collapsed ? '展开主导航栏' : '收起主导航栏';
+  }
+
   function wireShellChrome() {
     var fShell = document.getElementById('futuresShell');
     var railBtn = document.getElementById('futuresRailCollapseBtn');
@@ -1073,21 +1096,18 @@
       if (fShell && localStorage.getItem('prism-rail-collapsed') === '1') {
         fShell.classList.add('rail-collapsed');
       }
-      var savedW = parseInt(localStorage.getItem('prism-copilot-width') || '', 10);
-      if (savedW >= MIN_COPILOT_W && savedW <= MAX_COPILOT_W) {
-        state.userWidth = savedW;
-        setCssVar('--copilot-w', savedW + 'px');
-      } else {
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-      }
-    } catch (e) {
-      setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-    }
+    } catch (e) {}
+    if (state.userWidth) setCssVar('--copilot-w', state.userWidth + 'px');
+    else syncDefaultDockWidth();
 
     if (railBtn && fShell) {
+      syncRailToggle();
       railBtn.onclick = function () {
         var collapsed = fShell.classList.toggle('rail-collapsed');
-        try { localStorage.setItem('prism-rail-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+        if (!fShell.classList.contains('copilot-split')) {
+          try { localStorage.setItem('prism-rail-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+        }
+        syncRailToggle();
       };
     }
 
@@ -1117,19 +1137,22 @@
 
   function bindFuturesResizer(handle) {
     if (!handle) return;
+    var fShell = document.getElementById('futuresShell');
     var dragging = false;
+    var maxAllowed = 0;
     handle.addEventListener('dblclick', function (ev) {
       ev.preventDefault();
       state.userWidth = 0;
       state.autoWidened = false;
       try { localStorage.removeItem('prism-copilot-width'); } catch (e) {}
-      setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+      syncDefaultDockWidth();
       if (state.openState === 'expanded') openCopilot('docked');
     });
     handle.addEventListener('pointerdown', function (ev) {
       if (ev.button !== 0) return;
       ev.preventDefault();
       dragging = true;
+      maxAllowed = window.PrismAgentSettings.maxDockDragWidth(fShell, window.innerWidth || 1440);
       if (handle.setPointerCapture) { try { handle.setPointerCapture(ev.pointerId); } catch (e) {} }
       document.body.classList.add('copilot-resizing');
       if (state.openState === 'expanded') {
@@ -1140,7 +1163,6 @@
     handle.addEventListener('pointermove', function (ev) {
       if (!dragging) return;
       var vw = window.innerWidth || 1440;
-      var maxAllowed = Math.min(MAX_COPILOT_W, Math.max(MIN_COPILOT_W, vw - 240));
       var nextW = Math.round(Math.max(MIN_COPILOT_W, Math.min(maxAllowed, vw - ev.clientX)));
       state.userWidth = nextW;
       state.autoWidened = false;
@@ -1215,7 +1237,6 @@
     document.getElementById('futuresWideBtn').onclick = function () {
       if (state.openState === 'expanded') {
         state.autoWidened = false;
-        if (!state.userWidth) setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
         openCopilot('docked');
       } else {
         openCopilot('expanded');
@@ -1226,7 +1247,7 @@
       state.convId = '';
       if (state.autoWidened && !state.userWidth) {
         state.autoWidened = false;
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        syncDefaultDockWidth();
       }
       try { if (state.account) sessionStorage.removeItem(activeConversationKey()); } catch (e) {}
       var list = document.getElementById('futuresCopilotMsgs');
@@ -1341,6 +1362,8 @@
       window.PrismAgentSettings.syncStatus();
     }
   };
+
+  window.addEventListener('resize', syncDefaultDockWidth);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountUI);

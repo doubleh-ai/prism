@@ -22,7 +22,7 @@
   --amber: #fbbf24; --amber-soft: #3b2d14; --indigo: #818cf8;
 }
 
-.futures-main { width: min(100% - 64px, 1140px); padding: 40px 0 72px; }
+.futures-main { width: min(100% - 48px, 1240px); margin: 0 auto; padding: 24px 0 72px; }
 .futures-heading { display: flex; justify-content: space-between; align-items: end; gap: 24px; margin-bottom: 24px; }
 .futures-heading h1 { font-size: clamp(30px, 3.5vw, 42px); letter-spacing: -.035em; }
 .futures-heading label { display: grid; gap: 4px; color: var(--muted); font-size: .8125rem; }
@@ -101,7 +101,7 @@
 .futures-radar-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
 .futures-radar-title h2 { margin: 0; font-size: .95rem; font-weight: 650; }
 .futures-radar-badges { display: flex; flex-wrap: wrap; gap: 8px; }
-.futures-radar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 12px; }
+.futures-radar-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 10px; margin-top: 12px; }
 .futures-radar-bucket { padding: 10px 12px; border-radius: 8px; background: var(--soft); border: 1px solid var(--line); }
 .futures-radar-bucket h3 { margin: 0 0 8px; font-size: .78rem; color: var(--muted); font-weight: 600; }
 .futures-radar-pills { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -201,7 +201,7 @@
 .futures-causal-headline { margin: 0 0 8px; font-size: clamp(1.25rem, 2.2vw, 1.6rem); line-height: 1.35; letter-spacing: -.02em; }
 .futures-causal-explain { margin: 0 0 8px; font-size: .92rem; line-height: 1.65; color: var(--text); }
 .futures-seasonal-note { margin-bottom: 14px; }
-.futures-thermometers { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 16px; }
+.futures-thermometers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; margin-top: 16px; }
 .futures-thermo { display: flex; flex-direction: column; justify-content: space-between; padding: 13px 15px; border-radius: 8px; background: var(--soft); border: 1px solid var(--line); min-width: 0; }
 .futures-thermo-head { display: grid; gap: 4px; font-size: .8rem; min-width: 0; }
 .futures-thermo-label { color: var(--muted); line-height: 1.35; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -307,10 +307,11 @@
 }
 .futures-chart-dates { display: flex; justify-content: space-between; margin: 5px 0 0; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
 .futures-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; margin: 13px 0 0; font-size: .875rem; }
+.futures-facts > div { display: contents; }
 .futures-facts dt { color: var(--muted); }
 .futures-facts dd { margin: 0; text-align: right; font-weight: 550; font-variant-numeric: tabular-nums; }
 .futures-card-market .futures-facts { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 23px; }
-.futures-card-market .futures-facts dt { grid-row: 1; }
+.futures-card-market .futures-facts > div { display: grid; gap: 5px; min-width: 0; }
 .futures-card-market .futures-facts dd { text-align: left; overflow-wrap: anywhere; }
 .futures-card details { margin-top: 18px; padding-top: 10px; border-top: 1px solid var(--line); }
 .futures-card summary { color: var(--accent); font-size: .875rem; cursor: pointer; }
@@ -319,21 +320,17 @@
 .futures-table-scroll th, .futures-table-scroll td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 .futures-table-scroll th { font-weight: 550; }
 
-.futures-shell.copilot-split .futures-chain-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.futures-shell.copilot-split.copilot-wide .futures-panels,
-.futures-shell.copilot-split.copilot-wide .futures-tug-grid,
-.futures-shell.copilot-split.copilot-wide .futures-scenario-grid { grid-template-columns: minmax(0, 1fr); }
-
-@media (max-width: 960px) {
+@container futures-stage (width < 960px) {
+  .futures-panels { grid-template-columns: minmax(0, 1fr); }
   .futures-chain-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@media (max-width: 760px) {
-  .futures-tug-grid, .futures-scenario-grid { grid-template-columns: minmax(0, 1fr); }
+@container futures-stage (width < 900px) {
+  .futures-card-market .futures-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
-@media (max-width: 600px) {
-  .futures-main { width: calc(100% - 32px); padding-top: 24px; }
+@container futures-stage (width < 600px) {
+  .futures-main { width: calc(100% - 32px); }
   .futures-heading { display: grid; justify-content: stretch; gap: 12px; margin-bottom: 18px; }
-  .futures-heading input { width: 100%; }
+  .futures-heading .futures-search-box input { width: 100%; }
   .futures-state-key { column-gap: 12px; }
   .futures-group { margin-top: 22px; }
   .futures-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
@@ -341,12 +338,16 @@
   .futures-tile-foot { padding-top: 7px; gap: 3px 5px; }
   .futures-tile-metrics { font-size: .66rem; }
   .futures-tile-tag { font-size: .62rem; padding: 1px 5px; }
-  .futures-panels, .futures-chain-stages { grid-template-columns: minmax(0, 1fr); }
   .futures-causal-hero, .futures-chain-canvas, .futures-card-market { padding: 16px; }
   .futures-chart { height: 96px; }
+}
+@container futures-stage (width < 560px) {
   .futures-card-market .futures-facts { grid-template-columns: minmax(0, 1fr) auto; margin-top: 16px; }
-  .futures-card-market .futures-facts dt { grid-row: auto; }
+  .futures-card-market .futures-facts > div { display: contents; }
   .futures-card-market .futures-facts dd { text-align: right; }
+}
+@container futures-stage (width < 540px) {
+  .futures-chain-stages { grid-template-columns: minmax(0, 1fr); }
 }
 
 .futures-evidence-row {
@@ -493,9 +494,7 @@
   cursor: pointer; font-size: .8rem; color: var(--accent); font-weight: 600; user-select: none;
 }
 
-.futures-seat-split {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 4px;
-}
+.futures-seat-split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 4px; }
 .futures-seat-col {
   padding: 8px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); min-width: 0;
 }
@@ -514,6 +513,6 @@
 .futures-seat-chg { font-style: normal; font-size: .73rem; color: var(--muted); min-width: 36px; text-align: right; }
 .futures-seat-chg[data-chg="up"] { color: var(--rise); }
 .futures-seat-chg[data-chg="down"] { color: var(--fall); }
-@media (max-width: 640px) {
-  .futures-seat-split { grid-template-columns: minmax(0, 1fr); }
+@container futures-stage (width < 760px) {
+  .futures-tug-grid, .futures-scenario-grid, .futures-seat-split { grid-template-columns: minmax(0, 1fr); }
 }

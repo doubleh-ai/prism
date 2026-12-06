@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '231',
+  _clientAssetVersion: '233',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -291,14 +291,16 @@ var App = {
   _restoreShellChromeState: function() {
     var shell = document.getElementById('appShell');
     if (!shell) return;
-    try {
-      if (localStorage.getItem('prism-rail-collapsed') === '1') {
-        shell.classList.add('rail-collapsed');
-      }
-      if (!this._isCompactViewport() && localStorage.getItem('prism-sidebar-collapsed') === '1') {
-        shell.classList.add('collapsed');
-      }
-    } catch (e) {}
+    if (!shell.classList.contains('copilot-split')) {
+      try {
+        if (localStorage.getItem('prism-rail-collapsed') === '1') {
+          shell.classList.add('rail-collapsed');
+        }
+        if (!this._isCompactViewport() && localStorage.getItem('prism-sidebar-collapsed') === '1') {
+          shell.classList.add('collapsed');
+        }
+      } catch (e) {}
+    }
     this._syncSidebarToggleUi();
     var self = this;
     if (!this._shellKeyBound) {
@@ -334,7 +336,9 @@ var App = {
     var shell = document.getElementById('appShell');
     if (!shell) return;
     var next = shell.classList.toggle('rail-collapsed');
-    try { localStorage.setItem('prism-rail-collapsed', next ? '1' : '0'); } catch (e) {}
+    if (!shell.classList.contains('copilot-split')) {
+      try { localStorage.setItem('prism-rail-collapsed', next ? '1' : '0'); } catch (e) {}
+    }
     this._syncSidebarToggleUi();
     var self = this;
     setTimeout(function() {
@@ -412,7 +416,7 @@ var App = {
 
   toggleSidebar: function(force) {
     var shell = document.getElementById('appShell');
-    if (!shell) return;
+    if (!shell || this._hasContextSidebar?.() === false) return;
     if (this._isCompactViewport()) {
       var open = force;
       if (open === undefined) open = !shell.classList.contains('mobile-sidebar-open');
@@ -421,7 +425,9 @@ var App = {
       shell.classList.remove('mobile-sidebar-open');
       var nextCollapsed = force !== undefined ? !force : !shell.classList.contains('collapsed');
       shell.classList.toggle('collapsed', nextCollapsed);
-      try { localStorage.setItem('prism-sidebar-collapsed', nextCollapsed ? '1' : '0'); } catch (e) {}
+      if (!shell.classList.contains('copilot-split')) {
+        try { localStorage.setItem('prism-sidebar-collapsed', nextCollapsed ? '1' : '0'); } catch (e) {}
+      }
     }
     this._syncSidebarToggleUi();
     var self = this;
