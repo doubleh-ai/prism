@@ -53,8 +53,9 @@ Object.assign(App, {
     for (var j = 0; j < views.length; j++) {
       views[j].classList.toggle("active", views[j].getAttribute("data-market-view") === tab);
     }
+    var load;
     if (tab === "library") {
-      this._loadIndicators();
+      load = this._loadIndicators();
     } else if (tab === "screener") {
       this._syncScannerIndicators();
       this._refreshUniverseSummary();
@@ -62,6 +63,7 @@ Object.assign(App, {
     }
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     this._closeMobileSidebar();
+    return load;
   },
 
   _setScanSegment: function(kind, value) {
@@ -639,6 +641,12 @@ Object.assign(App, {
     return b ? (mCn + "·" + b) : (mCn || "A股");
   },
 
+  _scanScopeLabel: function(config) {
+    config = config || {};
+    if (config.scope === 'custom') return config.candidate_label || '候选股池';
+    return config.scope === 'market' ? '全市场' : '自选';
+  },
+
   _renderScanJob: function(job) {
     if (!job) return;
     if (this._scanJobId && this._scanJobId !== job.id) return;
@@ -648,7 +656,8 @@ Object.assign(App, {
     var labels = {queued:"等待执行",running:"扫描中",cancelling:"正在停止 · 已有结果保留",completed:"扫描完成",partial:"部分完成 · 覆盖不完整",failed:"扫描失败",cancelled:"已取消",interrupted:"任务已中断"};
     this._setScanStatus(labels[job.status] || job.status, job.status);
     var status = document.getElementById("marketScanStatus");
-    if (status) status.textContent = (job.error || (this._shortScanIndName(job.indicator_name) + " · " + (labels[job.status] || job.status))) +
+    var scope = job.config && job.config.scope === 'custom' ? ' · ' + this._scanScopeLabel(job.config) : '';
+    if (status) status.textContent = (job.error || (this._shortScanIndName(job.indicator_name) + scope + " · " + (labels[job.status] || job.status))) +
       ' · 有效评估 '+Number(job.evaluated || 0)+' / 资料不足 '+Number(job.insufficient || 0)+' / 条件排除 '+Number(job.excluded || 0)+' / 调用失败 '+Number(job.failed || 0);
     var progress = Number(job.progress || 0);
     var progressText = document.getElementById("marketScanProgressText");
@@ -747,7 +756,7 @@ Object.assign(App, {
       for (var i = 0; i < jobs.length; i++) {
         var job = jobs[i];
         var jobArg = JSON.stringify(job.id).replace(/"/g, "&quot;");
-        html += '<div class="market-scan-history-item' + (job.id === this._scanJobId ? " active" : "") + '" data-job-id="' + escAttr(job.id) + '"><button type="button" class="market-scan-history-open" onclick="App._openScanJob(' + jobArg + ')"><b>' + esc(this._shortScanIndName(job.indicator_name)) + '</b><span>' + esc((job.config || {}).scope === "market" ? "全市场" : "自选") + " · " + esc(String(job.processed || 0)) + "/" + esc(String(job.total || 0)) + " · 命中 " + esc(String(job.matched || 0)) + '</span></button><button type="button" class="market-scan-history-del" title="删除任务" onclick="App._deleteScanJob(' + jobArg + ',event)">×</button></div>';
+        html += '<div class="market-scan-history-item' + (job.id === this._scanJobId ? " active" : "") + '" data-job-id="' + escAttr(job.id) + '"><button type="button" class="market-scan-history-open" onclick="App._openScanJob(' + jobArg + ')"><b>' + esc(this._shortScanIndName(job.indicator_name)) + '</b><span>' + esc(this._scanScopeLabel(job.config)) + " · " + esc(String(job.processed || 0)) + "/" + esc(String(job.total || 0)) + " · 命中 " + esc(String(job.matched || 0)) + '</span></button><button type="button" class="market-scan-history-del" title="删除任务" onclick="App._deleteScanJob(' + jobArg + ',event)">×</button></div>';
       }
       el.innerHTML = html;
       if (!this._scanJobId) {
@@ -763,12 +772,13 @@ Object.assign(App, {
     } catch (e) {}
   },
 
-  _openScanJob: async function(id) {
+  _openScanJob: async function(id, candidateLabel) {
     clearTimeout(this._scanPollTimer);
     var sequence = this._scanSelectionSeq = (this._scanSelectionSeq || 0) + 1;
     this._scanJobId = id;
     this._scanReadFailures = 0;
-    this._setScanBusy(true);
+    this._renderScanJob({id: id, status: 'queued', indicator_name: '选股任务',
+      config: candidateLabel ? {scope: 'custom', candidate_label: candidateLabel} : {}});
     this._setScanStatus('正在读取任务…', 'loading');
     await this._pollScanJob();
     if (sequence !== this._scanSelectionSeq) return;

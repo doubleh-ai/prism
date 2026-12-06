@@ -50,6 +50,7 @@ model_stream = provider.stream
 _PLATFORM_GUIDANCE_TOOLS = frozenset(
     {
         "platform_guide",
+        "workbench_action",
         "indicator_list",
         "indicator_eval",
         "scan_status",
@@ -269,10 +270,8 @@ def _coalesce_text_chunks(raw_chunks: list[dict]) -> list[dict]:
     return merged
 
 
-def _save_assistant_report(user: str, run: dict, payload: str, report: dict) -> int:
-    """Serialize the full owner check and final dialogue/report writes together."""
-    from ..reports import save_report_snapshot
-
+def _save_assistant_message(user: str, run: dict, payload: str) -> int:
+    """Persist the assistant message and its dialogue link atomically."""
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         try:
@@ -292,7 +291,6 @@ def _save_assistant_report(user: str, run: dict, payload: str, report: dict) -> 
             )
             if updated.rowcount != 1:
                 raise RuntimeError("native_dialogue_persistence_unconfirmed")
-            save_report_snapshot(user, report)
             db.execute("COMMIT")
             return cursor.lastrowid
         except BaseException:
@@ -821,7 +819,7 @@ class NativeAgent:
         acquired = claimed = False
         research = None
         full_text, pending = "", ""
-        chunks, refs, calls = [], [], []
+        chunks, refs, calls, ui_intents = [], [], [], []
         friction_signals = set()
         tool_failures = Counter()
         review_packet = review_result = review_skip = None
@@ -919,7 +917,14 @@ class NativeAgent:
 
             with native_run_context(user, run["conv_id"], run_id, parent_lease=lease) as context:
                 tools = NativeTools(
-                    context, lease, evidence, allowed_source_hosts=config.RESEARCH_SOURCE_HOSTS
+                    context,
+                    lease,
+                    evidence,
+                    allowed_source_hosts=config.RESEARCH_SOURCE_HOSTS,
+                    emit_intent=lambda intent: (
+                        ui_intents.append(intent),
+                        emit("ui_intent", {"ui_intent": intent}),
+                    ),
                 )
                 search_available = provider.supports_search(model_cfg)
                 definitions = tools.definitions()
@@ -1890,6 +1895,13 @@ class NativeAgent:
                     outcome.error_code = revision.get("error_code") or "original_required"
                     research["error_code"] = outcome.error_code
                     research["evidence_gate"] = revision.get("evidence_gate")
+                report_worthy = bool(
+                    not compact_mode
+                    and outcome.status == "completed"
+                    and revision["acceptance_status"] == "completed"
+                    and len(report_text.strip()) >= 600
+                    and (len(refs) >= 1 or len(calls) >= 2 or reconciliation.get("claims_checked", 0) >= 2)
+                )
                 anchor = ensure_dialogue(user, run)
                 payload = json.dumps(
                     source_display_payload(
@@ -1906,39 +1918,21 @@ class NativeAgent:
                             },
                             "history_anchor": anchor,
                             "report_status": revision["acceptance_status"],
+                            "report_worthy": report_worthy,
+                            "ui_intents": ui_intents,
                             "report_files": [],
                         }
                     ),
                     ensure_ascii=False,
                 )
-                outcome.message_id = _save_assistant_report(
-                    user,
-                    run,
-                    payload,
-                    {
-                        "source": "native-agent",
-                        "source_id": run_id,
-                        "conv_id": run["conv_id"],
-                        "title": run["question"][:100],
-                        "summary": report_text[:240],
-                        "report": {
-                            "question": run["question"],
-                            "final_decision": report_text,
-                            "status": revision["acceptance_status"],
-                            "run_id": run_id,
-                            "model": run["model_id"],
-                            "research": research,
-                            "references": refs,
-                            "research_revision_id": revision["revision_id"],
-                        },
-                    },
-                )
+                outcome.message_id = _save_assistant_message(user, run, payload)
                 outcome.message_payload = payload
                 emit(
                     "research_finalized",
                     {
                         "research": research,
                         "report_status": revision["acceptance_status"],
+                        "report_worthy": report_worthy,
                         "report_files": [],
                         "elapsed": round(time.monotonic() - started, 1),
                     },

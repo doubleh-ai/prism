@@ -31,7 +31,7 @@ def test_platform_guide_lookup_covers_market_and_all_topics():
     res_all = platform_guide.lookup_platform_guide(topic="all")
     assert res_all["mode"] == "catalog_summary"
     assert [chapter["topic"] for chapter in res_all["chapters"]] == list(platform_guide.TOPIC_IDS)
-    assert len(res_all["chapters"]) == 7
+    assert "copilot_actions" in [chapter["topic"] for chapter in res_all["chapters"]]
 
 
 async def test_native_agent_platform_guide(test_user, monkeypatch):

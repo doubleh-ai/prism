@@ -276,6 +276,67 @@ def test_rule_translate_volume_above_mavol_and_turnover_formulas():
     assert trap["visual"]["marker"] == "▼"
 
 
+def test_assignment_formula_compiles_both_signal_clauses():
+    from server.indicators.translator import translate
+
+    definition = translate("N:=20;均线:=MA(CLOSE,N);XG:CROSS(C,均线) AND VOL>REF(MA(V,5),1)*2;")
+    assert definition["name"] == "XG"
+    assert definition["kind"] == "signal"
+    assert definition["dsl"] == {
+        "and": [
+            {"cross_up": [{"price": "close"}, {"ma": 20}]},
+            {"gt": [{"vol": 0}, {"mul": [{"ref": [{"ma_vol": 5}, 1]}, {"const": 2}]}]},
+        ]
+    }
+
+
+def test_natural_volume_breakout_preserves_price_and_volume():
+    from server.indicators.translator import translate
+
+    definition = translate("放量突破20日线")
+    price, volume = definition["dsl"]["and"]
+    assert "cross_up" in price
+    assert "gt" in volume
+    assert {item["key"]: item["value"] for item in definition["params"]["items"]} == {
+        "window": 20,
+        "baseline_window": 5,
+        "multiplier": 2,
+    }
+
+
+async def test_scan_combines_indicators_with_independent_parameters():
+    from server.indicators import scanner
+
+    primary = {
+        "id": "minimum-price",
+        "name": "价格下限",
+        "kind": "signal",
+        "dsl": {"gt": [{"price": "close"}, {"param": ["threshold", 11]}]},
+        "params": {"items": [{"key": "threshold", "value": 11}]},
+    }
+    secondary = {
+        "id": "maximum-price",
+        "name": "价格上限",
+        "kind": "signal",
+        "dsl": {"lt": [{"price": "close"}, {"param": ["threshold", 19]}]},
+        "params": {"items": [{"key": "threshold", "value": 19}]},
+    }
+    tickers = ["000001", "600000"]
+    job = scanner.create_job("owner", primary, {"scope": "custom", "tickers": tickers, "exclude_st": False})
+
+    async def build_df(ticker, *args, **kwargs):
+        frame = _df()
+        frame["t"] = np.arange(len(frame)) + 1793404800
+        frame["close"] = 12 if ticker == tickers[0] else 20
+        return frame, {}
+
+    await scanner._run_job(job, primary, build_df, (secondary,))
+    finished = scanner.get_job(job["id"], "owner")
+    assert finished["status"] == "completed"
+    assert finished["total"] == finished["processed"] == 2
+    assert [row["ticker"] for row in finished["matches"]] == [tickers[0]]
+
+
 def test_parse_tencent_quote_metrics_extracts_turnover_and_vol_ratio():
     from server.market.tencent_provider import parse_tencent_quote_metrics
 

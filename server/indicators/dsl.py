@@ -296,6 +296,8 @@ _OPS = {
     # time-series events
     "cross_up": (2, _cross_up),
     "cross_down": (2, _cross_down),
+    "series_ma": (2, lambda df, a, n: a.rolling(_to_int(n)).mean()),
+    "series_ema": (2, lambda df, a, n: a.ewm(span=_to_int(n), adjust=False).mean()),
     "highest": (2, lambda df, a, n: a.rolling(_to_int(n)).max()),
     "lowest": (2, lambda df, a, n: a.rolling(_to_int(n)).min()),
     "ref": (2, lambda df, a, n: a.shift(_to_int(n))),

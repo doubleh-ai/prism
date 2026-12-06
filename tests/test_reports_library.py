@@ -23,7 +23,7 @@ def test_report_library_static_contract():
     version = asset_version.group(1)
     assert f"app.reports.js?v={version}" in template
     assert f"app.chat-render.js?v={version}" in template
-    assert f"prism-shell-v{version}" in sw
+    assert f"prism-workbench-v{version}" in sw
     assert f"path + '?v={version}'" in sw
     assert "/api/reports/library" in reports_js
     assert "/save-report" in reports_js
@@ -75,13 +75,15 @@ def test_report_payload_sanitizes_tool_blocks_and_object_strings():
     assert "Bash" not in clean["final_decision"]
 
 
-def test_chat_report_list_can_open_saved_snapshots():
-    """Conversation report modal should open saved report snapshots too."""
+def test_chat_archive_can_open_saved_snapshots():
+    """The inline archive opens the saved report in the research workspace."""
     chat_js = (ROOT / "static" / "js" / "app.chat.js").read_text(encoding="utf-8")
+    template = (ROOT / "templates" / "app.html").read_text(encoding="utf-8")
 
-    assert "openSavedReportFromChat" in chat_js
-    assert "rep.report_id" in chat_js
-    assert "App.openSavedReportFromChat" in chat_js
+    assert "App._viewArchivedMessage" in chat_js
+    assert "return this._openSavedReport(message._archivedReportId)" in chat_js
+    assert "reportsBtn" not in template
+    assert "reportsModal" not in template
 
 
 def test_report_detail_preserves_and_renders_interrupted_legacy_runs(test_user):

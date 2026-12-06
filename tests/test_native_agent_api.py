@@ -108,7 +108,7 @@ async def wait_empty(manager):
     pytest.fail(str(manager.observe()))
 
 
-@pytest.mark.parametrize("write", ["report", "terminal"])
+@pytest.mark.parametrize("write", ["message", "terminal"])
 async def test_failed_write_stops_live_and_replay_readers_without_releasing_work(
     native, monkeypatch, write, caplog
 ):
@@ -134,8 +134,8 @@ async def test_failed_write_stops_live_and_replay_readers_without_releasing_work
     handle = runtime.get_service(manager).active[run_id].handle
     manager.begin_drain(manager.ticket())
     target = (
-        "BEFORE INSERT ON saved_reports"
-        if write == "report"
+        "BEFORE INSERT ON messages WHEN NEW.role='assistant'"
+        if write == "message"
         else "BEFORE UPDATE ON native_agent_runs WHEN NEW.finished_at IS NOT NULL"
     )
     with get_db() as db:
@@ -143,7 +143,7 @@ async def test_failed_write_stops_live_and_replay_readers_without_releasing_work
     resume.set()
     with pytest.raises((LifecycleError, sqlite3.IntegrityError)):
         await asyncio.wait_for(handle.wait_result(), 3)
-    phase = "finalization" if write == "report" else "terminal_persistence"
+    phase = "finalization" if write == "message" else "terminal_persistence"
     messages = [record.getMessage() for record in caplog.records if "native_" in record.getMessage()]
     assert f"native_{phase}_unconfirmed error_type=IntegrityError" in messages
     assert all("合成研究进度" not in message and "synthetic" not in message for message in messages)
@@ -215,7 +215,7 @@ async def test_two_step_tools_persist_and_duplicate_http_replays_without_new_mod
             ]
             == 1
         )
-        assert db.execute("SELECT COUNT(*) FROM saved_reports WHERE source='native-agent'").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM saved_reports WHERE source='native-agent'").fetchone()[0] == 0
 
 
 async def test_futures_research_tool_answer_report_and_replay_share_one_owned_run(
@@ -288,9 +288,15 @@ async def test_futures_research_tool_answer_report_and_replay_share_one_owned_ru
     assert snapshots == ["CU"] and len(model_calls) == 2
     assert frames == await drain(await api.chat_stream(Request(request)))
     assert len(model_calls) == 2 and snapshots == ["CU"]
+    assert (await client.get("/api/reports/library", cookies=auth_cookies)).json()["reports"] == []
+    archived = await client.post(
+        "/api/reports/archive-message", json={"run_id": run["run_id"]}, cookies=auth_cookies
+    )
+    assert archived.status_code == 200, archived.text
     reports = (await client.get("/api/reports/library", cookies=auth_cookies)).json()["reports"]
     assert len(reports) == 1
     saved = (await client.get("/api/reports/library/" + reports[0]["id"], cookies=auth_cookies)).json()
+    assert saved == archived.json()["report"]
     assert saved["report"]["run_id"] == run["run_id"]
     assert "资金净流入未知" in saved["report"]["final_decision"]
     other = {"token": create_session("other")}

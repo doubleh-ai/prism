@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"打开随行 Agent，在输入框下方点「综合研究」即可选择工作流。研究板块或概念时，可让 Agent 批量比较候选股的量价强弱。"},
+      {sel:"#copilotLauncher",title:"私人投研 Agent (⌘K)",text:"可请 Agent 创建指标、扫描候选股或打开个股 K 线。桌面可暂停跟随，手机可从对话中的操作回执跳转。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},
@@ -27,7 +27,7 @@ Object.assign(App, {
       {sel:"#marketScanStart",title:"秒级扫描与 Agent 精选",text:"启动扫描后实时输出换手、量比与四象限标签，完成后可点击「按画像优中选优」交由随行 Agent 二次把关。"},
     ],
     indicators: [
-      {sel:"#indicatorInput",title:"自然语言生成量化指标",text:"直接输入中文条件（如「5日线上穿10日线，成交量大于前5日均量3倍」），系统自动解析为可调参的量化指标结构。"},
+      {sel:"#indicatorInput",title:"生成量化指标",text:"输入中文条件或通达信、同花顺公式，也可让随行 Agent 代为编译并保存指标。"},
       {sel:".library-presets",title:"实战量价口诀模板",text:"一键套用严选启动、启动信号、行情加速或虚涨诱多等常用量价口诀，快速生成基准指标。"},
       {sel:"#indicatorList",title:"已保存指标库",text:"集中管理内置与自定义指标，点击任意条目即可在右侧打开参数面板修改阈值并保存。"},
       {sel:"#indicatorPreview",title:"参数调优与单股/全市场联动",text:"实时调整周期、阈值与绘线样式，保存后可直接用于个股 K 线回测或全市场条件选股叠加。"},
@@ -45,6 +45,7 @@ Object.assign(App, {
       {sel:"#copilotLauncher",title:"结合本人底牌对号入座",text:"点击任意情报卡片上的「结合我的仓位底牌推演」，私人 Agent 会按你保密的真实仓位成数直接给出贴身建议。"},
     ],
     reports: [
+      {sel:".icon-rail-btn[data-workbench-view='reports']",title:"研报归档",text:"在 Agent 回答上点击「收藏研报」，即可在这里回看。符合归档条件的深度回答会在正文下方提示。"},
       {sel:".journal-kpi-grid",title:"跨资产判断胜率统计",text:"统一汇总你在 A 股个股与商品期货中登记的多空观点，按最新真实行情客观统计印证率。"},
       {sel:".journal-bias-banner",title:"画像联动诊断与深度复盘",text:"系统自动识别你的多空偏差倾向，可一键交由随行 Agent 生成阶段性复盘改进建议。"},
     ],

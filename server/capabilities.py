@@ -1036,18 +1036,21 @@ _SECRET_ASSIGNMENT = re.compile(
 _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)")
 
 
-def safe_result(value: Any, depth: int = 0, *, list_limit: int = 500) -> Any:
+def safe_result(value: Any, depth: int = 0, *, list_limit: int = 500, depth_limit: int = 8) -> Any:
     """Bound output and remove credential-shaped fields; never serialize engine objects."""
-    if depth > 8:
+    if depth > depth_limit:
         return None
     if isinstance(value, dict):
         return {
-            str(k): safe_result(v, depth + 1, list_limit=list_limit)
+            str(k): safe_result(v, depth + 1, list_limit=list_limit, depth_limit=depth_limit)
             for k, v in list(value.items())[:100]
             if not _SECRET_KEYS.search(str(k)) and not str(k).startswith("_")
         }
     if isinstance(value, (list, tuple)):
-        return [safe_result(v, depth + 1, list_limit=list_limit) for v in value[:list_limit]]
+        return [
+            safe_result(v, depth + 1, list_limit=list_limit, depth_limit=depth_limit)
+            for v in value[:list_limit]
+        ]
     if isinstance(value, str):
         value = _PRIVATE_KEY.sub("[redacted]", value)
         value = _URL_AUTH.sub(r"\1[redacted]@", value)
@@ -1488,18 +1491,13 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
             raise ValueError("invalid indicator")
         if name == "scan_start":
             if data["scope"] == "watchlist" and not data["tickers"]:
-                from .watchlist import get_watchlist
-
-                items = get_watchlist(user)
-                data["tickers"] = [item["ticker"] for item in items]
-                data["ticker_names"] = {item["ticker"]: item["name"] for item in items}
+                data.update(scanner.watchlist_pool(user))
             req = ScanRequest(**data)
             if req.scope == "watchlist" and not req.tickers:
                 raise ValueError("empty watchlist")
             if scanner.active_job(user):
                 raise HTTPException(409)
-            job = scanner.create_job(user, indicator, req.model_dump())
-            scanner.start_job(job, indicator, indicators._build_df)
+            job = scanner.start_scan(user, [indicator], req.model_dump(), indicators._build_df)
             target["id"] = job["id"]
             return (
                 {"id": job["id"], "status": job["status"], "config": req.model_dump()},

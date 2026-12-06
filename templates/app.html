@@ -13,17 +13,17 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="/static/css/app.css?v=225">
-  <link rel="stylesheet" href="/static/css/research-library.css?v=225">
-  <link rel="stylesheet" href="/static/css/research-preferences.css?v=225">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=225">
-  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=225">
+  <link rel="stylesheet" href="/static/css/app.css?v=227">
+  <link rel="stylesheet" href="/static/css/research-library.css?v=227">
+  <link rel="stylesheet" href="/static/css/research-preferences.css?v=227">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=227">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=227">
 </head>
 <body>
 <div class="app-shell" id="appShell" data-mode="market" data-market-subview="quote">
   <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
     <div class="icon-rail-brand" title="Prism">
-      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=225#mark"/></svg>
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=227#mark"/></svg>
       <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
     </div>
 
@@ -135,13 +135,19 @@
       </div>
     </div>
 
+    <aside id="copilotFollowBar" class="copilot-follow-bar" aria-label="Agent 工作台联动" hidden>
+      <span data-follow-status role="status"></span>
+      <button type="button" data-follow-jump hidden>立即跳转 ↗</button>
+      <button type="button" data-follow-toggle>暂停跟随</button>
+    </aside>
+
     <div class="market-panel" id="marketPanel">
       <div class="market-workbench" id="marketWorkbench">
         <section class="market-workspace-view active" data-market-view="quote">
           <div class="market-panel-inner" id="marketPanelInner"></div>
         </section>
 
-        <section class="market-workspace-view" data-market-view="screener">
+        <section class="market-workspace-view" id="screenerPanel" data-market-view="screener">
           <div class="market-screener">
             <div class="market-section-head">
               <div><h3>全市场指标选股</h3><p>后台扫描沪深京股票池，命中结果可一键交给随行 Agent 按你的投研画像二次精选。</p></div>
@@ -322,7 +328,7 @@
 
 <!-- ═══ Cross-Module Resizable Omni-Agent Copilot ═══ -->
 <button type="button" id="copilotLauncher" class="copilot-launcher" onclick="App.openCopilot('docked')">
-  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=225" width="30" height="30" alt="" aria-hidden="true"></span>
+  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=227" width="30" height="30" alt="" aria-hidden="true"></span>
   <span class="copilot-launcher__meta">
     <span>随行投研 Agent</span>
     <span class="copilot-launcher__sub" id="copilotLauncherSub">已感知当前盘面上下文</span>
@@ -334,7 +340,7 @@
   <div class="copilot-resizer" id="copilotResizer" role="separator" aria-orientation="vertical" title="左右拖拽调整 Agent 窗口宽度 · 双击恢复默认"></div>
   <div class="copilot-hd">
     <div class="copilot-hd__left">
-      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=225" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
+      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=227" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
       <button type="button" class="copilot-pill-btn" id="copilotPrivateBtn" onclick="App._closeCopilotHistory(); window.PrismPrivateAgent && window.PrismPrivateAgent.open('position')" title="设置私人仓位底牌、0-Token 盯盘与专属通知">底牌</button>
       <button type="button" class="copilot-pill-btn" id="copilotPersonaBtn" onclick="App.openPersonaDialog()" title="定制我的投研流派与风控纪律">画像 · 待设置 ▾</button>
     </div>
@@ -405,7 +411,6 @@
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2l6 10.6H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.4v3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.2" r="0.7" fill="currentColor"/></svg>
             <span>反馈</span>
           </button>
-          <button id="reportsBtn" class="cmp-btn" onclick="App.openReports()" title="查看本会话报告" style="display:none">报告</button>
           <button id="sendBtn" class="cmp-send" onclick="App.send()" title="发送 (Enter)">
             <span>发送</span>
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -491,13 +496,6 @@
   </div>
 </div>
 
-<div class="modal-overlay" id="reportsModal" style="display:none" onclick="if(event.target===this)App.closeReports()">
-  <div class="modal-card reports-card">
-    <div class="modal-hd"><h3>会话报告</h3><button class="modal-close" onclick="App.closeReports()">×</button></div>
-    <div class="modal-body" id="reportsList"></div>
-  </div>
-</div>
-
 <div class="modal-overlay" id="releaseModal" style="display:none" onclick="if(event.target===this)App.closeReleaseNotes()">
   <div class="modal-card release-card">
     <div class="modal-hd"><h3>更新日志</h3><button class="modal-close" onclick="App.closeReleaseNotes()">×</button></div>
@@ -514,27 +512,28 @@
   <nav id="researchTabs" class="workbench-dialog-tabs" role="tablist" aria-label="研究视图"><button role="tab" data-research-tab="overview">研究概览</button><button role="tab" data-research-tab="report">网页研报</button><button role="tab" data-research-tab="evidence">来源证据</button><button role="tab" data-research-tab="industry">产业关系</button></nav>
   <div class="research-layout"><main id="researchBody" class="workbench-dialog-body"></main><aside id="researchEvidence" class="research-evidence-drawer" aria-label="证据详情" hidden></aside></div>
 </dialog>
-<script src="/static/lib/marked.min.js?v=225"></script>
-<script src="/static/lib/echarts.min.js?v=225" async></script>
-<script src="/static/js/app.util.js?v=225"></script>
-<script src="/static/js/app.chat-render.js?v=225"></script>
-<script src="/static/js/app.core.js?v=225"></script>
-<script src="/static/js/app.diagnostics.js?v=225"></script>
-<script src="/static/js/app.chat.js?v=225"></script>
-<script src="/static/js/app.market.js?v=225"></script>
-<script src="/static/js/app.reports.js?v=225"></script>
-<script src="/static/js/app.indicators.js?v=225"></script>
-<script src="/static/js/app.screener.js?v=225"></script>
-<script src="/static/js/app.indicator-chart.js?v=225"></script>
-<script src="/static/js/app.release.js?v=225"></script>
-<script src="/static/js/app.tour.js?v=225"></script>
-<script src="/static/js/app.workbench.js?v=225"></script>
-<script src="/static/js/app.research.js?v=225"></script>
-<script src="/static/js/app.hub.js?v=225"></script>
-<script src="/static/js/app.copilot.js?v=225"></script>
-<script src="/static/js/app.radar.js?v=225"></script>
-<script src="/static/js/app.intel.js?v=225"></script>
-<script src="/static/js/app.lhb.js?v=225"></script>
-<script src="/static/js/app.omnijump.js?v=225"></script>
+<script src="/static/lib/marked.min.js?v=227"></script>
+<script src="/static/lib/echarts.min.js?v=227" async></script>
+<script src="/static/js/app.util.js?v=227"></script>
+<script src="/static/js/app.chat-render.js?v=227"></script>
+<script src="/static/js/app.core.js?v=227"></script>
+<script src="/static/js/app.diagnostics.js?v=227"></script>
+<script src="/static/js/app.chat.js?v=227"></script>
+<script src="/static/js/app.market.js?v=227"></script>
+<script src="/static/js/app.reports.js?v=227"></script>
+<script src="/static/js/app.indicators.js?v=227"></script>
+<script src="/static/js/app.screener.js?v=227"></script>
+<script src="/static/js/app.indicator-chart.js?v=227"></script>
+<script src="/static/js/app.release.js?v=227"></script>
+<script src="/static/js/app.tour.js?v=227"></script>
+<script src="/static/js/app.workbench.js?v=227"></script>
+<script src="/static/js/app.research.js?v=227"></script>
+<script src="/static/js/app.hub.js?v=227"></script>
+<script src="/static/js/app.copilot.js?v=227"></script>
+<script src="/static/js/app.radar.js?v=227"></script>
+<script src="/static/js/app.intel.js?v=227"></script>
+<script src="/static/js/app.lhb.js?v=227"></script>
+<script src="/static/js/app.omnijump.js?v=227"></script>
+<script src="/static/js/app.action-bus.js?v=227"></script>
 </body>
 </html>

@@ -5,6 +5,7 @@ import logging
 import re
 
 from .dsl import validate
+from .formula import compile_formula, formula_history, looks_like_formula
 
 log = logging.getLogger("prism.indicators")
 
@@ -704,6 +705,35 @@ def _rule_translate(user_input: str) -> dict | None:
             _visual("signal_track", "#22c55e"),
         )
 
+    price_move = re.search(
+        r"(?:^|收盘价?|股价|价格|放量)\s*(站上|高于|突破|上穿)\s*(?:MA\s*)?(\d+)\s*(?:日|天)?(?:均线|线)?",
+        raw,
+        re.I,
+    )
+    if (
+        price_move
+        and has_volume
+        and not any(term in raw for term in ("换手", "换收", "量比", "低位", "高位"))
+    ):
+        relation, number = price_move.groups()
+        window = int(number)
+        if window in ma_nums:
+            items = [
+                _param("window", "价格均线周期", window, 2, 300, 1, "日"),
+                _param("baseline_window", "前序均量周期", baseline_window, 2, 60, 1, "日"),
+                _param("multiplier", "放量倍数", volume_multiplier, 1, 10, 0.1, "x"),
+            ]
+            op = "cross_up" if relation in ("突破", "上穿") else "gt"
+            price_condition = {op: [{"price": "close"}, {"ma": {"param": ["window", window]}}]}
+            return _out(
+                f"放量{relation}{window}日线",
+                "signal",
+                f"收盘价{relation}{window}日均线，成交量超过前{baseline_window}日均量的{volume_multiplier:g}倍",
+                {"and": [price_condition, _prior_volume_condition(baseline_window, volume_multiplier)]},
+                {"items": items},
+                _base_plan("signal", lookback=max(120, window + 5)),
+            )
+
     tv_combo = _translate_turnover_vol_mavol(raw, compact)
     if tv_combo:
         return tv_combo
@@ -834,6 +864,23 @@ def _rule_translate(user_input: str) -> dict | None:
 
 def translate(user_input: str) -> dict | None:
     """Translate free text into a validated indicator definition."""
+    if looks_like_formula(user_input):
+        compiled = compile_formula(user_input)
+        if compiled:
+            name, kind, dsl = compiled
+            try:
+                return _out(
+                    name[:64],
+                    kind,
+                    user_input.strip()[:300],
+                    dsl,
+                    plan=_base_plan(kind, lookback=min(500, max(120, formula_history(dsl) + 5))),
+                    source="formula",
+                )
+            except (TypeError, ValueError, ArithmeticError, RecursionError):
+                return None
+        return None
+
     rule = _rule_translate(user_input)
     if rule:
         return rule

@@ -359,6 +359,7 @@ Object.assign(App, {
     if (!confirm('删除这份保存的报告？')) return;
     var r = await this.api('/api/reports/library/' + encodeURIComponent(id), {method: 'DELETE'});
     if (!r.ok) { this._toast && this._toast('删除失败'); return; }
+    if (this._clearArchivedMessage) this._clearArchivedMessage(id);
     this._activeSavedReportId = '';
     this._toast && this._toast('报告已删除');
     this._loadReportLibrary();

@@ -556,6 +556,35 @@ def _etf_pool(observation, arguments):
     return _document("场内ETF机会池", "POOL", pages, _TENCENT)
 
 
+def _scan_matches(observation, arguments):
+    job = _mapping(observation.get("job"))
+    rows = _rows(
+        job.get("matches") if job else observation.get("results") or observation.get("results_preview")
+    )
+    pages = [
+        _metric_page("scan_match", "命中标的", row, {"price": ("最近一根 K 线末值", "元")})
+        for row in rows[:30]
+        if _data_day(row) and _number(row.get("price")) is not None and row["price"] > 0
+    ]
+    # Subsequent status reads may add matches to a running job's earlier preview.
+    job_id = str(job.get("id") or observation.get("job_id") or "")
+    return _document(
+        "选股扫描 K 线观测",
+        "SCAN",
+        pages,
+        _UNKNOWN_KLINE,
+        identity=(job_id, *(page.label for page in pages if page is not None)),
+    )
+
+
+def _workbench_action(observation, arguments):
+    renderer = _WORKBENCH_SNAPSHOT_RENDERERS.get(arguments.get("action_id"))
+    return renderer(observation, arguments.get("params") or {}) if renderer else None
+
+
+_WORKBENCH_SNAPSHOT_RENDERERS = {"screener.scan": _scan_matches}
+
+
 PLATFORM_SNAPSHOT_RENDERERS = {
     "ashare_observations": _stock_observations,
     "market_quote": _quote,
@@ -571,6 +600,8 @@ PLATFORM_SNAPSHOT_RENDERERS = {
     "futures_intelligence": _futures_intelligence,
     "market_thermometer": _thermometer,
     "etf_opportunity_pool": _etf_pool,
+    "scan_status": _scan_matches,
+    "workbench_action": _workbench_action,
 }
 
 

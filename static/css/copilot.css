@@ -7783,13 +7783,11 @@ html[data-theme="dark"] .futures-guide-banner {
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.08);
   }
   .watchlist-item,
-  .reports-item,
   .radar-feed-row,
   .conv-item {
     transition: transform 0.18s var(--prism-spring), background-color 0.16s ease, border-color 0.16s ease;
   }
   .watchlist-item:hover,
-  .reports-item:hover,
   .radar-feed-row:hover {
     transform: translateX(2px);
   }
@@ -8283,4 +8281,129 @@ dialog.omni-dialog {
   .omni-dialog[open] {
     animation: none;
   }
+}
+
+/* Agent workbench follow and message-level receipts. */
+.main > .copilot-follow-bar {
+  position: absolute;
+  z-index: 55;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: max-content;
+  max-width: calc(100% - 26px);
+  padding: 6px 8px 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 36%, var(--border, #dfe5da));
+  border-radius: 12px;
+  background: var(--bg, #faf9f4);
+  box-shadow: 0 6px 24px rgba(29, 63, 49, 0.12);
+  color: var(--text, #26372d);
+  font-size: 12px;
+  pointer-events: none;
+  transition: opacity 180ms ease;
+}
+.copilot-follow-bar [data-follow-status] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.copilot-follow-bar.is-fading {
+  opacity: 0;
+}
+.copilot-follow-bar button { pointer-events: auto; }
+.copilot-follow-bar.is-fading button { pointer-events: none; }
+.main > .copilot-follow-bar[hidden],
+.copilot-follow-bar button[hidden],
+.msg-card__extras:empty,
+[data-message-archive-action]:empty {
+  display: none;
+}
+.copilot-follow-bar button,
+.copilot-action-receipt button,
+.chat-archive-prompt button,
+.message-archive-action {
+  appearance: none;
+  flex-shrink: 0;
+  padding: 4px 8px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent, #2d6b58);
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.copilot-follow-bar button:hover,
+.copilot-action-receipt button:hover,
+.chat-archive-prompt button:hover,
+.message-archive-action:hover {
+  background: color-mix(in srgb, var(--accent, #2d6b58) 10%, transparent);
+}
+.copilot-follow-bar button:focus-visible,
+.copilot-action-receipt button:focus-visible,
+.chat-archive-prompt button:focus-visible,
+.message-archive-action:focus-visible {
+  outline: 2px solid var(--accent, #2d6b58);
+  outline-offset: 1px;
+}
+.copilot-shell .msg-card__acts {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  row-gap: 4px;
+}
+.message-archive-action {
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+.message-archive-action:disabled,
+.chat-archive-prompt button:disabled {
+  cursor: wait;
+  opacity: 0.65;
+}
+.msg-card__extras { padding: 0 14px 12px; }
+.chat-archive-prompt,
+.copilot-action-receipt {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 24%, var(--border, #dfe5da));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent, #2d6b58) 6%, var(--bg, #faf9f4));
+  color: var(--text, #26372d);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.chat-archive-prompt p { margin: 0; }
+.chat-archive-prompt__actions { display: flex; flex-wrap: wrap; gap: 3px; }
+.chat-archive-prompt .chat-archive-prompt__primary {
+  background: var(--accent, #2d6b58);
+  color: var(--bg, #faf9f4);
+}
+.chat-archive-prompt .chat-archive-prompt__primary:hover { filter: brightness(1.12); }
+.chat-archive-prompt.is-saved { color: var(--accent, #2d6b58); }
+.copilot-action-receipt { margin-bottom: 6px; }
+.copilot-action-receipt:last-child { margin-bottom: 0; }
+
+.agent-focus-pulse {
+  outline: 2px solid var(--accent, #2d6b58);
+  outline-offset: -2px;
+  animation: agent-focus-pulse 1.4s ease-out;
+}
+@keyframes agent-focus-pulse {
+  0%, 35% { outline-color: var(--accent, #2d6b58); }
+  100% { outline-color: transparent; }
+}
+@media (max-width: 900px) {
+  .main > .copilot-follow-bar { display: none; }
+  .copilot-action-receipt button,
+  .chat-archive-prompt button { min-height: 30px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .copilot-follow-bar { transition: none; }
+  .agent-focus-pulse { animation: none; }
 }

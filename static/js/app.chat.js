@@ -167,24 +167,6 @@ Object.assign(App, {
   },
 
   /* ═══ Conversations ═══ */
-  _refreshReportsButton: async function() {
-    var btn = document.getElementById('reportsBtn');
-    if (!btn) return;
-    if (!this.convId) { btn.style.display = 'none'; btn.classList.remove('has-reports'); return; }
-    var r = await this.api('/api/convs/' + this.convId + '/reports');
-    if (!r.ok) { btn.style.display = 'none'; return; }
-    var data = await r.json();
-    var n = (data.reports || []).length;
-    if (n > 0) {
-      btn.style.display = 'flex';
-      btn.classList.add('has-reports');
-      btn.title = '本对话有 ' + n + ' 份报告，点击查看';
-    } else {
-      btn.style.display = 'none';
-      btn.classList.remove('has-reports');
-    }
-  },
-
   _bindScroll: function() {
     var self = this;
     var el = document.getElementById('msgList');
@@ -553,7 +535,17 @@ Object.assign(App, {
           chunks = m._chunks;
           text = m.content || '';
         } else if (typeof text === 'string' && text.startsWith('{"text":')) {
-          try { var p = JSON.parse(text); text = p.text || ''; chunks = p.chunks || []; m._chunks = chunks; m._reportFiles = p.report_files || m._reportFiles || []; m._reportStatus = p.report_status || m._reportStatus || ''; m.research = p.research || m.research; m.agent = p.native_agent || m.agent; } catch(e) { chunks = []; }
+          try {
+            var p = JSON.parse(text);
+            text = p.text || ''; chunks = p.chunks || []; m._chunks = chunks;
+            m._reportFiles = p.report_files || [];
+            m._reportStatus = p.report_status || '';
+            m._reportWorthy = p.report_worthy === true;
+            if (!m._actionReceipts && Array.isArray(p.ui_intents)) m._actionReceipts = p.ui_intents;
+            if (m._archivedReportId === undefined) m._archivedReportId = p.archived_report_id || '';
+            m.research = p.research || m.research;
+            m.agent = p.native_agent || m.agent;
+          } catch(e) { chunks = []; }
         } else {
           chunks = [];
         }
@@ -568,10 +560,11 @@ Object.assign(App, {
         var bubble = self._renderMsg(chunks, text, idx === streamingLastIdx, m);
         bubble = self.renderQuoteTags(bubble);
         bubble = self._glossifyTerms(self._linkifyReports(bubble));
-        var htmlOut = '<div class="msg assistant"><div class="msg-inner"><div class="msg-card">' +
+        var htmlOut = '<div class="msg assistant"><div class="msg-inner"><div class="msg-card" data-message-index="' + idx + '">' +
           '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span>' +
-          '<span class="msg-card__acts"><span onclick="App.openReaderForCard(this)" title="居中宽屏沉浸阅读">⤢ 精读</span><span onclick="App._copyMsg(this)">复制</span><span onclick="App._regenMsg(this)">重生成</span><span onclick="App._exportMsg(this)">导出报告</span></span>' +
-          '</div><div class="bubble">'+bubble+'</div></div></div></div>';
+          '<span class="msg-card__acts"><span onclick="App.openReaderForCard(this)" title="居中宽屏沉浸阅读">⤢ 精读</span><span onclick="App._copyMsg(this)">复制</span><span onclick="App._regenMsg(this)">重新生成</span><span onclick="App._exportMsg(this)">导出报告</span>' +
+          '<span data-message-archive-action>' + self._renderArchiveAction(m, idx === streamingLastIdx) + '</span></span>' +
+          '</div><div class="bubble">' + bubble + '</div><div class="msg-card__extras">' + self._renderMessageExtras(m, idx === streamingLastIdx) + '</div></div></div></div>';
         // Fill quote chips async after attaching to DOM — schedule for after this innerHTML assignment.
         return htmlOut;
       } catch(e) {
@@ -595,6 +588,15 @@ Object.assign(App, {
     var chunks = m._chunks || [];
     var stream = Streams[this.convId];
     var streaming = !!(stream && stream.active && stream.msgIdx === idx && !stream.offline && !stream.saveUnconfirmed);
+    var card = bubbles[idx].closest ? bubbles[idx].closest('.msg-card') : null;
+    if (card) {
+      var action = card.querySelector('[data-message-archive-action]');
+      var extras = card.querySelector('.msg-card__extras');
+      var actionHtml = this._renderArchiveAction(m, streaming);
+      var extrasHtml = this._renderMessageExtras(m, streaming);
+      if (action && action._markup !== actionHtml) { action.innerHTML = actionHtml; action._markup = actionHtml; }
+      if (extras && extras._markup !== extrasHtml) { extras.innerHTML = extrasHtml; extras._markup = extrasHtml; }
+    }
 
     // Ensure _refs is populated from _chunks when missing — renderOne can be
     // called on completion before renderAll has had a chance to build _refs.
@@ -721,8 +723,135 @@ Object.assign(App, {
     var ub = prev && prev.querySelector('.bubble');
     if (ub) { document.getElementById('input').value = ub.innerText; this.send(); }
   },
-  _exportMsg: function() {
-    if (typeof this.openReports === 'function') this.openReports();
+  _assistantMessageFor: function(el) {
+    var card = el.closest('.msg-card[data-message-index]');
+    return card ? this.msgs[Number(card.dataset.messageIndex)] : null;
+  },
+
+  _canArchiveMessage: function(message) {
+    var agent = message.agent || {};
+    return typeof agent.run_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(agent.run_id) &&
+      agent.status === 'completed' && ['completed', 'partial'].includes(message._reportStatus);
+  },
+
+  _archiveDismissalKey: function(message) {
+    return 'prism-report-archive-dismissed:' + this.user + ':' + message.agent.run_id;
+  },
+
+  _isArchivePromptDismissed: function(message) {
+    if (message._archiveDismissed) return true;
+    try { return localStorage.getItem(this._archiveDismissalKey(message)) === '1'; }
+    catch (error) { return false; }
+  },
+
+  _renderArchiveAction: function(message, streaming) {
+    if (streaming) return '';
+    if (message._archivedReportId) {
+      return '<button type="button" class="message-archive-action is-saved" onclick="App._viewArchivedMessage(this)">✓ 已归档</button>';
+    }
+    if (!this._canArchiveMessage(message)) return '';
+    return '<button type="button" class="message-archive-action" onclick="App._archiveMessage(this)"' +
+      (message._archivePending ? ' disabled>归档中…' : '>收藏研报') + '</button>';
+  },
+
+  _renderMessageExtras: function(message, streaming) {
+    var html = '';
+    if (window.PrismActionBus) html = window.PrismActionBus.renderReceipts(message._actionReceipts || []);
+    if (streaming || !this._canArchiveMessage(message)) return html;
+    if (message._archiveJustSaved && message._archivedReportId) {
+      return html + '<section class="chat-archive-prompt is-saved" aria-label="研报归档">' +
+        '<span role="status">✓ 已存入研报库</span><button type="button" onclick="App._viewArchivedMessage(this)">前往查看 ↗</button></section>';
+    }
+    if (!message._reportWorthy || message._archivedReportId || this._isArchivePromptDismissed(message)) return html;
+    return html + '<section class="chat-archive-prompt" aria-label="研报归档建议">' +
+      '<p>本篇包含完整实证数据与推演逻辑，建议留档以便后续复盘对账</p><div class="chat-archive-prompt__actions">' +
+      '<button type="button" class="chat-archive-prompt__primary" onclick="App._archiveMessage(this)"' +
+      (message._archivePending ? ' disabled>归档中…' : '>存入研报库') + '</button>' +
+      '<button type="button" onclick="App._exportMsg(this)">导出报告</button>' +
+      '<button type="button" onclick="App._dismissArchivePrompt(this)">忽略</button></div></section>';
+  },
+
+  _updateMessageExtras: function(message) {
+    var index = this.msgs.indexOf(message);
+    if (index >= 0) this.renderOne(index);
+  },
+
+  _archiveMessage: async function(el) {
+    var message = this._assistantMessageFor(el);
+    if (!message || !this._canArchiveMessage(message) || message._archivePending || message._archivedReportId) return;
+    message._archivePending = true;
+    this._updateMessageExtras(message);
+    try {
+      var response = await this.api('/api/reports/archive-message', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({run_id: message.agent.run_id})
+      });
+      var result = await response.json();
+      if (!response.ok || !result.ok || !result.report || !result.report.id) {
+        throw new Error(typeof result.detail === 'string' ? result.detail : '研报归档暂时失败，请重试');
+      }
+      message._archivedReportId = result.report.id;
+      message._archiveJustSaved = true;
+      if (this._mode === 'reports' && this._researchLibraryTab === 'reports') this._loadReportLibrary();
+    } catch (error) {
+      if (this._toast) this._toast('研报归档失败：' + (error.message || '请重试'));
+    } finally {
+      message._archivePending = false;
+      this._updateMessageExtras(message);
+    }
+  },
+
+  _dismissArchivePrompt: function(el) {
+    var message = this._assistantMessageFor(el);
+    if (!message || !this._canArchiveMessage(message)) return;
+    message._archiveDismissed = true;
+    try { localStorage.setItem(this._archiveDismissalKey(message), '1'); } catch (error) {}
+    this._updateMessageExtras(message);
+  },
+
+  _viewArchivedMessage: function(el) {
+    var message = this._assistantMessageFor(el);
+    if (!message || !message._archivedReportId) return;
+    if (this._isCompactViewport() && this.closeCopilot) this.closeCopilot();
+    if (this._mode !== 'reports') this.switchMode('reports');
+    this._setResearchLibraryTab('reports');
+    return this._openSavedReport(message._archivedReportId);
+  },
+
+  _clearArchivedMessage: function(id) {
+    this.msgs.forEach(function(message, index) {
+      if (message._archivedReportId !== id) return;
+      message._archivedReportId = '';
+      message._archiveJustSaved = false;
+      this.renderOne(index);
+    }, this);
+  },
+
+  _exportMsg: function(el) {
+    var message = this._assistantMessageFor(el);
+    if (!message) return;
+    var raw = message.content || '';
+    if (typeof raw === 'string' && raw.startsWith('{"text":')) {
+      try { raw = JSON.parse(raw).text || ''; } catch (error) {}
+    }
+    var chunks = message._chunks || [];
+    var files = this._reportFilesForMessage(message, chunks, raw);
+    if (files.length) { this.openReport(files[0], {newTab: true}); return; }
+    if (!raw.trim()) return;
+    var refs = ChatRender.collectRefs(message._refs || [], chunks);
+    var body = ChatRender.renderContent(raw);
+    if (refs.length) body += '<h2>采集来源</h2>' + refs.map(function(ref) { return ChatRender.renderChunk(ref); }).join('');
+    var html = '<!doctype html><html lang="zh-CN"><meta charset="utf-8">' +
+      '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'">' +
+      '<title>Prism 研究报告</title><style>body{max-width:880px;margin:3rem auto;padding:0 1.5rem;font:16px/1.7 system-ui;color:#23372e}' +
+      'table{border-collapse:collapse}th,td{border:1px solid #b8c6bd;padding:.35rem .6rem}pre{white-space:pre-wrap}a{color:#285b46}</style>' +
+      '<main><h1>Prism 研究报告</h1>' + body + '</main></html>';
+    var url = URL.createObjectURL(new Blob([html], {type: 'text/html;charset=utf-8'}));
+    var link = document.createElement('a');
+    link.href = url;
+    link.download = 'prism-report.html';
+    link.click();
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
   },
 
   // ── Financial Glossary (built-in definitions for instant hover) ──
@@ -995,52 +1124,6 @@ Object.assign(App, {
     this._currentReportUrl = '';
   },
 
-  /* List all reports for the current conversation. */
-  openReports: async function() {
-    if (!this.convId) return;
-    var r = await this.api('/api/convs/' + this.convId + '/reports');
-    if (!r.ok) return;
-    var data = await r.json();
-    var body = document.getElementById('reportsList');
-    if (!data.reports || !data.reports.length) {
-      body.innerHTML = '<div class="reports-empty">该对话还没有生成报告</div>';
-    } else {
-      body.innerHTML = '<div class="reports-list">' + data.reports.map(function(rep) {
-        var sz = rep.kind === 'saved' ? 'saved'
-                : rep.size < 1024 ? (rep.size + 'B')
-                : rep.size < 1024 * 1024 ? (Math.round(rep.size/1024) + 'KB')
-                : (Math.round(rep.size/1024/1024 * 10) / 10) + 'MB';
-        var d = new Date(rep.mtime * 1000);
-        var ds = d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')+' '+
-                 String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');
-        var title = rep.title || rep.filename || 'Saved report';
-        var onclick = rep.report_id
-          ? "App.openSavedReportFromChat('" + escAttr(rep.report_id) + "')"
-          : "App.openReport('" + escAttr(rep.filename) + "')";
-        return '<div class="reports-item" onclick="' + onclick + '">' +
-          '<div class="reports-kind">' + esc(rep.kind.toUpperCase().slice(0, 4)) + '</div>' +
-          '<div class="reports-meta">' +
-            '<div class="reports-name">' + esc(title) + '</div>' +
-            '<div class="reports-sub">' + ds + ' · ' + sz + '</div>' +
-          '</div>' +
-          '<span class="reports-open">查看</span>' +
-        '</div>';
-      }).join('') + '</div>';
-    }
-    document.getElementById('reportsModal').style.display = 'flex';
-  },
-
-  openSavedReportFromChat: function(id) {
-    this.closeReports();
-    this.switchMode('reports');
-    this._activeSavedReportId = id;
-    if (this._openSavedReport) this._openSavedReport(id);
-  },
-
-  closeReports: function() {
-    document.getElementById('reportsModal').style.display = 'none';
-  },
-
   /* ═══ Send & Stream ═══ */
   quickAsk: function(q) { document.getElementById('input').value = q; this.send(); },
   answerAsk: async function(answer) {
@@ -1154,7 +1237,6 @@ Object.assign(App, {
           delete Streams[sid]; self._streamDone(sid, document.getElementById('sendBtn'));
         } else if (self.convId === sid) self._syncChatStreamControls();
         if (self.convId === sid && self.msgs === messages) self.renderOne(index);
-        self._refreshReportsButton();
       }
     })();
     return stream.promise;
@@ -1214,11 +1296,22 @@ Object.assign(App, {
               stream.msgs[msgIdx]._lastSig = null;
               if (self._receivePlatformCall) self._receivePlatformCall(p.platform_call);
             }
-            if (p.report_status) {
-              stream.reportStatus = p.report_status;
-              stream.reportFiles = p.report_files || [];
-              stream.msgs[msgIdx]._reportStatus = p.report_status;
-              stream.msgs[msgIdx]._reportFiles = p.report_files || [];
+            var ui = p.ui || p;
+            if (ui.ui_intent && window.PrismActionBus) {
+              var receipt = window.PrismActionBus.handleIntent(ui.ui_intent, {
+                defer: stream.restored || self.convId !== sid || self.msgs !== stream.msgs
+              });
+              if (receipt) {
+                var message = stream.msgs[msgIdx];
+                (message._actionReceipts || (message._actionReceipts = [])).push(receipt);
+              }
+            }
+            if (ui.report_status) {
+              stream.reportStatus = ui.report_status;
+              stream.reportFiles = ui.report_files || [];
+              stream.msgs[msgIdx]._reportStatus = ui.report_status;
+              stream.msgs[msgIdx]._reportFiles = ui.report_files || [];
+              stream.msgs[msgIdx]._reportWorthy = ui.report_worthy === true;
             }
         stream.msgs[msgIdx].content = String(full||''); stream.msgs[msgIdx]._chunks = chunks;
         stream.full = full; stream.chunks = chunks;
@@ -1490,12 +1583,6 @@ Object.assign(App, {
     if (App.convId === sid) {
       App._buildTOC();
       App.loadConvs();
-      // Reports may have been generated during this stream — refresh the button.
-      App._refreshReportsButton();
-    } else {
-      // Even if the user is on a different conv, refresh anyway so when they
-      // switch back the button state is current.
-      self._refreshReportsButton();
     }
   },
 

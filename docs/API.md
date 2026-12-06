@@ -514,6 +514,11 @@ use `{"t":"platform_call","call":record}`. `{"status":"..."}` carries visible
 operational notices; it is not model reasoning. Methods are versioned built-in
 prompts, with no external Skill loading or execution fallback.
 
+`agent.event: "ui_intent"` carries a `ui_intent` envelope with
+`protocol: "prism.ui_intent.v1"`, `action_id`, `label`, `view`, `params` and
+optional `focus_id`. Scan intents are available as soon as the job starts.
+`research_finalized` includes the boolean `report_worthy` recommendation.
+
 ### Platform capabilities and call history
 
 These read endpoints require the normal authenticated session and return
@@ -569,6 +574,14 @@ Body: `{"conv_id": "..."}`
 - 200: `{"ok": true|false}` (false if no process was running).
 
 ## Reports
+
+### `POST /api/reports/archive-message`
+
+Archive an owned, completed Native Agent answer. Send `{"run_id":"…"}`
+with the session cookie and `X-Requested-With: XMLHttpRequest`. A successful
+request returns `{"ok":true,"report":{…}}`. Repeating the request returns the
+same snapshot. Conversation reads expose the snapshot ID as `archived_report_id`
+on the assistant payload while the report exists in the library.
 
 ### `GET /api/convs/{cid}/reports`
 

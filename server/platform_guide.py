@@ -25,6 +25,7 @@ TOPIC_IDS = (
     "market_kline",
     "screener_indicators",
     "copilot_privacy",
+    "copilot_actions",
 )
 
 CHAPTERS: dict[str, dict[str, Any]] = {
@@ -297,17 +298,48 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "4. 私人底牌、0-Token 盯盘与隐私物理隔离：点击 Agent 顶栏『底牌』可设置仓位成数与 0-Token 价格/关键词盯盘规则（后台每 45 秒免费行情轮询，零模型消耗）；点击『画像』可套用五大成熟投资流派模板。所有用户私有数据严格按账号物理隔离，Agent 绝不跨账号读取或将私人持仓拼入外部搜索词。",
         ],
     },
+    "copilot_actions": {
+        "topic": "copilot_actions",
+        "title": "拟人化共驾与工作台自动操作清单",
+        "entry_path": "/prism",
+        "keywords": ["工作台联动", "跟随操作", "共驾", "workbench_action", "ui_intent"],
+        "summary": "随行 Agent 可以根据用户指令执行工作台操作，并向浏览器发送现场跳转和任务进度。",
+        "sections": [
+            "使用 workbench_action(action_id, params) 执行动作。可用动作及其当前参数见 available_actions。",
+            "多步操作示例：indicator.create 创建指标，screener.scan 使用返回的 indicator_id 扫描，"
+            "market.focus_ticker 使用命中证券代码与指标 ID 打开 K 线。",
+            "候选池扫描可传入明确的六位证券代码。后台扫描仍在运行时，可用返回的 job_id 调用 scan_status。",
+            "桌面可暂停联动，移动端可按聊天里的操作回执打开现场。账号功能权限与工作台一致。",
+        ],
+    },
 }
 
 
 def lookup_platform_guide(topic: str = "", query: str = "") -> dict[str, Any]:
-    """Return matching platform guide chapters in a compact (<3.5KB) payload for the Agent."""
+    """Return matching chapters and project current action schemas into the manual."""
+    from .workbench_actions import WORKBENCH_ACTIONS
+
     clean_topic = str(topic or "").strip().lower()
     clean_query = str(query or "").strip().lower()
+
+    actions_by_topic: dict[str, list] = {key: [] for key in TOPIC_IDS}
+    all_actions = []
+    queried_actions = []
+    for spec in WORKBENCH_ACTIONS.values():
+        action = spec.describe()
+        all_actions.append(action)
+        if spec.topic in actions_by_topic and spec.topic != "copilot_actions":
+            actions_by_topic[spec.topic].append(action)
+        if clean_query and (spec.action_id.lower() in clean_query or spec.label.lower() in clean_query):
+            queried_actions.append(spec)
+    actions_by_topic["copilot_actions"] = all_actions
 
     matched_keys: list[str] = []
     if clean_topic and clean_topic != "all" and clean_topic in CHAPTERS:
         matched_keys.append(clean_topic)
+    for spec in queried_actions:
+        if spec.topic in CHAPTERS and spec.topic not in matched_keys:
+            matched_keys.append(spec.topic)
 
     if clean_query:
         tokens = [t for t in re.split(r"[\s,，。？?！!、/·]+", clean_query) if t]
@@ -329,38 +361,37 @@ def lookup_platform_guide(topic: str = "", query: str = "") -> dict[str, Any]:
             if k not in matched_keys:
                 matched_keys.append(k)
 
+    def chapter(key: str, *, catalog: bool = False) -> dict:
+        entry = CHAPTERS[key]
+        return {
+            "topic": key,
+            "title": entry["title"],
+            "entry_path": entry["entry_path"],
+            "summary": entry["summary"],
+            "available_actions": actions_by_topic[key],
+            **({} if catalog else {"details": entry["sections"]}),
+        }
+
     if clean_topic == "all":
         return {
             "version": APP_VERSION,
             "mode": "catalog_summary",
-            "chapters": [
-                {
-                    "topic": k,
-                    "title": CHAPTERS[k]["title"],
-                    "entry_path": CHAPTERS[k]["entry_path"],
-                    "summary": CHAPTERS[k]["summary"],
-                }
-                for k in TOPIC_IDS
-            ],
-            "usage_hint": "如需某一模块的操作细节，请传入具体 topic（如 market_kline / futures_global / radar_intel）再次查询。",
+            "chapters": [chapter(key, catalog=True) for key in TOPIC_IDS],
+            "available_actions": all_actions,
+            "usage_hint": "查询具体 topic 获取操作细节。查询 copilot_actions 获取完整动作手册和组合示例。",
         }
 
-    if not matched_keys:
-        matched_keys = ["overview"]
-
-    selected = [CHAPTERS[k] for k in matched_keys[:3]]
+    selected = matched_keys[:3] or ["overview"]
     return {
         "version": APP_VERSION,
-        "matched_topics": [c["topic"] for c in selected],
-        "chapters": [
-            {
-                "topic": c["topic"],
-                "title": c["title"],
-                "entry_path": c["entry_path"],
-                "summary": c["summary"],
-                "details": c["sections"],
-            }
-            for c in selected
-        ],
+        "matched_topics": selected,
+        "chapters": [chapter(key) for key in selected],
         "available_topics": list(TOPIC_IDS),
+        **(
+            {"available_actions": all_actions}
+            if "copilot_actions" in selected
+            else {"available_actions": [spec.describe() for spec in queried_actions]}
+            if queried_actions
+            else {}
+        ),
     }

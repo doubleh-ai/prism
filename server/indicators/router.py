@@ -9,7 +9,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from ..auth import require_auth
+from ..auth import require_active_account, require_auth
 from ..billing_ops import has_user_feature, require_user_feature
 from ..config import RATE_EXPLAIN_PER_MIN
 from ..database import check_rate_limit, get_db
@@ -66,6 +66,7 @@ def _default_visual(kind="signal", color=None):
 
 
 INDICATOR_SEED_VERSION = 2
+MAX_INDICATORS_PER_USER = 100
 
 
 BUILTIN = [
@@ -550,6 +551,13 @@ def _load_owned(ind_id, username):
     return _row_to_dict(row)
 
 
+def load_owned_indicators(username: str, ids: list[str]) -> list[dict]:
+    """Resolve account-owned IDs after seeding the same library shown in the workbench."""
+    with get_db() as db:
+        _ensure_builtin_library(db, username)
+    return [_load_owned(indicator_id, username) for indicator_id in ids]
+
+
 _PERIOD_MAP = {
     "daily": "1d",
     "weekly": "1w",
@@ -647,9 +655,10 @@ async def _build_df(
             fallback_limits.append(n)
 
     kls = []
+    stale = False
     for fetch_limit in fallback_limits:
         try:
-            kls, _ = await chain.get_kline(
+            kls, stale = await chain.get_kline(
                 ticker,
                 period=period,
                 limit=fetch_limit,
@@ -682,6 +691,11 @@ async def _build_df(
     df = _df_from_kline_rows(rows, limit=max(fallback_limits))
     if df is None:
         return None, {}
+    from ..market.models import describe_kline
+
+    last_timestamp = int(df["t"].iloc[-1])
+    last_bar = next(bar for bar in reversed(kls) if bar.timestamp == last_timestamp)
+    df.attrs["price_observation"] = describe_kline([last_bar], stale=stale)
 
     fund = await _fund_for_ticker(chain, ticker) if include_fundamentals else {}
     if include_quote_meta:
@@ -799,11 +813,13 @@ def create_owned_indicator(u: str, req: IndicatorCreate) -> dict:
     iid = uuid.uuid4().hex[:16]
     now = int(time.time())
     with get_db() as db:
-        db.execute(
+        inserted = db.execute(
             """
             INSERT INTO indicators(
                 id,username,name,description,dsl_json,params_json,plan_json,visual_json,source,kind,created_at,updated_at
-            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            ) SELECT ?,?,?,?,?,?,?,?,?,?,?,?
+            WHERE EXISTS (SELECT 1 FROM users WHERE username=? AND disabled_at IS NULL)
+                AND (SELECT COUNT(*) FROM indicators WHERE username=?) < ?
             """,
             [
                 iid,
@@ -818,8 +834,14 @@ def create_owned_indicator(u: str, req: IndicatorCreate) -> dict:
                 req.kind,
                 now,
                 now,
+                u,
+                u,
+                MAX_INDICATORS_PER_USER,
             ],
         )
+        if not inserted.rowcount:
+            require_active_account(db, u)
+            raise HTTPException(409, f"已达到每个账号 {MAX_INDICATORS_PER_USER} 个指标的上限")
     return {"id": iid, "ok": True}
 
 
@@ -913,7 +935,10 @@ async def start_indicator_scan_job(ind_id: str, req: ScanRequest, request: Reque
     u = require_auth(request)
     require_user_feature(u, "quant_screener")
     ind = _load_owned(ind_id, u)
+    config = req.model_dump()
     if req.scope == "watchlist" and not req.tickers:
+        config.update(scanner.watchlist_pool(u))
+    if req.scope == "watchlist" and not config["tickers"]:
         raise HTTPException(400, "自选股票池为空")
     markets = {x.upper() for x in req.markets}
     boards = {x.lower() for x in req.boards}
@@ -930,9 +955,7 @@ async def start_indicator_scan_job(ind_id: str, req: ScanRequest, request: Reque
             status_code=409,
             content={"error": "已有选股任务运行中", "job": active},
         )
-    config = req.model_dump()
-    job = scanner.create_job(u, ind, config)
-    scanner.start_job(job, ind, _build_df)
+    job = scanner.start_scan(u, [ind], config, _build_df)
     return JSONResponse(status_code=202, content={"job": job})
 
 
@@ -1051,14 +1074,16 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
     u = require_auth(request)
     require_user_feature(u, "quant_screener")
     ind = _load_owned(ind_id, u)
-    if req.scope == "market":
+    if req.scope == "market" and not req.tickers:
         return JSONResponse(
             {"error": "全市场扫描请使用后台 scan-jobs 接口"},
             status_code=409,
         )
     if ind["kind"] != "signal":
         return JSONResponse({"error": "只能扫描 signal 类指标"}, status_code=400)
-    tickers = [t for t in req.tickers if t][:100]
+    tickers = req.tickers or scanner.watchlist_pool(u)["tickers"]
+    if req.scope == "watchlist":
+        tickers = tickers[:100]
     pvals = _param_values(ind.get("params"), req.params)
     extra_dsl = scanner._build_extra_filter_dsl(req.model_dump())
     eff_dsl = {"and": [ind["dsl"], extra_dsl]} if extra_dsl is not None else ind["dsl"]

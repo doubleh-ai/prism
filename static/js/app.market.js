@@ -578,12 +578,13 @@ Object.assign(App, {
     }
     this._renderWatchlist();
     this._renderQuoteCard(ticker, name);
-    this._renderKline(ticker, this._currentPeriod);
+    var klineLoad = this._renderKline(ticker, this._currentPeriod);
     this._renderFundamentals(ticker);
     if (this._renderStockIndustryAnchor) this._renderStockIndustryAnchor(ticker);
     if (this._klineCompare && this._refreshKlineCompareSeries) this._refreshKlineCompareSeries();
     if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
     this._closeMobileSidebar();
+    return klineLoad;
   },
   _invalidateKline: function() {
     this._lastKline = null;

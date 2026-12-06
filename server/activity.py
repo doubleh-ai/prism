@@ -223,6 +223,8 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
             return ActivityEventSpec("report", "save_analysis_report", "analysis", analysis_id)
         return ActivityEventSpec("analysis", "open", "analysis", analysis_id)
 
+    if path == "/api/reports/archive-message" and method == "POST":
+        return ActivityEventSpec("report", "archive_message")
     if path == "/api/reports/library":
         return ActivityEventSpec("report", "create" if method == "POST" else "list_library")
     if path.startswith("/api/reports/library/"):

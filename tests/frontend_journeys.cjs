@@ -55,7 +55,7 @@ async function scanSelectionAndReconnect() {
   const {app,doc,timers}=env(),queue=delayed(app);app._loadRecentScans=()=>{};
   const a=app._openScanJob('A'),b=app._openScanJob('B');queue[1].resolve(response({job:{id:'B',status:'running',matches:[]}}));await b;queue[0].resolve(response({job:{id:'A',status:'completed',matches:[]}}));await a;assert.equal(app._scanJobId,'B');
   app.api=async()=>{throw Error('offline');};await app._pollScanJob();assert.match(doc.getElementById('marketScanState').textContent,/连接中断/);assert(timers.size>0);assert.equal(doc.getElementById('marketScanStart').disabled,true);
-  let read;app.api=async url=>{read=url;return response({job:{id:'B',status:'partial',evaluated:2,failed:3,matches:[]}});};const scheduled=[...timers.values()].at(-1);await scheduled.fn();await tick();assert(read.endsWith('/B'));assert.match(doc.getElementById('marketScanState').textContent,/部分完成/);assert.match(doc.getElementById('marketScanResults').innerHTML,/覆盖不完整/);
+  let read;app.api=async url=>{read=url;return response({job:{id:'B',status:'partial',evaluated:2,failed:3,matches:[],config:{scope:'custom',candidate_label:'机器人候选池'}}});};const scheduled=[...timers.values()].at(-1);await scheduled.fn();await tick();assert(read.endsWith('/B'));assert.match(doc.getElementById('marketScanState').textContent,/部分完成/);assert.match(doc.getElementById('marketScanStatus').textContent,/机器人候选池/);assert.match(doc.getElementById('marketScanResults').innerHTML,/覆盖不完整/);
 }
 async function capabilitySnapshotDoesNotReexecute() {
   const {app,doc}=env(),urls=[];app._platformCalls.C={call_id:'C',label:'指标计算',status:'completed',target:{view:'indicators',ticker:'600519',id:'i'}};
@@ -103,7 +103,7 @@ async function configuredModelSelection() {
 }
 async function restoredConversationShowsItsResearchMethod() {
   const {app,doc}=env();app.skills=[{id:'prism-research',name:'综合研究'},{id:'futures-research',name:'期货研究'}];
-  app._refreshReportsButton=()=>{};app.loadConvs=()=>{};app._loadConversationCalls=()=>{};app._restoreNativeStream=()=>{};
+  app.loadConvs=()=>{};app._loadConversationCalls=()=>{};app._restoreNativeStream=()=>{};
   app.api=async()=>response({id:'saved-futures',skill:'futures-research',messages:[{role:'user',content:'研究铜'}]});
   app.renderSkillsBar();assert.match(doc.getElementById('composerChips').innerHTML,/综合研究/);
   await app.openConv('saved-futures');
@@ -516,4 +516,147 @@ async function switchedConversationCoalescesFragmentedTableChunks() {
   assert(!html.includes('<p>|'), 'table pipes must never shatter into standalone <p>| paragraphs');
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+async function smartReportArchiveFromChat() {
+  const {app, ctx, doc} = env();
+  const cache = new Map();
+  ctx.localStorage.getItem = key => cache.get(key) || null;
+  ctx.localStorage.setItem = (key, value) => cache.set(key, value);
+  app.convId = 'archive-conv';
+  const savedMessage = (runId, extra) => ({role:'assistant', content:JSON.stringify({
+    text:'研究正文', native_agent:{run_id:runId, status:'completed'}, report_status:'completed', ...extra,
+  })});
+  const buttonFor = index => ({closest: () => ({dataset:{messageIndex:String(index)}})});
+  const markup = () => doc.getElementById('msgList').innerHTML;
+
+  app.msgs = [savedMessage('ordinary', {report_status:'partial'})];
+  app.renderAll();
+  assert.match(markup(), /收藏研报/);
+  assert.doesNotMatch(markup(), /建议留档/);
+  let exportBlob;
+  const download = {click() { this.clicked = true; }};
+  ctx.Blob = Blob;
+  ctx.URL = class extends URL { static createObjectURL(blob) { exportBlob = blob; return 'blob:report'; } };
+  doc.createElement = tag => tag === 'a' ? download : element();
+  app._exportMsg(buttonFor(0));
+  assert.equal(download.download, 'prism-report.html');
+  assert.equal(download.clicked, true);
+  assert.match(await exportBlob.text(), /研究正文/);
+
+  app.msgs = [{role:'assistant',content:'研究正文'}];
+  const stream = {msgIdx:0, convId:app.convId, msgs:app.msgs, full:'研究正文'};
+  const finalized = {
+    agent:{engine:'prism-native', run_id:'live-deep', seq:1, status:'running', event:'research_finalized'},
+    report_status:'completed', report_worthy:true,
+  };
+  assert(app._acceptNativeFrame(stream,finalized));
+  app._applyNativeFrame(stream,finalized);
+  const finished = {agent:{...finalized.agent, seq:2, status:'completed', event:'run_finished'}};
+  assert(app._acceptNativeFrame(stream,finished));
+  app._applyNativeFrame(stream,finished);
+  app.renderAll();
+  assert.match(markup(), /建议留档/);
+
+  app.msgs = [savedMessage('deep', {report_worthy:true})];
+  app.renderAll();
+  assert.match(markup(), /本篇包含完整实证数据与推演逻辑/);
+  app._dismissArchivePrompt(buttonFor(0));
+  app.msgs = [savedMessage('deep', {report_worthy:true})];
+  app.renderAll();
+  assert.doesNotMatch(markup(), /建议留档/);
+  assert.match(markup(), /收藏研报/);
+
+  app.msgs = [savedMessage('second-deep', {report_worthy:true})];
+  app.renderAll();
+  const requests = delayed(app);
+  const archiving = app._archiveMessage(buttonFor(0));
+  await app._archiveMessage(buttonFor(0));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/reports/archive-message');
+  assert.equal(requests[0].options.method, 'POST');
+  assert.deepEqual(JSON.parse(requests[0].options.body), {run_id:'second-deep'});
+  requests[0].resolve(response({ok:true, report:{id:'saved-1'}}));
+  await archiving;
+  app.renderAll();
+  assert.match(markup(), /✓ 已归档/);
+  assert.match(markup(), /✓ 已存入研报库/);
+  assert.match(markup(), /前往查看 ↗/);
+
+  const opened = [];
+  app.switchMode = mode => opened.push(mode);
+  app._setResearchLibraryTab = tab => opened.push(tab);
+  app._openSavedReport = id => opened.push(id);
+  await app._viewArchivedMessage(buttonFor(0));
+  assert.deepEqual(opened, ['reports','reports','saved-1']);
+  app.msgs = [savedMessage('second-deep', {report_worthy:true, archived_report_id:'saved-1'})];
+  app.renderAll();
+  assert.match(markup(), /✓ 已归档/);
+  assert.doesNotMatch(markup(), /建议留档/);
+  assert(!/id="reports(?:Btn|Modal)"/.test(template));
+}
+
+async function followWorkbenchIntentsWithManualAndMobileControls() {
+  const {app, ctx, doc, timers, listeners} = env();
+  const events = [];
+  let now = 10000;
+  ctx.Date = class extends Date { static now() { return now; } };
+  ctx.sessionStorage.setItem = (key, value) => events.push([key, value]);
+  const actionBus = ctx.PrismActionBus;
+  const banner = doc.getElementById('copilotFollowBar');
+  const status = banner.querySelector('[data-follow-status]');
+  const intent = (view, label, params) => ({protocol:'prism.ui_intent.v1', action_id:'test.action', view, label, params});
+  const indicator = intent('indicators', '指标已创建', {indicator_id:'volume-breakout'});
+  app._showMarketWorkspace = tab => { app._marketWorkspaceTab = tab; events.push(['show',tab]); };
+  app._loadIndicators = async () => events.push(['indicators']);
+  app._openIndicatorEditor = id => events.push(['editor',id]);
+  app._openScanJob = async (id, label) => events.push(['scan',id,label]);
+  app._syncScannerIndicators = id => events.push(['sync',id]);
+  const target = {closest: selector => selector.startsWith('.main') ? target : null};
+  listeners.pointerdown.forEach(listener => listener({target}));
+  actionBus.handleIntent(indicator);
+  assert.deepEqual(events, []);
+  assert.match(status.textContent, /等待跟随/);
+  now += 2500;
+  [...timers.values()].find(timer => timer.delay === 2500).fn();
+  await tick();
+  assert.deepEqual(events, [['show','library'], ['indicators'], ['editor','volume-breakout']]);
+  assert(doc.getElementById('indicatorPreview').classList.contains('agent-focus-pulse'));
+
+  banner.querySelector('[data-follow-toggle]').onclick();
+  assert.equal(actionBus.followEnabled, false);
+  const scan = intent('screener', '候选池正在扫描', {job_id:'job-a', indicator_ids:['volume-breakout'], candidate_label:'机器人候选'});
+  actionBus.handleIntent(scan);
+  assert.match(status.textContent, /跟随已暂停/);
+  assert.deepEqual(events.at(-1), ['prism_copilot_follow','0']);
+  banner.querySelector('[data-follow-jump]').onclick();
+  await tick();
+  assert.deepEqual(events.slice(-4), [['show','screener'], ['scan','job-a','机器人候选'], ['indicators'], ['sync','volume-breakout']]);
+
+  app._isCompactViewport = () => true;
+  app.closeCopilot = () => events.push(['close-copilot']);
+  app._selectStock = async ticker => {
+    app._mode = 'market'; app._marketWorkspaceTab = 'quote'; app._currentTicker = ticker;
+    events.push(['ticker', ticker, app._currentPeriod]);
+  };
+  app._applyIndicator = async id => events.push(['overlay',id]);
+  app.convId = 'conv-a';
+  app.msgs = [{role:'assistant', content:''}];
+  const stream = {msgIdx:0, convId:app.convId, msgs:app.msgs};
+  const frame = {
+    agent:{engine:'prism-native', run_id:'run-a', seq:1, status:'running', event:'ui_intent'},
+    ui:{ui_intent:intent('market', '<img src=x onerror=evil()>', {ticker:'600519', period:'1w', indicator_id:'volume-breakout'})},
+  };
+  assert(app._acceptNativeFrame(stream,frame));
+  app._applyNativeFrame(stream,frame);
+  assert(!app._acceptNativeFrame(stream,frame), 'replayed sequence must not dispatch twice');
+  app.renderAll();
+  const receipt = doc.getElementById('msgList').innerHTML;
+  assert.match(receipt, /收起对话查看现场/);
+  assert.match(receipt, /&lt;img/);
+  assert.doesNotMatch(receipt, /<img src=x/);
+  assert(!events.some(item => item[0] === 'ticker'));
+  const button = {dataset:{actionReceipt:'0'},closest:() => ({dataset:{messageIndex:'0'}})};
+  await actionBus.openReceipt(button);
+  assert.deepEqual(events.slice(-4), [['close-copilot'], ['ticker','600519','1w'], ['indicators'], ['overlay','volume-breakout']]);
+}
+
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,copilotHistoryClosesAndSyncsTrigger,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

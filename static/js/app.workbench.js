@@ -275,10 +275,11 @@
     if (this._marketWorkspaceTab === 'screener' && tab !== 'screener') {
       clearTimeout(this._scanPollTimer); this._scanSelectionSeq = (this._scanSelectionSeq || 0) + 1;
     }
-    originalMarketWorkspace.call(this, tab);
+    var load = originalMarketWorkspace.call(this, tab);
     if (tab === 'screener' && this._scanJobId) this._scheduleScanPoll(100);
     this._syncWorkbenchHeading();
     var wbDlg = document.getElementById('workbenchDialog');
     if (this._workbenchHistoryLoading || (wbDlg && wbDlg.open)) this._loadWorkbenchHistory();
+    return load;
   };
 })();

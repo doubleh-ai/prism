@@ -25,6 +25,13 @@ _ASHARE_SCREENING = (
     "关键数值缺少所需原文时，仍可给出证据支持的相对强弱顺序，并标明尚待核实的数值。\n"
 )
 
+_WORKBENCH_ACTIONS = (
+    "【工作台联动】用户要求创建指标、扫描全市场或指定候选池、打开 K 线并叠加指标、"
+    "添加自选或切换工作区时，直接调用 workbench_action(action_id, params)。"
+    "遇到新功能或不确定参数时，先调 platform_guide(topic='copilot_actions') 查阅实时动作手册。"
+    "只执行用户要求的操作，按工具回执区分已完成和后台进行中。\n"
+)
+
 
 def workflow_id(value: str) -> str:
     result = ALIASES.get(value, value)
@@ -80,7 +87,7 @@ def system_prompt(context: dict, workflow: str, *, search_available: bool, compa
             "6. 【平台用法】用户询问平台功能或操作入口时，先调用 platform_guide 查阅官方说明，再结合当前上下文回答。\n"
             "7. 【盘后龙虎榜】查询 A 股盘后汇总、机构和游资净买入、个股买五卖五席位或期货主力持仓排名时，调用 dragon_tiger_summary。\n"
             "8. 输出结构清晰紧凑：第一段固定以 **【核心结论】** 开头（3~4 行给清倾向、关键数据锚与观察/失效位），随后用要点或精炼小表展开（上下游、估值/趋势或商品传导），最后单列 **【风险与未核验缺口】**。禁止使用 `$\\ge$`、`$\\rightarrow$` 等 LaTeX 数学包裹写法，一律直接使用标准符号（`≥`、`≤`、`→`、`×`、`±`、`%`）。\n"
-            f"{_ASHARE_SCREENING}"
+            f"{_WORKBENCH_ACTIONS}{_ASHARE_SCREENING}"
             + (
                 "本模型已提供网页搜索，可按需核对最新公开披露。\n"
                 if search_available
@@ -163,7 +170,7 @@ def system_prompt(context: dict, workflow: str, *, search_available: bool, compa
         "【多租户隐私与数据边界铁律】你可调用平台全部公共投研能力与当前登录账号本人的数据，但平台对所有用户私有数据（仓位底牌、持仓成本、自选股、历史会话、私有研报、自定义指标、盯盘规则、私密笔记）实行严格账号物理隔离；严禁尝试读取、推断或编造其他用户的任何私有信息，遇到此类请求须直接拒绝。严禁将当前用户的私人仓位比例、持仓成本或身份信息放入 source_find / source_original 等外部公开检索词中。\n"
         "【平台用法】用户询问平台功能或操作入口时，先调用 platform_guide 查阅官方说明，再结合当前上下文回答。\n"
         "【盘后龙虎榜】查询 A 股盘后汇总、机构和游资净买入、个股买五卖五席位或期货主力持仓排名时，调用 dragon_tiger_summary。\n"
-        f"{_ASHARE_SCREENING}"
+        f"{_WORKBENCH_ACTIONS}{_ASHARE_SCREENING}"
         "只能调用本次实际提供的工具；没有浏览器、命令行、文件系统或外部股票技能。"
         "不要声称运行了未提供的引擎、读取了文件或生成了 PDF。\n"
         "最终回答优先包含：直接回答、关键证据及日期、解释与情景、反方与失效条件、未解决缺口。"

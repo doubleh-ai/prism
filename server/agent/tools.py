@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import time
+from collections.abc import Callable
 from datetime import date
 from urllib.parse import urlsplit
 
@@ -69,6 +70,7 @@ _CUSTOM = {
     "market_thermometer": ("读取A股指数均线量能与期货风向标", "platform_data"),
     "etf_opportunity_pool": ("读取场内核心ETF池与期股映射信号", "platform_data"),
     "platform_guide": ("查阅Prism平台功能指南", "platform_data"),
+    "workbench_action": ("执行工作台操作", "platform_data"),
     "portfolio_risk": ("核对我的持仓风险", "portfolio_snapshot"),
     "futures_intelligence": ("读取期货V2分位与产业利润", "platform_data"),
     "dragon_tiger_summary": ("读取盘后龙虎榜与主力席位", "platform_data"),
@@ -83,6 +85,7 @@ _CUSTOM = {
     "source_original": ("获取巨潮公告原文", "external_web"),
 }
 _CUSTOM_META = {
+    "workbench_action": ("market", False),
     "futures_intelligence": ("futures", True),
     "dragon_tiger_summary": ("lhb", True),
     "circle_intel_submit": ("intel", False),
@@ -93,6 +96,8 @@ _ERRORS = {
     "risk_permission_required": "请先在持仓与风险检查中允许公开行情对价及新研究风险摘要，再新建研究；本次未查询行情",
     "risk_snapshot_changed": "持仓、授权或研究状态已变化，请核对后新建研究；本次结果未返回",
     "unknown_tool": "该工具不可用",
+    "unknown_action": "该工作台动作不存在，请查阅平台动作手册",
+    "forbidden": "当前账号未开通这项工作台功能",
     "invalid_arguments": "工具参数无效",
     "unavailable_context": "当前研究授权不可用",
     "not_found": "记录不存在或不可访问",
@@ -150,12 +155,19 @@ def _pydantic_details(error):
     collect = getattr(error, "errors", None)
     if not callable(collect):
         return []
+    return _field_errors(collect())
+
+
+def _field_errors(errors, *, prefix=""):
     details = []
-    for item in collect():
+    for item in errors:
         if not isinstance(item, dict):
             continue
         location = item.get("loc") or ()
-        path = ".".join(str(part) for part in location if type(part) in {str, int})
+        parts = [str(part) for part in location if type(part) in {str, int}]
+        if prefix:
+            parts.insert(0, prefix)
+        path = ".".join(parts)
         kind = item.get("type")
         if path and type(kind) is str:
             details.append({"loc": path, "type": kind})
@@ -180,6 +192,7 @@ def _platform():
 
 def _custom_definitions():
     from ..platform_guide import TOPIC_IDS
+    from ..workbench_actions import WORKBENCH_ACTIONS
     from .discovery import SCHEMA
 
     return [
@@ -200,7 +213,7 @@ def _custom_definitions():
                     "topic": {
                         "type": "string",
                         "enum": ["all", *TOPIC_IDS],
-                        "description": "可选主题包括总览、盘后龙虎榜、期货研究、风向雷达与圈内情报、行情与 K 线、选股与指标实验室、Agent 与隐私。all 返回主题目录。",
+                        "description": "all 返回主题目录。copilot_actions 返回可执行动作及参数示例。",
                     },
                     "query": {
                         "type": "string",
@@ -209,6 +222,30 @@ def _custom_definitions():
                     },
                 },
                 "additionalProperties": False,
+            },
+        },
+        {
+            "name": "workbench_action",
+            "description": "按用户请求执行工作台动作，并向客户端发送联动操作回执。",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "action_id": {
+                        "type": "string",
+                        "description": (
+                            "已注册动作："
+                            + "、".join(WORKBENCH_ACTIONS)
+                            + "。不确定某模块最新动作或参数结构时，可先调 "
+                            "platform_guide(topic='copilot_actions') 查阅实时动作手册。"
+                        ),
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": "按平台动作手册中该动作对应的 params_schema 填写。",
+                    },
+                },
+                "additionalProperties": False,
+                "required": ["action_id", "params"],
             },
         },
         {
@@ -649,6 +686,7 @@ class NativeTools:
         evidence: EvidenceTracker,
         *,
         allowed_source_hosts: tuple[str, ...] = (),
+        emit_intent: Callable[[dict], None] | None = None,
     ):
         if (
             type(context) is not dict
@@ -672,6 +710,7 @@ class NativeTools:
         self.context = dict(context)
         self.lease, self.evidence = lease, evidence
         self.allowed_source_hosts = tuple(h.lower() for h in allowed_source_hosts)
+        self.emit_intent = emit_intent
         self._cache = {}
         self._source_dates = {}
         self._risk_result = None
@@ -737,13 +776,22 @@ class NativeTools:
         elif name == "platform_guide":
             from ..platform_guide import TOPIC_IDS
 
+            topic = arguments.get("topic", "")
             if (
                 not set(arguments) <= {"topic", "query"}
-                or ("topic" in arguments and arguments["topic"] not in {"", "all", *TOPIC_IDS})
+                or type(topic) is not str
+                or topic not in {"", "all", *TOPIC_IDS}
                 or (
                     "query" in arguments
                     and (type(arguments["query"]) is not str or len(arguments["query"]) > 120)
                 )
+            ):
+                raise NativeToolError("invalid_arguments")
+        elif name == "workbench_action":
+            if (
+                set(arguments) != {"action_id", "params"}
+                or type(arguments["action_id"]) is not str
+                or type(arguments["params"]) is not dict
             ):
                 raise NativeToolError("invalid_arguments")
         elif name in ("portfolio_risk", "market_thermometer", "etf_opportunity_pool"):
@@ -909,8 +957,9 @@ class NativeTools:
             return {"truncated": True, "notice": "结果过大，完整资料请查看平台记录。"}
         return value
 
-    def _final(self, value):
-        value = _platform().safe_result(value)
+    def _final(self, value, name):
+        # Manual chapters carry JSON Schema, including nested choices and arrays.
+        value = _platform().safe_result(value, depth_limit=16 if name == "platform_guide" else 8)
         if len(_encoded(value)) > MAX_OUTPUT_BYTES:
             value["data"] = {"truncated": True, "notice": "结果过大，完整资料请查看平台记录。"}
             value["refs"] = []
@@ -942,6 +991,7 @@ class NativeTools:
             }
         summary_map = {
             "platform_guide": "已查阅平台官方功能指南",
+            "workbench_action": "已执行工作台操作",
             "dragon_tiger_summary": "已读取交易所盘后龙虎榜与主力席位公开披露",
             "portfolio_risk": "已返回风险估算摘要，缺项仍保留；不是实际账户认证",
             "source_original": "已取得公告原文并按页登记，内容仍待语义核验",
@@ -1364,10 +1414,25 @@ class NativeTools:
             )
             return {
                 "ok": True,
-                "data": self._safe(guide),
+                "data": guide,
                 "refs": [],
                 "source_kind": "platform_data",
             }
+        if name == "workbench_action":
+            from ..workbench_actions import WorkbenchActionError, execute_workbench_action
+
+            try:
+                data = await execute_workbench_action(
+                    self.context, arguments["action_id"], arguments["params"], emit_intent=self.emit_intent
+                )
+            except WorkbenchActionError as error:
+                details = _field_errors(error.details, prefix="params")
+                raise NativeToolError(
+                    error.code,
+                    details=details,
+                    kind="pydantic" if details else "other",
+                ) from None
+            return await self._custom_market_output(name, arguments, call_id, data)
         if name == "portfolio_risk":
             from ..portfolio_valuation import agent_inputs, reprice
 
@@ -1688,6 +1753,6 @@ class NativeTools:
                     name, call_id, started, ok=result.get("ok") is True, arguments=arguments
                 )
                 self._persist_custom_call(result["call"], fingerprint)
-            result = self._final(result)
+            result = self._final(result, name)
             self._cache[call_id] = (fingerprint, copy.deepcopy(result))
             return result

@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '225',
+  _clientAssetVersion: '227',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -543,7 +543,6 @@ var App = {
     if (this.openCopilot && !skipWelcome) this.openCopilot('docked', true);
     if (!skipWelcome) this.showWelcome();
     await this.loadConvs();
-    this._refreshReportsButton();
     this._closeMobileSidebar();
     return requestId === this._convRequestId;
   },
@@ -559,7 +558,6 @@ var App = {
       this.msgs = s.msgs; this.skill = s.skill || 'prism-research';
       this.renderAll(); this.loadConvs();
       this._reattachStream();
-      this._refreshReportsButton();
       this._closeMobileSidebar();
       return;
     }
@@ -598,13 +596,10 @@ var App = {
     if (cached) this.renderAll(); // re-render with fresh data
     else this.renderAll();
     this.loadConvs();
-    this._refreshReportsButton();
     this._closeMobileSidebar();
     if (this._restoreNativeStream) this._restoreNativeStream(id);
   },
 
-  /* Show/hide the reports button in the input zone based on what reports
-     are available for the current conversation. */
   delConv: async function(id) {
     if (!confirm('将对话移到回收站？')) return;
     try {
@@ -697,6 +692,7 @@ var App = {
 };
 
 /* ═══ Event Bindings ═══ */
+window.__PRISM_ASSET_V__ = App._clientAssetVersion;
 document.addEventListener('DOMContentLoaded', function() { App.init(); });
 document.getElementById('msgList').addEventListener('scroll', function() { App._updateTOC(); });
 window.addEventListener('resize', function() { App._buildTOC(); });
