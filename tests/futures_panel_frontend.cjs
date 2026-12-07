@@ -483,25 +483,20 @@ async function datedComparisonStaysBoundToTheVisibleSelection() {
   assert.doesNotMatch(h.context.PrismHub.futuresObservationContext('CU'), /双日比较/);
 }
 
-async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = false) {
+function futuresCopilotHarness({ innerWidth = 1440, session, persisted = new Map(), fetch }) {
   const nodes = new Map();
-  const requests = [];
+  const resizeListeners = [];
   const framesToPaint = [];
-  let finishMe;
-  let finishConversation;
-  let finishReplay;
-  let cancelledRun;
-  const frames = (data) => new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n');
-  const session = new Map([['prism_copilot_state', 'docked'], ['prism_active_conv:synthetic-A', 'shared-conv']]);
-  const persisted = new Map([['prism-copilot-mode', 'deep'], ['prism-copilot-width', '530']]);
-  const template = fs.readFileSync('templates/futures.html', 'utf8');
-  assert.match(template, /id="futuresCopilotModTag">已联动：期货/);
-  assert.match(template, /id="futuresCopilotLauncherSubHint"/);
-  assert.match(template, /class="agent-entry-invoke">立即唤起 <kbd aria-hidden="true">⌘K<\/kbd>/);
+  const timers = new Map();
+  const stateWrites = [];
+  let nextTimer = 0;
   const location = { assign(path) { this.destination = path; } };
   const storage = (map) => ({
     getItem(key) { return map.get(key) ?? null; },
-    setItem(key, value) { map.set(key, value); },
+    setItem(key, value) {
+      map.set(key, value);
+      if (map === session && key === 'prism_copilot_state') stateWrites.push(value);
+    },
     removeItem(key) { map.delete(key); },
   });
   function makeElement(tag) {
@@ -525,32 +520,14 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
     if (!nodes.has(id)) nodes.set(id, makeElement());
     return nodes.get(id);
   }
-  const messages = byId('futuresCopilotMsgs');
-  const shell = byId('futuresCopilotShell');
-  const launcher = byId('futuresCopilotLauncher');
-  const templateShell = template.match(/<aside[^>]*id="futuresCopilotShell"[^>]*>([\s\S]*?)<\/aside>/);
-  assert.ok(templateShell);
-  const card = makeElement('section');
-  const dialog = byId('copilotSettingsDialog');
-  const personaStatus = makeElement('small');
-  dialog.querySelector = (selector) => selector === '[data-agent-status="persona"]' ? personaStatus : null;
-  const speedButtons = ['compact', 'deep'].map((mode) => {
-    const button = makeElement('button');
-    button.setAttribute('data-fcp-speed', mode);
-    return button;
-  });
-  byId('futuresSpeedToggle').querySelectorAll = () => speedButtons;
-  messages.querySelector = (selector) => {
-    if (selector === '.msg') return messages.children[0];
-    if (selector === '.cp-cross-module-card' && messages.innerHTML.includes('cp-cross-module-card')) return card;
-    return null;
-  };
+  byId('futuresCopilotShell').setAttribute('data-copilot-state', 'closed');
+  byId('futuresCopilotLauncher').setAttribute('aria-expanded', 'false');
   const context = {
     console,
     location,
-    innerWidth: 1440,
+    innerWidth,
     requestAnimationFrame: callback => framesToPaint.push(callback),
-    addEventListener() {},
+    addEventListener(type, listener) { if (type === 'resize') resizeListeners.push(listener); },
     document: {
       readyState: 'complete',
       documentElement: makeElement('html'),
@@ -563,8 +540,44 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
     },
     localStorage: storage(persisted),
     sessionStorage: storage(session),
-    setTimeout: () => {},
+    setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer; },
+    clearTimeout(id) { timers.delete(id); },
     TextDecoder,
+    fetch,
+  };
+  context.document.documentElement.style.setProperty = (name, value) => {
+    context.document.documentElement.style[name] = value;
+  };
+  context.window = context;
+  function start() {
+    vm.createContext(context);
+    for (const file of ['agent-settings.js', 'futures-copilot.js']) {
+      vm.runInContext(fs.readFileSync('static/js/' + file, 'utf8'), context, { filename: file });
+    }
+  }
+  function resize(width) {
+    context.innerWidth = width;
+    for (const listener of resizeListeners) listener();
+    for (const paint of framesToPaint.splice(0)) paint();
+    for (const [id, callback] of timers) {
+      timers.delete(id);
+      callback();
+    }
+  }
+  return { context, byId, makeElement, start, framesToPaint, resize, stateWrites };
+}
+
+async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = false) {
+  const requests = [];
+  let finishMe;
+  let finishConversation;
+  let finishReplay;
+  let cancelledRun;
+  const frames = (data) => new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n');
+  const session = new Map([['prism_copilot_state', 'docked'], ['prism_active_conv:synthetic-A', 'shared-conv']]);
+  const persisted = new Map([['prism-copilot-mode', 'deep'], ['prism-copilot-width', '530']]);
+  const { context, byId, makeElement, start, framesToPaint } = futuresCopilotHarness({
+    session, persisted,
     fetch(path, opts) {
       requests.push(path);
       if (path === '/api/agent/runs/shared-run/stream') {
@@ -609,15 +622,33 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
       }
       return Promise.resolve(reply);
     },
+  });
+  const template = fs.readFileSync('templates/futures.html', 'utf8');
+  assert.match(template, /id="futuresCopilotModTag">已联动：期货/);
+  assert.match(template, /id="futuresCopilotLauncherSubHint"/);
+  assert.match(template, /class="agent-entry-invoke">立即唤起 <kbd aria-hidden="true">⌘K<\/kbd>/);
+  const location = context.location;
+  const messages = byId('futuresCopilotMsgs');
+  const shell = byId('futuresCopilotShell');
+  const launcher = byId('futuresCopilotLauncher');
+  const templateShell = template.match(/<aside[^>]*id="futuresCopilotShell"[^>]*>([\s\S]*?)<\/aside>/);
+  assert.ok(templateShell);
+  const card = makeElement('section');
+  const dialog = byId('copilotSettingsDialog');
+  const personaStatus = makeElement('small');
+  dialog.querySelector = (selector) => selector === '[data-agent-status="persona"]' ? personaStatus : null;
+  const speedButtons = ['compact', 'deep'].map((mode) => {
+    const button = makeElement('button');
+    button.setAttribute('data-fcp-speed', mode);
+    return button;
+  });
+  byId('futuresSpeedToggle').querySelectorAll = () => speedButtons;
+  messages.querySelector = (selector) => {
+    if (selector === '.msg') return messages.children[0];
+    if (selector === '.cp-cross-module-card' && messages.innerHTML.includes('cp-cross-module-card')) return card;
+    return null;
   };
-  context.document.documentElement.style.setProperty = (name, value) => {
-    context.document.documentElement.style[name] = value;
-  };
-  context.window = context;
-  vm.createContext(context);
-  for (const file of ['agent-settings.js', 'futures-copilot.js']) {
-    vm.runInContext(fs.readFileSync('static/js/' + file, 'utf8'), context, { filename: file });
-  }
+  start();
   const root = context.document.documentElement;
   assert.equal(root.dataset.agentEntry, 'spotlight');
   assert.equal(root.style['--copilot-w'], '530px');
@@ -686,9 +717,75 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
   assert.equal(requests.includes('/api/agent/chat/stream'), false, 'handoff never starts a second turn');
 }
 
+async function futuresCopilotSuspendsDesktopSplitOnNarrowViewports() {
+  const stateKey = 'prism_copilot_state';
+  const session = new Map([[stateKey, 'docked']]);
+  const { context, byId, start, resize, stateWrites } = futuresCopilotHarness({
+    innerWidth: 390,
+    session,
+    async fetch(path) {
+      const payload = {
+        '/api/me': { user: 'synthetic-A' },
+        '/api/preferences/persona': { profile: {} },
+        '/api/models': [],
+      }[path];
+      return { ok: payload !== undefined, json: async () => payload };
+    },
+  });
+  const shell = byId('futuresCopilotShell');
+  const workbench = byId('futuresShell');
+  const launcher = byId('futuresCopilotLauncher');
+  let focuses = 0;
+  byId('futuresCopilotInput').focus = () => { focuses += 1; };
+  start();
+  await tick();
+
+  const assertLayout = (state, split = false) => {
+    assert.equal(shell.getAttribute('data-copilot-state'), state);
+    for (const container of [workbench, context.document.body]) {
+      assert.equal(container.classList.contains('copilot-split'), split);
+      assert.equal(container.classList.contains('copilot-wide'), split && state === 'expanded');
+    }
+    assert.equal(launcher.hidden, state !== 'closed');
+    assert.equal(launcher.getAttribute('aria-expanded'), String(state !== 'closed'));
+  };
+  assertLayout('closed');
+  assert.equal(session.get(stateKey), 'docked');
+  assert.deepEqual(stateWrites, []);
+
+  resize(1440);
+  assertLayout('docked', true);
+  assert.equal(focuses, 0);
+  assert.equal(workbench.classList.contains('rail-collapsed'), true);
+  byId('futuresWideBtn').onclick();
+  stateWrites.length = 0;
+  resize(390);
+  assertLayout('closed');
+  assert.equal(session.get(stateKey), 'expanded');
+  assert.deepEqual(stateWrites, []);
+  assert.equal(workbench.classList.contains('rail-collapsed'), false);
+
+  resize(1440);
+  assertLayout('expanded', true);
+  assert.equal(focuses, 0);
+  resize(390);
+  byId('futuresCloseCopilot').onclick();
+  assert.equal(session.get(stateKey), 'closed');
+  resize(1440);
+  assertLayout('closed');
+
+  resize(390);
+  context.PrismFuturesCopilot.toggle();
+  assertLayout('docked');
+  byId('futuresWideBtn').onclick();
+  resize(900);
+  assertLayout('expanded');
+}
+
 (async () => {
   await futuresCopilotSharesSettingsAndConversation();
   await futuresCopilotSharesSettingsAndConversation(true);
+  await futuresCopilotSuspendsDesktopSplitOnNarrowViewports();
   await datedComparisonStaysBoundToTheVisibleSelection();
   const race=setup();await activate(race);
   const late=race.context.PrismHub.loadFuturesPanel('CU');
@@ -704,7 +801,7 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
   await partialCoverageShowsReasonCodesNotZero();
   await noDataProductDoesNotThrow();
   await datesAndSourcesStayBesideNumbers();
-  console.log('futures panel ok: 6 data scenarios and cross-workspace Agent continuity');
+  console.log('futures panel ok: 6 data scenarios, cross-workspace Agent continuity and responsive split');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

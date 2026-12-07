@@ -146,6 +146,10 @@
 
   var origNewConv = App.newConv;
   var restoredDock = window.PrismAgentSettings?.hydrateDock?.('appShell', 'copilotShell', 'copilotLauncher');
+  var desktopViewport = window.innerWidth > 900;
+  var suspendedDesktopState = null;
+  var resizeFrame = null;
+  var copilotOpenTimer;
 
   Object.assign(App, {
     _copilotState: restoredDock || 'closed',
@@ -236,12 +240,14 @@
       this._syncCopilotSpeedToggle();
       this.loadPersona();
       this._refreshCopilotContextBar();
-      try {
-        var saved = sessionStorage.getItem('prism_copilot_state');
-        if (this._copilotState === 'closed' && (saved === 'docked' || saved === 'expanded')) {
-          this.openCopilot(saved, true);
-        }
-      } catch (e) {}
+      this._restoreDesktopCopilot();
+    },
+
+    _restoreDesktopCopilot: function () {
+      if (!(window.innerWidth > 900) || this._copilotState !== 'closed') return;
+      var saved = suspendedDesktopState;
+      try { saved = saved || sessionStorage.getItem('prism_copilot_state'); } catch (e) {}
+      if (saved === 'docked' || saved === 'expanded') this.openCopilot(saved, true);
     },
 
     _syncDefaultCopilotWidth: function () {
@@ -272,7 +278,7 @@
       });
 
       handle.addEventListener('pointerdown', function (ev) {
-        if (ev.button !== 0) return;
+        if (ev.button !== 0 || !(window.innerWidth > 900)) return;
         ev.preventDefault();
         dragging = true;
         maxAllowed = window.PrismAgentSettings?.maxDockDragWidth?.(appShell, window.innerWidth || 1440) ?? MAX_COPILOT_W;
@@ -351,31 +357,26 @@
 
     openCopilot: function (nextState, silentFocus) {
       var target = nextState === 'expanded' ? 'expanded' : 'docked';
-      var wasClosed = this._copilotState === 'closed';
       this._copilotState = target;
       this._syncDefaultCopilotWidth();
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
-      var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', target);
       if (launcher) {
         launcher.hidden = true;
         launcher.setAttribute('aria-expanded', 'true');
       }
-      if (appShell) {
-        if (wasClosed && this._copilotSplit) {
-          window.PrismAgentSettings?.reclaimChrome?.(appShell, true);
-          this._syncSidebarToggleUi?.();
-        }
-        appShell.classList.toggle('copilot-split', !!this._copilotSplit);
-        appShell.classList.toggle('copilot-wide', target === 'expanded');
+      this._syncCopilotSplit();
+      if (window.innerWidth > 900) {
+        suspendedDesktopState = null;
+        try { sessionStorage.setItem('prism_copilot_state', target); } catch (e) {}
       }
-      try { sessionStorage.setItem('prism_copilot_state', target); } catch (e) {}
       this._refreshCopilotContextBar();
       if (this._autoAdaptCopilotWidth) this._autoAdaptCopilotWidth();
       if (this._trackUiEvent) this._trackUiEvent('copilot', 'open');
       var self = this;
-      setTimeout(function () {
+      clearTimeout(copilotOpenTimer);
+      copilotOpenTimer = setTimeout(function () {
         if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
         if (!silentFocus && self._copilotState !== 'closed') {
           var inp = document.getElementById('input');
@@ -385,25 +386,37 @@
     },
 
     closeCopilot: function () {
+      suspendedDesktopState = null;
+      this._closeCopilotDrawer();
+      try { sessionStorage.setItem('prism_copilot_state', 'closed'); } catch (e) {}
+    },
+
+    _syncCopilotSplit: function () {
+      var appShell = document.getElementById('appShell');
+      if (!appShell) return;
+      var splitOn = this._copilotState !== 'closed' && !!this._copilotSplit && window.innerWidth > 900;
+      if (splitOn !== appShell.classList.contains('copilot-split')) {
+        if (splitOn) window.PrismAgentSettings?.reclaimChrome?.(appShell, true);
+        else window.PrismAgentSettings?.restoreChrome?.(appShell, true);
+        this._syncSidebarToggleUi?.();
+      }
+      appShell.classList.toggle('copilot-split', splitOn);
+      appShell.classList.toggle('copilot-wide', splitOn && this._copilotState === 'expanded');
+    },
+
+    _closeCopilotDrawer: function () {
+      clearTimeout(copilotOpenTimer);
       this._closeCopilotHistory();
-      var wasOpen = this._copilotState !== 'closed';
       this._copilotState = 'closed';
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
-      var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', 'closed');
       if (launcher) {
         launcher.hidden = false;
         launcher.setAttribute('aria-expanded', 'false');
       }
-      if (appShell) {
-        appShell.classList.remove('copilot-split', 'copilot-wide', 'copilot-auto-wide');
-        if (wasOpen && this._copilotSplit) {
-          window.PrismAgentSettings?.restoreChrome?.(appShell, true);
-          this._syncSidebarToggleUi?.();
-        }
-      }
-      try { sessionStorage.setItem('prism_copilot_state', 'closed'); } catch (e) {}
+      this._syncCopilotSplit();
+      document.getElementById('appShell')?.classList.remove('copilot-auto-wide');
       this._syncCopilotEntry();
       var self = this;
       setTimeout(function () {
@@ -1393,7 +1406,24 @@
     }
   });
 
-  window.addEventListener('resize', function () { App._syncDefaultCopilotWidth(); });
+  window.addEventListener('resize', function () {
+    if (resizeFrame !== null) return;
+    resizeFrame = window.requestAnimationFrame(function () {
+      resizeFrame = null;
+      App._syncDefaultCopilotWidth();
+      var isDesktop = window.innerWidth > 900;
+      if (desktopViewport === isDesktop) return;
+      desktopViewport = isDesktop;
+      if (isDesktop) {
+        App._restoreShellChromeState?.();
+        if (App._copilotState === 'closed') App._restoreDesktopCopilot();
+        else App.openCopilot(App._copilotState, true);
+      } else if (document.getElementById('appShell')?.classList.contains('copilot-split')) {
+        suspendedDesktopState = App._copilotState;
+        App._closeCopilotDrawer();
+      }
+    });
+  });
 
   if (typeof origNewConv === 'function') {
     App.newConv = async function () {

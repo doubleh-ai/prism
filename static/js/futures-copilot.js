@@ -61,6 +61,11 @@
     }
   ];
 
+  var desktopViewport = window.innerWidth > 900;
+  var suspendedDesktopState = null;
+  var resizeFrame = null;
+  var copilotFocusTimer;
+
   var state = {
     account: '',
     openState: 'closed',
@@ -240,14 +245,22 @@
     launcher.hidden = open;
     launcher.setAttribute('aria-expanded', String(open));
     syncEntry();
-    var splitOn = open && state.split;
+    var splitOn = open && state.split && window.innerWidth > 900;
+    var wide = splitOn && state.openState === 'expanded';
     document.body.classList.toggle('copilot-split', splitOn);
-    document.body.classList.toggle('copilot-wide', state.openState === 'expanded');
+    document.body.classList.toggle('copilot-wide', wide);
     if (fShell) {
+      if (splitOn !== fShell.classList.contains('copilot-split')) {
+        if (splitOn) window.PrismAgentSettings.reclaimChrome(fShell, false);
+        else window.PrismAgentSettings.restoreChrome(fShell, false);
+      }
       fShell.classList.toggle('copilot-split', splitOn);
-      fShell.classList.toggle('copilot-wide', state.openState === 'expanded');
+      fShell.classList.toggle('copilot-wide', wide);
     }
     syncRailToggle();
+  }
+
+  function persistCopilotState() {
     try {
       sessionStorage.setItem('prism_copilot_state', state.openState);
     } catch (e) {}
@@ -1049,22 +1062,37 @@
     }
   }
 
-  function openCopilot(nextState) {
-    if (state.openState === 'closed' && state.split) {
-      window.PrismAgentSettings.reclaimChrome(document.getElementById('futuresShell'), false);
-    }
+  function openCopilot(nextState, silentFocus) {
     state.openState = nextState === 'expanded' ? 'expanded' : 'docked';
     syncDefaultDockWidth();
     syncBodyLayout();
+    if (window.innerWidth > 900) {
+      suspendedDesktopState = null;
+      persistCopilotState();
+    }
     restoreSavedConversation();
-    var inp = document.getElementById('futuresCopilotInput');
-    if (inp) setTimeout(function () { if (state.openState !== 'closed') inp.focus(); }, 60);
+    clearTimeout(copilotFocusTimer);
+    if (!silentFocus) {
+      var inp = document.getElementById('futuresCopilotInput');
+      if (inp) copilotFocusTimer = setTimeout(function () { if (state.openState !== 'closed') inp.focus(); }, 60);
+    }
+  }
+
+  function restoreDesktopCopilot() {
+    if (!(window.innerWidth > 900) || state.openState !== 'closed') return;
+    var saved = suspendedDesktopState;
+    try { saved = saved || sessionStorage.getItem('prism_copilot_state'); } catch (e) {}
+    if (saved === 'docked' || saved === 'expanded') openCopilot(saved, true);
   }
 
   function closeCopilot() {
-    if (state.openState !== 'closed' && state.split) {
-      window.PrismAgentSettings.restoreChrome(document.getElementById('futuresShell'), false);
-    }
+    suspendedDesktopState = null;
+    closeCopilotDrawer();
+    persistCopilotState();
+  }
+
+  function closeCopilotDrawer() {
+    clearTimeout(copilotFocusTimer);
     state.openState = 'closed';
     syncBodyLayout();
   }
@@ -1149,7 +1177,7 @@
       if (state.openState === 'expanded') openCopilot('docked');
     });
     handle.addEventListener('pointerdown', function (ev) {
-      if (ev.button !== 0) return;
+      if (ev.button !== 0 || !(window.innerWidth > 900)) return;
       ev.preventDefault();
       dragging = true;
       maxAllowed = window.PrismAgentSettings.maxDockDragWidth(fShell, window.innerWidth || 1440);
@@ -1158,6 +1186,7 @@
       if (state.openState === 'expanded') {
         state.openState = 'docked';
         syncBodyLayout();
+        persistCopilotState();
       }
     });
     handle.addEventListener('pointermove', function (ev) {
@@ -1332,10 +1361,7 @@
         restoreSavedConversation();
         return;
       }
-      try {
-        var savedOpen = sessionStorage.getItem('prism_copilot_state');
-        if (savedOpen === 'docked' || savedOpen === 'expanded') openCopilot(savedOpen);
-      } catch (e) {}
+      restoreDesktopCopilot();
     }).catch(function () {});
 
     renderContextBar();
@@ -1363,7 +1389,23 @@
     }
   };
 
-  window.addEventListener('resize', syncDefaultDockWidth);
+  window.addEventListener('resize', function () {
+    if (resizeFrame !== null) return;
+    resizeFrame = window.requestAnimationFrame(function () {
+      resizeFrame = null;
+      syncDefaultDockWidth();
+      var isDesktop = window.innerWidth > 900;
+      if (desktopViewport === isDesktop) return;
+      desktopViewport = isDesktop;
+      if (isDesktop) {
+        if (state.openState === 'closed') restoreDesktopCopilot();
+        else openCopilot(state.openState, true);
+      } else if (document.getElementById('futuresShell')?.classList.contains('copilot-split')) {
+        suspendedDesktopState = state.openState;
+        closeCopilotDrawer();
+      }
+    });
+  });
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountUI);

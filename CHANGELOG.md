@@ -6,6 +6,10 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- 行情与期货在窄屏保留 Agent 入口，回到桌面宽度时恢复分屏，并修复期货页面横向溢出。静态资源统一至 `?v=234`。
+
 ## [v0.30.1] - 2026-12-07
 
 ### Changed
