@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from . import (
+    background_monitor,
     czce_futures,
     futures,
     futures_auto_engine,
@@ -34,6 +35,7 @@ from . import (
 )
 from .auth import require_account_context, require_auth, verify_csrf
 from .database import check_rate_limit
+from .source_urls import public_source_url
 
 # Full active mainland China 6-exchange futures universe (80 varieties).
 EXCHANGES = {
@@ -98,6 +100,7 @@ _overview_fundamentals: dict[str, dict] | None = None
 _overview_fund_signals: dict[str, dict] = {}
 _overview_basis_dates: dict[str, str] = {}
 _overview_inventory_symbols: set[str] = set()
+_overview_warehouses: dict[str, dict] = {}
 _benchmarks: dict[str, dict] = {}
 BENCHMARK_SYMBOLS = frozenset({"AP", "B", "CS", "EC", "JD", "LH"})
 _refreshing = False
@@ -481,6 +484,16 @@ def universe(*, include_basis: bool = False):
                 "data_as_of": bars[-1]["date"],
             }
         row = {**prod, "dimensions": _dimensions(symbol, now, observed), "quote_preview": preview}
+        w_row = _overview_warehouses.get(symbol, {})
+        if w_row.get("status") == "collected":
+            row["warehouse_receipt"] = {
+                "status": "collected",
+                "quantity": w_row.get("quantity"),
+                "change": w_row.get("change"),
+                "unit": w_row.get("unit"),
+                "data_as_of": w_row.get("data_as_of"),
+                "source_url": public_source_url(w_row.get("source_url")),
+            }
         if include_basis:
             row["basis_preview"] = _basis_preview(symbol, observed, now.date())
         products.append(row)
@@ -523,7 +536,7 @@ async def _refresh_overview():
 
         async def scan_fundamentals():
             global _benchmarks, _overview_fundamentals, _overview_fund_signals
-            global _overview_basis_dates, _overview_inventory_symbols
+            global _overview_basis_dates, _overview_inventory_symbols, _overview_warehouses
             async with asyncio.TaskGroup() as sources:
                 basis = sources.create_task(futures_basis.latest_table(UNIVERSE, now.date()))
                 warrants = sources.create_task(futures_inventory.latest_exchange_tables(UNIVERSE, now.date()))
@@ -597,6 +610,7 @@ async def _refresh_overview():
             if apple and apple.get("status") == "collected":
                 _overview_inventory_symbols.add("AP")
             _overview_fund_signals = sig_map
+            _overview_warehouses = dict(warehouses)
             _overview_fundamentals = result
 
         async with asyncio.TaskGroup() as scans:
@@ -607,64 +621,94 @@ async def _refresh_overview():
         _refreshing = False
 
 
-async def refresh_overview_periodically(manager):
+async def _warm_global_quotes() -> bool:
+    await futures_global.refresh_global_quotes(force=True, raise_http_errors=True)
+    ok = True
+    for code in ("CL", "OIL", "GC", "SI", "CAD", "S"):
+        try:
+            await futures_global.get_global_history(code)
+        except Exception as exc:
+            ok = False
+            _log.debug("Global futures history warmup failed for %s (%s)", code, type(exc).__name__)
+    return ok
+
+
+async def _preinterpret_overview_cards(manager) -> bool:
+    candidate_cards = [val for _, val in list(_cards.values())]
+    ok = True
+    if len(candidate_cards) < 3:
+        seen_syms = {c.get("symbol") for c in candidate_cards}
+        histories = {s: futures.series_history(s) for s in UNIVERSE}
+        names = {s: _product(s)["name"] for s in UNIVERSE}
+        radar = futures_auto_engine.build_market_radar(histories, names, _now(), fresh_days=FRESH_DAYS)
+        priority_syms = [
+            it["symbol"]
+            for it in [*(radar.get("high_extremes") or []), *(radar.get("low_extremes") or [])]
+            if it.get("symbol") and it["symbol"] not in seen_syms
+        ]
+        for sym in priority_syms[: max(0, 3 - len(candidate_cards))]:
+            try:
+                candidate_cards.append(await card(sym))
+            except Exception as exc:
+                ok = False
+                _log.debug("Pre-interpretation candidate %s failed (%s)", sym, type(exc).__name__)
+    if not candidate_cards:
+        return ok
+    generated = await futures_auto_engine.preinterpret_due_cards(
+        manager, candidate_cards, report_failures=True
+    )
+    return ok and generated is not False
+
+
+async def _refresh_overview_cycle(manager) -> None:
     from . import dragon_tiger
 
+    failed_stages: list[str] = []
+
+    async def run_stage(stage, operation):
+        component = f"futures_overview.{stage}"
+        try:
+            if await operation is not False:
+                background_monitor.record_streak_success(component)
+                return
+            error = "operation_failed"
+        except Exception as exc:
+            error = type(exc).__name__
+            _log.exception("Futures overview stage %s failed", stage)
+        failed_stages.append(stage)
+        background_monitor.record_streak_failure(
+            component,
+            threshold=3,
+            kind="server_background_loop_error",
+            component=component,
+            page="/futures",
+            message=f"Futures overview stage '{stage}' failed: {error}",
+        )
+
+    await run_stage("overview", _refresh_overview())
+    await run_stage("lhb_cache", dragon_tiger.warm_lhb_caches())
+    await run_stage("global_quotes", _warm_global_quotes())
+    await run_stage("jm_sources", futures_jm_sources.capture_for_saved_judgments())
+    await run_stage("institutional_refresh", futures_institutional_refresh.refresh_due(manager))
+    await run_stage(
+        "judgment_reconcile", futures_auto_engine.reconcile_pending_judgments(manager, report_failures=True)
+    )
+    await run_stage("preinterpret", _preinterpret_overview_cards(manager))
+    await run_stage("warm_priority_cards", _warm_priority_cards())
+    if failed_stages:
+        background_monitor.record_loop_failure(
+            "futures_overview",
+            cadence_seconds=OVERVIEW_SECONDS,
+            error=f"Failed stages: {', '.join(failed_stages)}",
+            page="/futures",
+        )
+    else:
+        background_monitor.record_loop_success("futures_overview", cadence_seconds=OVERVIEW_SECONDS)
+
+
+async def refresh_overview_periodically(manager):
     while True:
-        try:
-            await _refresh_overview()
-        except Exception:
-            _log.exception("Futures overview refresh failed")
-        await dragon_tiger.warm_lhb_caches()
-        try:
-            await futures_global.refresh_global_quotes(force=True)
-            for gcode in ("CL", "OIL", "GC", "SI", "CAD", "S"):
-                try:
-                    await futures_global.get_global_history(gcode)
-                except Exception:
-                    continue
-        except Exception:
-            _log.exception("Global futures overview warmup failed")
-        try:
-            await futures_jm_sources.capture_for_saved_judgments()
-        except Exception:
-            _log.exception("JM research publication refresh failed")
-        try:
-            await futures_institutional_refresh.refresh_due(manager)
-        except Exception:
-            _log.exception("Futures institutional report refresh failed")
-        try:
-            await futures_auto_engine.reconcile_pending_judgments(manager)
-        except Exception:
-            _log.exception("Futures judgment auto-reconciliation failed")
-        try:
-            candidate_cards = [val for _, val in list(_cards.values())]
-            if len(candidate_cards) < 3:
-                seen_syms = {c.get("symbol") for c in candidate_cards}
-                histories = {s: futures.series_history(s) for s in UNIVERSE}
-                names = {s: _product(s)["name"] for s in UNIVERSE}
-                radar = futures_auto_engine.build_market_radar(
-                    histories, names, _now(), fresh_days=FRESH_DAYS
-                )
-                priority_syms = [
-                    it["symbol"]
-                    for it in [*(radar.get("high_extremes") or []), *(radar.get("low_extremes") or [])]
-                    if it.get("symbol") and it["symbol"] not in seen_syms
-                ]
-                for sym in priority_syms[: max(0, 3 - len(candidate_cards))]:
-                    try:
-                        candidate_cards.append(await card(sym))
-                        seen_syms.add(sym)
-                    except Exception:
-                        continue
-            if candidate_cards:
-                await futures_auto_engine.preinterpret_due_cards(manager, candidate_cards)
-        except Exception:
-            _log.exception("Futures event-gated pre-interpretation failed")
-        try:
-            await _warm_priority_cards()
-        except Exception:
-            _log.exception("Futures priority card pre-warming failed")
+        await _refresh_overview_cycle(manager)
         await asyncio.sleep(OVERVIEW_SECONDS)
 
 
@@ -672,7 +716,7 @@ async def _bounded_source(coro, timeout_s: float = SUBSOURCE_TIMEOUT_SECONDS):
     return await asyncio.wait_for(coro, timeout=timeout_s)
 
 
-async def _warm_priority_cards():
+async def _warm_priority_cards() -> bool:
     """Keep core liquid varieties and recently visited cards warm in memory."""
     now_mono = time.monotonic()
     warm_targets: list[str] = []
@@ -683,12 +727,15 @@ async def _warm_priority_cards():
         if existing and now_mono - existing[0] < CACHE_SECONDS:
             continue
         warm_targets.append(sym)
+    ok = True
     for sym in warm_targets:
         try:
             await card(sym, force_refresh=True)
         except Exception:
+            ok = False
             _log.debug("Background futures card warmup skipped for %s", sym, exc_info=True)
         await asyncio.sleep(0.25)
+    return ok
 
 
 async def _read_card(symbol):

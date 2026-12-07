@@ -43,7 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import database, event_radar, public_network
+from . import background_monitor, database, event_radar, public_network
 from .auth import is_admin_user, require_account_context, require_admin, require_auth, verify_csrf
 from .database import check_rate_limit, get_db
 from .work_lifecycle import LifecycleError, Manager
@@ -1200,8 +1200,9 @@ def list_watchman_rules(owner: str) -> list[dict[str, Any]]:
     return [_serialize_watch_row(r) for r in rows]
 
 
-def _deliver_private_watch_alert(owner: str, rule_desc: str, summary: str) -> bool:
-    """Send triggered watchman alert strictly to `owner`'s personal push channel (if configured)."""
+def _deliver_private_watch_alert(owner: str, rule_desc: str, summary: str) -> bool | None:
+    """Return the owner's delivery outcome, or None when no push was attempted."""
+    attempted = False
     try:
         with get_db() as db:
             ch = db.execute(
@@ -1210,12 +1211,13 @@ def _deliver_private_watch_alert(owner: str, rule_desc: str, summary: str) -> bo
             ).fetchone()
             pos = get_position_state_in_tx(db, owner)
         if not ch or not ch["enabled"] or not ch["endpoint_secret"]:
-            return False
+            return None
         pos_hint = (
             f"\n你的当前仓位底牌：{pos['position_pct']}%（{pos['tier_label']}）"
             if pos.get("configured")
             else ""
         )
+        attempted = True
         ok, _status = event_radar.send_push_notification(
             str(ch["provider"]),
             str(ch["endpoint_secret"]),
@@ -1227,7 +1229,7 @@ def _deliver_private_watch_alert(owner: str, rule_desc: str, summary: str) -> bo
         return bool(ok)
     except Exception as exc:
         log.warning("private_watchman_push_failed: %s", type(exc).__name__)
-        return False
+        return False if attempted else None
 
 
 def evaluate_watchman_once(owner_filter: str | None = None) -> dict[str, int]:
@@ -1310,6 +1312,18 @@ def evaluate_watchman_once(owner_filter: str | None = None) -> dict[str, int]:
             if hit:
                 desc = _describe_watch_rule(r)
                 pushed = _deliver_private_watch_alert(owner, desc, summary)
+                if pushed is True:
+                    background_monitor.record_streak_success(f"watchman_push:{owner}")
+                elif pushed is False:
+                    background_monitor.record_streak_failure(
+                        f"watchman_push:{owner}",
+                        threshold=3,
+                        kind="server_push_delivery_failed",
+                        component="push.watchman",
+                        page="/api/private-agent/state",
+                        message="Personal watchman push delivery failed",
+                        context={"route": "/api/private-agent/state"},
+                    )
                 db.execute(
                     """
                     UPDATE user_watchman_rules
@@ -1329,6 +1343,7 @@ def evaluate_watchman_once(owner_filter: str | None = None) -> dict[str, int]:
 
 async def run_personal_watchman_loop(manager: Manager) -> None:
     """Cooperative 45-second 0-token personal sentinel loop."""
+    cadence = 45
     init_private_agent_db()
     await asyncio.sleep(8)
     while True:
@@ -1339,12 +1354,20 @@ async def run_personal_watchman_loop(manager: Manager) -> None:
             continue
         try:
             with lease:
-                await manager.run_blocking("auxiliary", evaluate_watchman_once)
+                result = await manager.run_blocking("auxiliary", evaluate_watchman_once)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("personal_watchman_loop_err: %s", type(exc).__name__)
-        await asyncio.sleep(45)
+            background_monitor.record_loop_failure(
+                "personal_watchman",
+                cadence_seconds=cadence,
+                error=type(exc).__name__,
+                page="/api/private-agent/state",
+            )
+        else:
+            background_monitor.record_loop_success("personal_watchman", cadence_seconds=cadence, meta=result)
+        await asyncio.sleep(cadence)
 
 
 # ── HTTP Endpoints: Circle Intel (`/api/intel/*`) ──

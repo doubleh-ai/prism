@@ -789,7 +789,10 @@ function renderCard(card) {
       chart.setAttribute('aria-label', '连续日线收盘价及 EMA20/EMA60 均线走势，' + points[0].date + ' 至 ' + points.at(-1).date + '。详细数据见下方日线历史。');
       const span = node('p', null, 'futures-chart-dates');
       span.append(node('span', points[0].date), node('span', points.at(-1).date));
-      section.append(legend, chart, span);
+      const chartContainer = node('div');
+      chartContainer.id = 'futures-chart';
+      chartContainer.append(legend, chart, span);
+      section.append(chartContainer);
       const prices = points.map(point => point.close);
       const ema20 = computeEma(prices, 20);
       const ema60 = computeEma(prices, 60);
@@ -1150,7 +1153,10 @@ function renderGlobalCard(card) {
       chart.setAttribute('aria-label', card.name + '日线及均线走势');
       const span = node('p', null, 'futures-chart-dates');
       span.append(node('span', points[0].date), node('span', points.at(-1).date));
-      section.append(legend, chart, span);
+      const chartContainer = node('div');
+      chartContainer.id = 'futures-chart';
+      chartContainer.append(legend, chart, span);
+      section.append(chartContainer);
       const prices = points.map(point => point.close);
       const ema20 = computeEma(prices, 20);
       const ema60 = computeEma(prices, 60);
@@ -1290,6 +1296,7 @@ async function load(background = false) {
     return;
   }
   if (!background) {
+    root.hidden = false;
     root.setAttribute('aria-busy', 'true');
     status.textContent = '正在读取…';
     retry.hidden = true;
@@ -1321,12 +1328,14 @@ async function load(background = false) {
         return;
       }
       if (response.status === 404) {
+        root.hidden = true;
         status.textContent = '该品种不在期货分析目录中。';
         return;
       }
       if (!response.ok) throw new Error(response.status === 429 ? '查询较频繁，请稍后重试。' : '资料暂时无法读取。');
       data = await response.json();
     }
+    root.hidden = false;
     status.textContent = '';
     if (symbol) {
       renderCard(data);

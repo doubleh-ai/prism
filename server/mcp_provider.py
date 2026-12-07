@@ -14,11 +14,11 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
 from threading import Lock
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import Field, ValidationError, model_validator
+from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from . import (
     config,
@@ -38,7 +38,7 @@ from .market.clock import MARKET_TZ
 from .market.factory import get_chain
 from .market.kline_reads import ashare_kline, ashare_kline_batch
 from .market.margin_flows import fetch_margin_and_capital_flows
-from .market.models import PriceAdjustment
+from .market.models import Fundamentals, PriceAdjustment
 from .market.provider import NoProviderAvailable, ProviderError
 from .market.sensor_args import (
     AShareCalendarArgs,
@@ -51,6 +51,7 @@ from .market.sensor_args import (
     MarginCapitalFlowsArgs,
     QuoteCode,
 )
+from .market.tencent_provider import _sina_symbol
 from .private_agent import _has_table, _jload
 from .release import APP_VERSION, _read_deployed_revision
 from .request_validation import ClosedModel, read_model_body
@@ -64,10 +65,12 @@ _LATEST_PROTOCOL_VERSION = "2025-06-18"
 _CALL_TIMEOUT = 30
 _MAX_RPC_BODY = 32768
 _CALLS_PER_MINUTE = 120
+_RATE_WINDOW_SECONDS = 60
 _SPOT_HISTORY_MAX = 600
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _recent_calls: deque[float] = deque()
 _rate_lock = Lock()
+_rate_limited_since_boot: int = 0
 
 
 def _authorize(request: Request) -> None:
@@ -90,6 +93,9 @@ def _authorize(request: Request) -> None:
             allowed.add(f"{url.scheme}://{url.netloc}")
         if len(origins) != 1 or origins[0] not in allowed:
             raise HTTPException(403, "MCP 来源不可用", headers=_HEADERS)
+
+    request.state.mcp_tool_name = ""
+    request.state.mcp_authenticated = True
 
 
 router = APIRouter(prefix="/api/internal/mcp", dependencies=[Depends(_authorize)])
@@ -145,9 +151,27 @@ class SnapshotArgs(ClosedModel):
     symbol: FuturesSymbol
 
 
+def _supply_equity_code(symbol: str) -> str:
+    instrument = market_thermometer.classify_ashare_instrument(symbol)
+    code = instrument["symbol"]
+    # A Shanghai index such as sh000001 may share its digits with a Shenzhen stock.
+    if (
+        instrument["asset_kind"] != "stock"
+        or code.startswith("899")
+        or (symbol != code and symbol != _sina_symbol(code))
+    ):
+        raise ValueError("supply chain symbol must be an A-share stock")
+    return code
+
+
+SupplyEquityCode = Annotated[
+    str, Field(pattern=r"^(?:sh|sz|bj)?[0-9]{6}$"), AfterValidator(_supply_equity_code)
+]
+
+
 class SupplyChainArgs(ClosedModel):
     chain_id: str | None = Field(default=None, max_length=32)
-    symbol: FuturesSymbol | None = None
+    symbol: FuturesSymbol | SupplyEquityCode | None = None
 
 
 class RadarArgs(ClosedModel):
@@ -170,15 +194,31 @@ class CallRequest(ToolCall):
 
 async def ashare_fundamentals(symbols: list[str]) -> dict:
     chain = get_chain()
-    slots = asyncio.Semaphore(6)
     codes = list(dict.fromkeys(symbols))
 
-    async def read(code: str) -> dict | None:
-        async with slots:
-            try:
-                fund, chain_stale = await chain.get_fundamentals(code)
-            except (NoProviderAvailable, ProviderError):
-                return None
+    read_batch = getattr(chain, "get_fundamentals_batch", None)
+    if callable(read_batch):
+        funds = await read_batch(codes)
+    else:
+        slots = asyncio.Semaphore(6)
+
+        async def read(code: str) -> tuple[Fundamentals, bool] | None:
+            async with slots:
+                try:
+                    return await chain.get_fundamentals(code)
+                except (NoProviderAvailable, ProviderError):
+                    return None
+
+        results = await asyncio.gather(*(read(code) for code in codes))
+        funds = {code: fund for code, fund in zip(codes, results, strict=True) if fund is not None}
+
+    items = []
+    unavailable = []
+    for code in codes:
+        if code not in funds:
+            unavailable.append(code)
+            continue
+        fund, chain_stale = funds[code]
         period = (fund.reporting_period or "").strip()
         fields = {
             "pe_ttm": fund.pe_ttm,
@@ -191,7 +231,7 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "market_cap": fund.market_cap,
             "reporting_period": period if period and period != "实时滚动估值" else None,
         }
-        return {
+        row = {
             "symbol": code,
             "status": "available",
             "name": fund.name,
@@ -203,12 +243,10 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "stale": bool(fund.stale or chain_stale),
             "data_timestamp": fund.data_timestamp or fund.timestamp,
         }
-
-    rows = await asyncio.gather(*(read(code) for code in codes))
-    return {
-        "items": [row for row in rows if row is not None],
-        "unavailable_symbols": [code for code, row in zip(codes, rows, strict=True) if row is None],
-    }
+        if fund.monetary_unit:
+            row["monetary_unit"] = fund.monetary_unit
+        items.append(row)
+    return {"items": items, "unavailable_symbols": unavailable}
 
 
 async def ashare_calendar_read(**arguments) -> dict:
@@ -312,7 +350,7 @@ async def futures_wind_vane(limit: int) -> list[dict]:
 
 async def _supply_live_quotes(symbols: list[str]) -> dict:
     try:
-        async with asyncio.timeout(1.5):
+        async with asyncio.timeout(0.9):
             return await market_thermometer.fetch_autopilot_quotes(symbols)
     except TimeoutError:
         return {}
@@ -487,16 +525,18 @@ async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = 
     from . import futures_ontology
     from .futures_equity_bridge import SUPPLY_CHAINS
 
-    chains = [
-        chain
-        for chain in SUPPLY_CHAINS.values()
-        if (chain_id is None or chain.id == chain_id)
-        and (symbol is None or symbol in (*chain.upstream_futures, *chain.downstream_futures))
-    ]
+    chains = [chain for chain in SUPPLY_CHAINS.values() if chain_id is None or chain.id == chain_id]
+    if symbol is not None:
+        if re.fullmatch(r"[0-9]{6}", symbol):
+            chains = [chain for chain in chains if any(eq.ticker == symbol for eq in chain.equities)]
+        else:
+            chains = [
+                chain for chain in chains if symbol in (*chain.upstream_futures, *chain.downstream_futures)
+            ]
+            if product := futures_ontology.get(symbol):
+                chains.sort(key=lambda chain: chain.id != product.chain_id)
     if not chains:
         return {"status": "not_found", "chains": []}
-    if symbol and (product := futures_ontology.get(symbol)):
-        chains.sort(key=lambda chain: chain.id != product.chain_id)
 
     symbols = list(dict.fromkeys(eq.ticker for chain in chains for eq in chain.equities))
     manager = get_manager()
@@ -600,6 +640,7 @@ _SAFE_NO_DATA_CODES = frozenset(
 class _ToolTelemetry:
     status: str = "idle"
     calls: int = 0
+    last_call_at: int | None = None
     last_success_at: int | None = None
     total_latency_ms: float = 0.0
     last_latency_ms: float | None = None
@@ -622,8 +663,12 @@ _telemetry_lock = Lock()
 
 
 def reset_tool_telemetry_for_tests() -> None:
+    global _rate_limited_since_boot
     with _telemetry_lock:
         _telemetry.clear()
+    with _rate_lock:
+        _recent_calls.clear()
+        _rate_limited_since_boot = 0
 
 
 def _observe_result(data) -> tuple[str, str | None]:
@@ -659,10 +704,11 @@ def _record_telemetry(name: str, started: float, status: str, error_code: str | 
     latency = (time.monotonic() - started) * 1000
     with _telemetry_lock:
         record = _telemetry.setdefault(name, _ToolTelemetry())
+        record.last_call_at = int(time.time())
         if status == "healthy" and record.status in _RECOVERABLE_STATES:
             status = "recovered"
         if status in {"healthy", "recovered", "cache_hit", "degraded"}:
-            record.last_success_at = int(time.time())
+            record.last_success_at = record.last_call_at
         record.calls += 1
         record.total_latency_ms += latency
         record.last_latency_ms = round(latency, 3)
@@ -754,7 +800,7 @@ _TOOLS = {
     "equity_valuation_percentiles": Tool(
         "读取 A 股与 ETF 的五年估值和股息率分位。", EquityValuationArgs, equity_valuation_percentiles_read
     ),
-    "futures_wind_vane": Tool("读取代表性期货行情和现货基差预览。", WindVaneArgs, futures_wind_vane),
+    "futures_wind_vane": Tool("读取代表性期货行情、现货基差和仓单预览。", WindVaneArgs, futures_wind_vane),
     "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures.snapshot),
     "supply_chain_bridge": Tool("读取期股产业链、利润和联动预览。", SupplyChainArgs, supply_chain_bridge),
     "dragon_tiger_overview": Tool(
@@ -781,6 +827,118 @@ _TOOLS = {
     ),
 }
 
+_TOOL_CATEGORIES = {
+    "market_thermometer": "equity",
+    "etf_opportunity_pool": "equity",
+    "ashare_observations": "equity",
+    "ashare_quotes": "equity",
+    "ashare_kline": "equity",
+    "ashare_kline_batch": "equity",
+    "market_breadth_sentiment": "equity",
+    "margin_and_capital_flows": "equity",
+    "ashare_fundamentals": "equity",
+    "ashare_calendar": "equity",
+    "etf_share_flows": "equity",
+    "equity_valuation_percentiles": "equity",
+    "futures_term_structure": "futures",
+    "futures_wind_vane": "futures",
+    "futures_snapshot": "futures",
+    "futures_spot_history": "futures",
+    "supply_chain_bridge": "cross_market",
+    "dragon_tiger_overview": "cross_market",
+    "global_macro_parity": "cross_market",
+    "radar_recent_events": "intel_radar",
+    "circle_public_intel": "intel_radar",
+    "platform_health_probe": "system",
+}
+
+
+def get_mcp_ops_summary() -> dict:
+    now = int(time.time())
+    token_configured = bool(load_tokens()["mcp_read"])
+    with _rate_lock:
+        _prune_recent_calls(time.monotonic())
+        recent_1m_calls = len(_recent_calls)
+        utilization_pct = round(recent_1m_calls * 100.0 / _CALLS_PER_MINUTE, 1)
+        rate_limited_since_boot = _rate_limited_since_boot
+
+    failed_24h = slow_24h = 0
+    try:
+        with get_db() as db:
+            if _has_table(db, "activity_events"):
+                failed_24h, slow_24h = db.execute(
+                    """SELECT
+                           COUNT(CASE WHEN status = 'failed' THEN 1 END),
+                           COUNT(CASE WHEN status != 'failed' AND
+                                           (status = 'slow' OR duration_ms >= 3000) THEN 1 END)
+                       FROM activity_events
+                       WHERE created_at >= ? AND feature = 'mcp'""",
+                    [now - 86400],
+                ).fetchone()
+    except sqlite3.Error:
+        # Keep in-memory telemetry available if the activity database cannot be read.
+        pass
+
+    sensors = []
+    with _telemetry_lock:
+        for name, tool in _TOOLS.items():
+            record = _telemetry.get(name, _ToolTelemetry())
+            sensors.append(
+                {
+                    **record.snapshot(name),
+                    "category": _TOOL_CATEGORIES.get(name, "other"),
+                    "description": tool.description,
+                    "last_call_at": record.last_call_at,
+                    "timeout_seconds": tool.timeout or _CALL_TIMEOUT,
+                }
+            )
+
+    healthy_statuses = {"healthy", "recovered", "cache_hit"}
+    non_failure_statuses = healthy_statuses | {"idle", "degraded"}
+    healthy_sensors = sum(1 for sensor in sensors if sensor["status"] in healthy_statuses)
+    degraded_sensors = sum(1 for sensor in sensors if sensor["status"] == "degraded")
+    failed_sensors = sum(1 for sensor in sensors if sensor["status"] not in non_failure_statuses)
+    idle_sensors = sum(1 for sensor in sensors if sensor["status"] == "idle")
+    sensor_count = len(sensors)
+    last_call_at = max(
+        (sensor["last_call_at"] for sensor in sensors if sensor["last_call_at"] is not None),
+        default=None,
+    )
+
+    if not token_configured:
+        status = "unconfigured"
+    elif failed_sensors or degraded_sensors or failed_24h or rate_limited_since_boot:
+        status = "degraded"
+    else:
+        status = "ok"
+
+    return {
+        "status": status,
+        "checked_at": now,
+        "token_configured": token_configured,
+        "latest_protocol_version": _LATEST_PROTOCOL_VERSION,
+        "protocol_versions": sorted(_PRISM_MCP_VERSIONS),
+        "rate_limit": {
+            "window_seconds": _RATE_WINDOW_SECONDS,
+            "limit_per_minute": _CALLS_PER_MINUTE,
+            "recent_1m_calls": recent_1m_calls,
+            "utilization_pct": utilization_pct,
+            "rate_limited_since_boot": rate_limited_since_boot,
+        },
+        "totals": {
+            "sensor_count": sensor_count,
+            "active_sensors": sensor_count - idle_sensors,
+            "healthy_sensors": healthy_sensors,
+            "degraded_sensors": degraded_sensors,
+            "failed_sensors": failed_sensors,
+            "idle_sensors": idle_sensors,
+            "total_calls_since_boot": sum(int(sensor["calls"]) for sensor in sensors),
+            "last_call_at": last_call_at,
+            "anomalies_24h": {"failed_requests": int(failed_24h), "slow_requests": int(slow_24h)},
+        },
+        "sensors": sensors,
+    }
+
 
 def _tool_list() -> dict:
     return {
@@ -796,14 +954,22 @@ def _tool_list() -> dict:
     }
 
 
+def _prune_recent_calls(now: float) -> None:
+    # The caller holds _rate_lock.
+    cutoff = now - _RATE_WINDOW_SECONDS
+    while _recent_calls and _recent_calls[0] <= cutoff:
+        _recent_calls.popleft()
+
+
 def _admit_call() -> bool:
+    global _rate_limited_since_boot
     # All consumers share the one read token. Keep the budget in memory so no
     # request writes a row to the site's rate-limit or user tables.
     with _rate_lock:
         now = time.monotonic()
-        while _recent_calls and _recent_calls[0] <= now - 60:
-            _recent_calls.popleft()
+        _prune_recent_calls(now)
         if len(_recent_calls) >= _CALLS_PER_MINUTE:
+            _rate_limited_since_boot += 1
             return False
         _recent_calls.append(now)
         return True
@@ -811,6 +977,11 @@ def _admit_call() -> bool:
 
 def _tool_error(code: str, message: str) -> dict:
     return {"ok": False, "error": {"code": code, "message": message}}
+
+
+def _set_request_tool(request: Request, name: object) -> None:
+    # Unknown names can contain arbitrary request data. Keep only registered identifiers.
+    request.state.mcp_tool_name = name if isinstance(name, str) and name in _TOOLS else ""
 
 
 def _tool_json(result: dict) -> tuple[dict, bytes]:
@@ -863,10 +1034,14 @@ async def call_tool(request: Request):
     try:
         call = await read_model_body(request, CallRequest)
     except HTTPException as exc:
+        request.state.mcp_error_code = "invalid_request"
         return JSONResponse(
             _tool_error("invalid_request", "MCP 请求格式无效"), status_code=exc.status_code, headers=_HEADERS
         )
-    _, content = _tool_json(await _execute(call))
+    _set_request_tool(request, call.name)
+    response, content = _tool_json(await _execute(call))
+    if response["ok"] is False:
+        request.state.mcp_error_code = str(response["error"]["code"])
     return Response(content, media_type="application/json", headers=_HEADERS)
 
 
@@ -895,7 +1070,8 @@ class RPCToolCall(ToolCall, RPCParams):
     pass
 
 
-def _rpc_error(request_id, code: int, message: str, *, status: int = 200) -> JSONResponse:
+def _rpc_error(request: Request, request_id, code: int, message: str, *, status: int = 200) -> JSONResponse:
+    request.state.mcp_error_code = str(code)
     return JSONResponse(
         {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}},
         status_code=status,
@@ -924,12 +1100,12 @@ async def rpc_stream():
 async def rpc(request: Request):
     protocol_version = request.headers.get("mcp-protocol-version")
     if protocol_version is not None and protocol_version not in _PRISM_MCP_VERSIONS:
-        return _rpc_error(None, -32600, "Unsupported MCP protocol version", status=400)
+        return _rpc_error(request, None, -32600, "Unsupported MCP protocol version", status=400)
 
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > _MAX_RPC_BODY:
-            return _rpc_error(None, -32600, "Request too large", status=413)
+            return _rpc_error(request, None, -32600, "Request too large", status=413)
         body.extend(chunk)
 
     try:
@@ -937,20 +1113,20 @@ async def rpc(request: Request):
             body.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_invalid_constant
         )
     except (ValueError, RecursionError):
-        return _rpc_error(None, -32700, "Parse error", status=400)
+        return _rpc_error(request, None, -32700, "Parse error", status=400)
     try:
         message = RPCMessage.model_validate(payload)
         request_id = message.id
         if isinstance(request_id, str):
             request_id.encode("utf-8")
     except (ValidationError, UnicodeError):
-        return _rpc_error(None, -32600, "Invalid request", status=400)
+        return _rpc_error(request, None, -32600, "Invalid request", status=400)
 
     if "id" not in message.model_fields_set:
         # Notifications cannot trigger reads and never receive a JSON-RPC reply.
         return Response(status_code=202, headers=_HEADERS)
     if request_id is None:
-        return _rpc_error(None, -32600, "Invalid request", status=400)
+        return _rpc_error(request, None, -32600, "Invalid request", status=400)
 
     try:
         match message.method:
@@ -968,21 +1144,26 @@ async def rpc(request: Request):
                 result = {}
             case "tools/list":
                 if RPCToolList.model_validate(message.params).cursor is not None:
-                    return _rpc_error(request_id, -32602, "Invalid cursor")
+                    return _rpc_error(request, request_id, -32602, "Invalid cursor")
                 result = _tool_list()
             case "tools/call":
+                if isinstance(message.params, dict):
+                    _set_request_tool(request, message.params.get("name"))
                 call = RPCToolCall.model_validate(message.params)
                 response, content = _tool_json(await _execute(call))
-                if response.get("error", {}).get("code") in {"unknown_tool", "invalid_arguments"}:
-                    return _rpc_error(request_id, -32602, response["error"]["message"])
+                if response["ok"] is False:
+                    error = response["error"]
+                    if error["code"] in {"unknown_tool", "invalid_arguments"}:
+                        return _rpc_error(request, request_id, -32602, error["message"])
+                    request.state.mcp_error_code = str(error["code"])
                 result = {
                     "content": [{"type": "text", "text": content.decode("utf-8")}],
                     "structuredContent": response,
                     "isError": not response["ok"],
                 }
             case _:
-                return _rpc_error(request_id, -32601, "Method not found")
+                return _rpc_error(request, request_id, -32601, "Method not found")
     except ValidationError:
-        return _rpc_error(request_id, -32602, "Invalid params")
+        return _rpc_error(request, request_id, -32602, "Invalid params")
 
     return JSONResponse({"jsonrpc": "2.0", "id": request_id, "result": result}, headers=_HEADERS)

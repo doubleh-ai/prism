@@ -864,11 +864,13 @@ def _futures_lhb_fresh_ttl(payload: dict, now_dt: datetime) -> float:
     return 1800.0
 
 
-async def _warm_lhb(label, request) -> None:
+async def _warm_lhb(label, request) -> bool:
     try:
         await request
     except Exception:
         _log.debug("LHB warmup failed: %s", label, exc_info=True)
+        return False
+    return True
 
 
 def _schedule_futures_lhb_revalidate() -> None:
@@ -909,11 +911,12 @@ async def fetch_futures_lhb(*, force_refresh: bool = False) -> dict:
         return last_good[1] if last_good else payload
 
 
-async def warm_lhb_caches() -> None:
-    await asyncio.gather(
+async def warm_lhb_caches() -> bool:
+    results = await asyncio.gather(
         _warm_lhb("Futures", fetch_futures_lhb()),
         _warm_lhb("A-share", fetch_ashare_lhb()),
     )
+    return all(results)
 
 
 @router.get("/ashare")

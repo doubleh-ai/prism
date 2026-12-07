@@ -1210,13 +1210,14 @@ Object.assign(App, {
     snapshot = snapshot || stream.snapshot;
     stream.following = true; stream.offline = false;
     stream.promise = (async function() {
+      var route = '/api/agent/runs/'+encodeURIComponent(stream.runId)+'/stream';
       try {
         stream.transportController = new AbortController();
-        var response = await fetch('/api/agent/runs/'+encodeURIComponent(stream.runId)+'/stream?after_seq='+(stream.lastSeq || 0), {
+        var response = await fetch(route+'?after_seq='+(stream.lastSeq || 0), {
           method:'GET',credentials:'same-origin',headers:{'Accept':'text/event-stream','X-Requested-With':'XMLHttpRequest'},
           signal:stream.transportController.signal
         });
-        await self._readNativeStream(stream, response, function(frame) { self._applyNativeFrame(stream, frame); });
+        await self._readNativeStream(stream, response, function(frame) { self._applyNativeFrame(stream, frame); }, route);
       } catch(error) {
         if (!stream.cancelled && !stream.terminal) {
           stream.offline = true;
@@ -1363,11 +1364,12 @@ Object.assign(App, {
     return true;
   },
 
-  _readNativeStream: async function(stream, initialResponse, receive) {
+  _readNativeStream: async function(stream, initialResponse, receive, initialRoute) {
     var self = this, response = initialResponse, failure = null, reconnects = 0;
+    var route = initialRoute || '/api/agent/chat/stream';
     var interrupted = function() { return new Error('连接中断，已保留收到的内容。请重新打开原会话查看已保存进度；不会重复提交研究。'); };
     while (!stream.cancelled) {
-      var reader = null, guard = null;
+      var reader = null, guard = null, readingBody = false;
       try {
         if (!response) throw failure || interrupted();
         if (!response.ok || !response.body) {
@@ -1376,6 +1378,7 @@ Object.assign(App, {
           if (response.status === 401) window.location.href = '/login';
           throw unavailable;
         }
+        readingBody = true;
         reader = response.body.getReader(); stream.reader = reader;
         if (App.convId === stream.convId) self._activeReader = reader;
         failure = null;
@@ -1410,8 +1413,16 @@ Object.assign(App, {
           var lines = buffer.split('\n'); buffer = lines.pop() || '';
           for (var i = 0; i < lines.length && !stream.doneReceived && !stream.terminal; i++) line(lines[i]);
         }
-        if (streamTimedOut) failure = new Error('超过 7 分钟没有收到新内容，已尝试恢复原研究记录；不会重复提交研究。');
-      } catch(error) { failure = error; }
+        if (!stream.cancelled && !stream.doneReceived && !stream.terminal) {
+          if (streamTimedOut) throw new Error('超过 7 分钟没有收到新内容，已尝试恢复原研究记录；不会重复提交研究。');
+          throw interrupted();
+        }
+      } catch(err) {
+        failure = err;
+        if (readingBody && !stream.cancelled && !stream.doneReceived && !stream.terminal && self._captureSseDisconnect) {
+          self._captureSseDisconnect(err, route, stream.transportController?.signal);
+        }
+      }
       finally {
         if (guard) clearInterval(guard);
         if (reader) {
@@ -1426,8 +1437,9 @@ Object.assign(App, {
       reconnects += 1; stream.reconnects = reconnects;
       // Read only the original durable run. A transport failure never repeats POST.
       stream.transportController = new AbortController();
+      route = '/api/agent/runs/'+encodeURIComponent(stream.runId)+'/stream';
       try {
-        response = await fetch('/api/agent/runs/'+encodeURIComponent(stream.runId)+'/stream?after_seq='+(stream.lastSeq || 0), {
+        response = await fetch(route+'?after_seq='+(stream.lastSeq || 0), {
           method:'GET', credentials:'same-origin',
           headers:{'Accept':'text/event-stream','X-Requested-With':'XMLHttpRequest'},
           signal:stream.transportController.signal

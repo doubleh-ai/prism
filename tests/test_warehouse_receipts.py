@@ -1,9 +1,12 @@
 import asyncio
+from collections import OrderedDict
 from datetime import date
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from server import futures_inventory as inventory
 from server import warehouse_receipts as receipts
 
 DAY = date(2026, 10, 30)
@@ -63,3 +66,61 @@ async def test_unsupported_exchange_sends_no_request():
         transport=httpx.MockTransport(lambda req: pytest.fail("unexpected fetch"))
     ) as client:
         assert await receipts.read_report(client, "UNSUPPORTED", DAY, 0) == {"status": "not_covered"}
+
+
+@pytest.mark.parametrize("symbol,day", [("CU", date(2026, 11, 20)), ("LC", DAY)])
+async def test_exchange_bytes_shared_across_readers_with_ttl_and_mock_bypass(monkeypatch, symbol, day):
+    clock = 0
+    live_calls = 0
+    mock_calls = 0
+    monkeypatch.setattr(receipts, "_RAW_REPORTS", OrderedDict())
+    monkeypatch.setattr(receipts, "time", SimpleNamespace(monotonic=lambda: clock))
+
+    def response():
+        if symbol == "CU":
+            return httpx.Response(200, text=sample().replace("2026-10-30", day.isoformat()))
+        return httpx.Response(
+            200,
+            json={
+                "code": "0",
+                "param": {"gen_date": [f"{day:%Y%m%d}"]},
+                "data": [
+                    {"varietyOrder": "lc", "variety": "碳酸锂小计", "whAbbr": "", "wbillQty": 17, "diff": -2}
+                ],
+            },
+        )
+
+    class ExchangeTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            nonlocal live_calls
+            live_calls += 1
+            await asyncio.sleep(0)
+            return response()
+
+    def serve_mock(request):
+        nonlocal mock_calls
+        mock_calls += 1
+        return response()
+
+    deadline = asyncio.get_running_loop().time() + 3
+    async with (
+        httpx.AsyncClient(transport=ExchangeTransport()) as first,
+        httpx.AsyncClient(transport=ExchangeTransport()) as other,
+        httpx.AsyncClient(transport=httpx.MockTransport(serve_mock)) as mock,
+    ):
+        results = await asyncio.gather(
+            receipts.read_report(first, symbol, day, deadline),
+            inventory.read_inventory(other, symbol, day, deadline),
+            receipts.read_report(other, symbol, day, deadline),
+        )
+        assert all(row["quantity"] == 17 for row in results)
+        assert live_calls == 1
+        for _ in range(2):
+            assert (await receipts.read_report(mock, symbol, day, deadline))["quantity"] == 17
+        assert mock_calls == 2
+        clock = 119
+        assert (await inventory.read_inventory(first, symbol, day, deadline))["quantity"] == 17
+        assert live_calls == 1
+        clock = 120
+        assert (await receipts.read_report(first, symbol, day, deadline))["quantity"] == 17
+        assert live_calls == 2

@@ -26,6 +26,7 @@ from .models import Fundamentals, KLine, KLineProvenance, PriceAdjustment, Quote
 from .provider import (
     MarketDataProvider,
     NoProviderAvailable,
+    ProviderError,
     ProviderNotFound,
     ProviderUnavailable,
 )
@@ -467,6 +468,59 @@ class ProviderChain:
                 "fundamentals",
             ),
         )
+
+    @async_work("market")
+    async def get_fundamentals_batch(self, tickers: list[str]) -> dict[str, tuple[Fundamentals, bool]]:
+        symbols = list(dict.fromkeys(tickers))
+        results = {}
+        for symbol in symbols:
+            for p in self.providers:
+                key = self._cache_key("fundamentals", p.name, symbol)
+                try:
+                    cached, _ = self.cache.get(key)
+                    if cached is not None:
+                        results[symbol] = Fundamentals(**{**cached, "stale": False}), False
+                        break
+                except (ValueError, TypeError, sqlite3.Error):
+                    continue
+
+        remaining = [symbol for symbol in symbols if symbol not in results]
+        ttl = self.ttls.get("fundamentals", 3600)
+        for p in self.providers:
+            if not remaining:
+                break
+            fetch_batch = getattr(p, "get_fundamentals_batch", None)
+            if not callable(fetch_batch):
+                continue
+            try:
+                fundamentals = await fetch_batch(remaining)
+            except Exception as e:
+                log.warning("market provider %s batch failed: %s: %s", p.name, type(e).__name__, e)
+                continue
+            if not isinstance(fundamentals, dict):
+                continue
+            for symbol in remaining:
+                fund = fundamentals.get(symbol)
+                if not isinstance(fund, Fundamentals):
+                    continue
+                fund = fund.model_copy(update={"stale": False, "source": p.name})
+                key = self._cache_key("fundamentals", p.name, symbol)
+                try:
+                    self.cache.set(key, fund.model_dump(), ttl=ttl)
+                except (ValueError, TypeError, sqlite3.Error) as e:
+                    log.warning("market fundamentals cache write failed for %s: %s", symbol, e)
+                results[symbol] = fund, False
+            remaining = [symbol for symbol in remaining if symbol not in results]
+
+        async def read(symbol: str):
+            try:
+                return await self.get_fundamentals(symbol)
+            except ProviderError:
+                return None
+
+        fallbacks = await asyncio.gather(*(read(symbol) for symbol in remaining))
+        results.update((symbol, value) for symbol, value in zip(remaining, fallbacks, strict=True) if value)
+        return {symbol: results[symbol] for symbol in symbols if symbol in results}
 
     @async_work("market")
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:

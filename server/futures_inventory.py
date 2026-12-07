@@ -1,10 +1,11 @@
 """Read official exchange warrant reports for covered futures products.
 
 Inventory is published as a dated warrant report by each exchange. This module
-normalizes the two covered official sources into one symbol-level observation:
+normalizes covered sources into one symbol-level observation:
 
 * SHFE/INE daily warrant report (HTML since 2025-11-18, legacy JSON before it)
 * CZCE warrant sheet (xlsx since 2025-11-03, legacy text sheet before it)
+* GFEX daily warrant report (JSON subtotals in lots)
 * DCE varieties through the public 99期货 warrant series, in the disclosed lot
   unit with the change labelled as a delta to the previous disclosed row
 
@@ -29,7 +30,7 @@ from zoneinfo import ZoneInfo
 import httpx
 from bs4 import BeautifulSoup
 
-from . import dce_alt, public_network
+from . import dce_alt, public_network, warehouse_receipts
 from .data_availability import source_failure
 from .futures import PRODUCTS
 
@@ -124,9 +125,11 @@ CZCE_SEGMENTS = {
 # The legacy text sheet keys the PTA section by its trading code (TA); the
 # current xlsx sheet keys it by the printed product name (PTA).
 CZCE_LEGACY_SEGMENTS = {"TA": "TA"}
+GFEX_SEGMENTS = warehouse_receipts.GFEX_SEGMENTS
 COVERED = (
     {symbol: "SHFE" for symbol in SHFE_SEGMENTS}
     | {symbol: "CZCE" for symbol in CZCE_SEGMENTS}
+    | {symbol: "GFEX" for symbol in GFEX_SEGMENTS}
     | {symbol: "99QH" for symbol in dce_alt.PRODUCTS}
 )
 
@@ -136,13 +139,9 @@ UNCOVERED_REASONS = {
     "T": "中国金融期货交易所国债期货不设交易所仓单库存",
     "TF": "中国金融期货交易所国债期货不设交易所仓单库存",
     "TS": "中国金融期货交易所国债期货不设交易所仓单库存",
-    "SI": "广州期货交易所仓单日报尚未接入",
-    "LC": "广州期货交易所仓单日报尚未接入",
-    "PS": "广州期货交易所仓单日报尚未接入",
     "AP": "郑州商品交易所现行仓单日报表只披露苹果预报仓单，未披露实际仓单，无官方仓单库存数据源",
     **dict.fromkeys(
         (
-            "JM",
             "J",
             "CS",
             "LH",
@@ -175,8 +174,6 @@ UNCOVERED_REASONS = {
     "IH": "中国金融期货交易所股指期货不设交易所仓单库存",
     "IM": "中国金融期货交易所股指期货不设交易所仓单库存",
     "TL": "中国金融期货交易所国债期货不设交易所仓单库存",
-    "PT": "广州期货交易所仓单日报尚未接入",
-    "PD": "广州期货交易所仓单日报尚未接入",
     "EC": "集运指数（欧线）采用现金交割，不适用实物仓单。",
 }
 
@@ -191,7 +188,12 @@ FAILURE_REASONS = {
     "source_access_denied": "公开仓单数据源拒绝了自动化读取请求",
 }
 
-_SOURCE_NAMES = {"SHFE": "上海期货交易所", "CZCE": "郑州商品交易所", "99QH": dce_alt.SOURCE_NAME}
+_SOURCE_NAMES = {
+    "SHFE": "上海期货交易所",
+    "CZCE": "郑州商品交易所",
+    "GFEX": warehouse_receipts.GFEX_SOURCE_NAME,
+    "99QH": dce_alt.SOURCE_NAME,
+}
 _CACHE_TTL = 300
 _CACHE_PARTIAL_TTL = 30
 _STATIC_TTL = 3600
@@ -205,7 +207,7 @@ _SLOTS = asyncio.Semaphore(2)
 def shfe_report_url(day: date) -> str:
     """Return the published SHFE warrant report for one calendar day."""
     if day >= SHFE_HTML_SINCE:
-        return f"https://www.shfe.com.cn/data/tradedata/future/stockdata/dailystock_{day:%Y%m%d}/ZH/all.html"
+        return warehouse_receipts.report_url(day)
     return f"https://www.shfe.com.cn/data/tradedata/future/dailydata/{day:%Y%m%d}dailystock.dat"
 
 
@@ -591,9 +593,11 @@ def _shfe_segment(parsed: dict, symbol: str) -> tuple[dict, str, tuple[int, int]
 
 
 async def _shfe_report(client, day, deadline):
+    if day >= SHFE_HTML_SINCE:
+        raw = await warehouse_receipts.fetch_shfe_report(client, day, deadline)
+        return await asyncio.to_thread(parse_shfe, raw, day)
     raw = await _fetch(client, shfe_report_url(day), deadline)
-    parser = parse_shfe if day >= SHFE_HTML_SINCE else parse_shfe_json
-    return await asyncio.to_thread(parser, raw, day)
+    return await asyncio.to_thread(parse_shfe_json, raw, day)
 
 
 def _shfe_observation(parsed, symbol, day):
@@ -677,10 +681,20 @@ async def read_czce(client, symbol: str, day: date, deadline: float) -> dict:
         return _failure(day, url, error)
 
 
-async def latest_exchange_tables(symbols, today):
-    """Read a shared report for each of the two exchanges that publish one table."""
+async def read_gfex(client, symbol: str, day: date, deadline: float) -> dict:
+    if symbol not in GFEX_SEGMENTS:
+        return {"status": "not_covered"}
+    report = await warehouse_receipts.read_report(client, symbol, day, deadline)
+    if report["status"] == "unavailable":
+        report["status"] = "inventory_unavailable"
+    return report
 
-    async def scan(covered, load, extract, report_url):
+
+async def latest_exchange_tables(symbols, today):
+    """Read each exchange's shared report for the latest published day."""
+    symbols = tuple(symbols)
+
+    async def scan(covered, load, extract):
         requested = [symbol for symbol in symbols if symbol in covered]
         if not requested:
             return {}
@@ -692,7 +706,7 @@ async def latest_exchange_tables(symbols, today):
                     try:
                         parsed = await load(client, day, loop.time() + 6)
                     except (ValueError, httpx.HTTPError, TimeoutError, RecursionError) as error:
-                        if _failure(day, report_url(day), error)["error_code"] != "report_not_found":
+                        if source_failure(error)["error_code"] != "report_not_found":
                             return {}
                         continue
                     if parsed:
@@ -708,15 +722,16 @@ async def latest_exchange_tables(symbols, today):
         return {}
 
     async with asyncio.TaskGroup() as reports:
-        shfe = reports.create_task(scan(SHFE_SEGMENTS, _shfe_report, _shfe_observation, shfe_report_url))
+        shfe = reports.create_task(scan(SHFE_SEGMENTS, _shfe_report, _shfe_observation))
 
         def czce_observation(parsed, symbol, day):
             return _apple_forecast(parsed, day) if symbol == "AP" else _czce_observation(parsed, symbol, day)
 
-        czce = reports.create_task(
-            scan((*CZCE_SEGMENTS, "AP"), _czce_report, czce_observation, czce_report_url)
+        czce = reports.create_task(scan((*CZCE_SEGMENTS, "AP"), _czce_report, czce_observation))
+        gfex = reports.create_task(
+            scan(GFEX_SEGMENTS, warehouse_receipts.load_gfex, warehouse_receipts.gfex_observation)
         )
-    return {**shfe.result(), **czce.result()}
+    return {**shfe.result(), **czce.result(), **gfex.result()}
 
 
 async def read_inventory(client, symbol: str, day: date, deadline: float) -> dict:
@@ -726,6 +741,8 @@ async def read_inventory(client, symbol: str, day: date, deadline: float) -> dic
         return await read_shfe(client, symbol, day, deadline)
     if source == "CZCE":
         return await read_czce(client, symbol, day, deadline)
+    if source == "GFEX":
+        return await read_gfex(client, symbol, day, deadline)
     if source == "99QH":
         return await dce_alt.read_inventory(client, symbol, day, deadline)
     return _no_report(day, "")

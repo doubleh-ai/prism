@@ -88,6 +88,18 @@ _CLUSTERS = {
         "活动记录标为慢请求，或记录的响应耗时达到 3 秒。",
         "从 `server/activity.py` 定位请求分类，在具体接口检查串行等待、缓存和数据库查询。",
     ),
+    "background.task_failure": (
+        "P1",
+        "后台采集、扫描或推送连续异常",
+        "后台常驻协程、雷达信源、全市场选股扫描或外部消息推送出现连续失败或崩溃。",
+        "在 `server/background_monitor.py`、`server/event_radar.py` 与 `server/indicators/scanner.py` 核查最近失败子任务与上游连通性。",
+    ),
+    "ops.route_misconfigured": (
+        "P1",
+        "模型用途路由指向未就绪模型",
+        "已启用的模型用途路由指向缺少密钥或配置无效的模型槽位，会导致对应投研请求返回 503。",
+        "在 `server/model_routes.py` 与运维台「模型路由与健康」将异常用途切换到已配置凭证的模型。",
+    ),
     "diagnostics.other_anomaly": (
         "P2",
         "其他待归因异常",
@@ -106,6 +118,11 @@ _DIAGNOSTIC_CLUSTERS = {
     "api_http_5xx": "api.server_5xx",
     "server_http_5xx": "api.server_5xx",
     "server_exception": "api.server_5xx",
+    "server_background_loop_error": "background.task_failure",
+    "server_radar_source_degraded": "background.task_failure",
+    "server_scan_job_failed": "background.task_failure",
+    "server_push_delivery_failed": "background.task_failure",
+    "server_model_route_invalid": "ops.route_misconfigured",
 }
 _FRICTION_CLUSTERS = {
     "dsml_tool_recovered": "agent.dsml_tool_recovered",

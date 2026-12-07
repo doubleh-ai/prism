@@ -545,7 +545,8 @@ async def snapshot(symbols: list[str] | None = None) -> dict:
             "high_receipt_to_oi_ratio_min": float(_HIGH_RECEIPTS),
             "backwardation_annualized_roll_yield_pct_min": float(_HIGH_BACKWARDATION),
             "receipt_scope": (
-                "仓单取已披露的品种分项，分母为主力合约持仓。交易所结算价仅比较同日仓单，"
+                "仓单取已披露的品种分项，分母为主力合约持仓。广期所仓单以披露的手数直接比较。"
+                "交易所结算价仅比较同日仓单，"
                 "新浪行情可比较三日内最近披露的仓单并注明日期。"
             ),
             "stale_after_calendar_days": _FRESH_DAYS,

@@ -35,6 +35,7 @@ from .auth import (
 )
 from .auth import login as auth_login
 from .auth import logout as auth_logout
+from .background_monitor import background_loops_health
 from .billing_ops import (
     USER_FEATURE_DEFS,
     AdminBatchUserQuotaUpdateRequest,
@@ -109,9 +110,10 @@ from .industry_router import router as industry_router
 from .journal_hub import init_journal_hub_db
 from .journal_hub import router as journal_hub_router
 from .market.router import router as market_router
+from .mcp_provider import get_mcp_ops_summary
 from .mcp_provider import router as mcp_router
 from .middleware import configure_logging, install_error_handlers, install_request_id_middleware
-from .model_routes import init_model_routes_db
+from .model_routes import init_model_routes_db, inspect_routes_health
 from .model_routes import router as model_routes_router
 from .operations import router as operations_router
 from .portfolio import init_portfolio_db
@@ -471,7 +473,7 @@ async def futures_page(request: Request):
     page = (
         page.replace("__FUTURES_BOOTSTRAP__", bootstrap)
         .replace("__FUTURES_JOURNAL__", journal)
-        .replace("__FUTURES_ACCOUNT__", escape(owner, quote=True) if symbol else "")
+        .replace("__FUTURES_ACCOUNT__", escape(owner, quote=True))
     )
     return HTMLResponse(page, headers={"Cache-Control": "no-store"})
 
@@ -675,14 +677,27 @@ async def api_admin_stats(request: Request):
     return admin_usage_stats()
 
 
+@app.get("/api/admin/mcp-ops")
+async def api_admin_mcp_ops(request: Request):
+    require_admin(request)
+    return get_mcp_ops_summary()
+
+
 @app.get("/api/admin/health")
 async def api_admin_health(request: Request):
     require_admin(request)
     result = admin_health_payload()
     delivery = getattr(request.app.state, "native_diagnostic_delivery", None)
     result["background"] = {
-        "native_diagnostics": delivery.health() if delivery is not None else {"status": "not_started"}
+        "native_diagnostics": delivery.health() if delivery is not None else {"status": "not_started"},
+        **background_loops_health(),
     }
+    try:
+        result["model_routes"] = inspect_routes_health()
+    except Exception:
+        result["model_routes"] = {"status": "unavailable"}
+    if result["model_routes"].get("status") == "degraded":
+        result["ok"] = False
     manager = getattr(request.app.state, "work_manager", None)
     if manager is not None:
         try:

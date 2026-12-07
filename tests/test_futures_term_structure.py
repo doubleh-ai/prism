@@ -7,7 +7,15 @@ from pathlib import Path
 import httpx
 import pytest
 
-from server import cffex_futures, czce_futures, dce_futures, exchange_futures, futures
+from server import (
+    cffex_futures,
+    czce_futures,
+    dce_futures,
+    exchange_futures,
+    futures,
+    gfex_futures,
+    warehouse_receipts,
+)
 from server import futures_inventory as inventory
 from server import futures_term_structure as term
 
@@ -159,6 +167,45 @@ async def test_two_active_months_and_official_czce_warrant_units(monkeypatch, sy
     assert item["warehouse_receipts"]["quantity"] == quantity
     assert item["receipt_to_dominant_oi_ratio"] == round(quantity * lots / 1500, 6)
     assert f"折算 {lots} 手" in item["unit_note"] and item["squeeze_signal"] == "均衡结构"
+
+
+async def test_gfex_curve_compares_official_warrants_in_lots(monkeypatch):
+    rows = [
+        {
+            "varietyOrder": "si",
+            "variety": "工业硅",
+            "delivMonth": month,
+            "close": price,
+            "clearPrice": price,
+            "volumn": volume,
+            "openInterest": oi,
+        }
+        for month, price, volume, oi in [("2612", 11000, 10, 200), ("2701", 10000, 100, 1500)]
+    ]
+
+    def serve(request):
+        if str(request.url) == warehouse_receipts.GFEX_URL:
+            return httpx.Response(
+                200,
+                json={
+                    "code": "0",
+                    "param": {"gen_date": [f"{DAY:%Y%m%d}"]},
+                    "data": [{"varietyOrder": "si", "variety": "工业硅小计", "wbillQty": 120, "diff": -3}],
+                },
+            )
+        assert str(request.url) == gfex_futures.URL
+        return httpx.Response(
+            200, json={"code": "0", "param": {"trade_date": [f"{DAY:%Y%m%d}"]}, "data": rows}
+        )
+
+    mock_network(monkeypatch, serve)
+    (item,) = (await term.snapshot(["SI"]))["items"]
+    assert item["status"] == "available"
+    assert item["warehouse_receipts"]["source_url"] == warehouse_receipts.GFEX_SOURCE_URL
+    assert item["warehouse_receipts"]["source"] == "广州期货交易所"
+    assert item["warehouse_receipts"]["unit"] == "手"
+    assert item["warehouse_receipts"]["change"] == -3
+    assert item["receipt_to_dominant_oi_ratio"] == 0.08
 
 
 async def test_dce_challenge_keeps_other_exchange_and_uncovered_symbols_available_to_read(monkeypatch):

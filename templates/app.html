@@ -13,23 +13,23 @@
       } catch (e) {}
     })();
   </script>
-  <script src="/static/js/agent-settings.js?v=235"></script>
-  <link rel="stylesheet" href="/static/css/app.css?v=235">
-  <link rel="stylesheet" href="/static/css/research-library.css?v=235">
-  <link rel="stylesheet" href="/static/css/research-preferences.css?v=235">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=235">
-  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=235">
+  <script src="/static/js/agent-settings.js?v=236"></script>
+  <link rel="stylesheet" href="/static/css/app.css?v=236">
+  <link rel="stylesheet" href="/static/css/research-library.css?v=236">
+  <link rel="stylesheet" href="/static/css/research-preferences.css?v=236">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=236">
+  <link rel="icon" type="image/svg+xml" sizes="any" href="/static/favicon.svg?v=236">
 </head>
 <body>
 <div class="app-shell" id="appShell" data-mode="market" data-market-subview="quote">
   <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
     <div class="icon-rail-brand" title="Prism">
-      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=235#mark"/></svg>
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=236#mark"/></svg>
       <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
     </div>
 
     <button type="button" class="icon-rail-btn icon-rail-agent-btn" id="railAgentBtn" onclick="App.toggleCopilot()" title="跨全模块随行投研 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="copilotShell" aria-expanded="false">
-      <img src="/static/agent-mark.svg?v=235" width="18" height="18" alt="" aria-hidden="true">
+      <img src="/static/agent-mark.svg?v=236" width="18" height="18" alt="" aria-hidden="true">
       <span class="rail-label">随行 Agent<small class="rail-agent-sub">跨模块</small></span>
     </button>
     <span class="rail-section-label">研究空间</span>
@@ -116,7 +116,7 @@
         <span class="radar-pill-text" id="radarTopbarText">风向 · 巡检中</span>
       </button>
       <button type="button" class="topbar-agent-pill" id="topbarAgentBtn" onclick="App.toggleCopilot()" title="唤起或收起跨模块随行 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="copilotShell" aria-expanded="false">
-        <img src="/static/agent-mark.svg?v=235" width="16" height="16" alt="" aria-hidden="true">
+        <img src="/static/agent-mark.svg?v=236" width="16" height="16" alt="" aria-hidden="true">
         <span class="topbar-agent-pill__text" id="topbarAgentText">随行 Agent · 已联动行情</span>
         <span class="topbar-agent-pill__mobile" aria-hidden="true">Agent</span>
         <kbd class="topbar-agent-pill__kbd" aria-hidden="true">⌘K</kbd>
@@ -343,7 +343,7 @@
 <!-- ═══ Cross-Module Resizable Omni-Agent Copilot ═══ -->
 <button type="button" id="copilotLauncher" class="copilot-launcher agent-entry-launcher" onclick="App.openCopilot('docked')" aria-label="唤起跨模块随行 Agent" aria-controls="copilotShell" aria-expanded="false" aria-describedby="copilotLauncherSub">
   <span class="agent-entry-chevron" aria-hidden="true">◁</span>
-  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=235" width="30" height="30" alt="" aria-hidden="true"></span>
+  <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=236" width="30" height="30" alt="" aria-hidden="true"></span>
   <span class="copilot-launcher__meta">
     <span>随行 Agent</span>
     <span class="copilot-launcher__sub agent-entry-edge">跨模块协同 · ⌘K</span>
@@ -364,7 +364,7 @@
   <div class="copilot-resizer" id="copilotResizer" role="separator" aria-orientation="vertical" title="左右拖拽调整 Agent 窗口宽度 · 双击恢复默认"></div>
   <div class="copilot-hd">
     <div class="copilot-hd__left">
-      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=235" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
+      <span class="copilot-brand"><img src="/static/agent-mark.svg?v=236" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
       <button type="button" class="copilot-pill-btn agent-header-summary" id="copilotUnifiedSummaryBtn" onclick="App.openCopilotSettings()" aria-haspopup="dialog">全域随行</button>
     </div>
     <div class="copilot-hd__right">
@@ -541,28 +541,28 @@ __AGENT_SETTINGS__
   <nav id="researchTabs" class="workbench-dialog-tabs" role="tablist" aria-label="研究视图"><button role="tab" data-research-tab="overview">研究概览</button><button role="tab" data-research-tab="report">网页研报</button><button role="tab" data-research-tab="evidence">来源证据</button><button role="tab" data-research-tab="industry">产业关系</button></nav>
   <div class="research-layout"><main id="researchBody" class="workbench-dialog-body"></main><aside id="researchEvidence" class="research-evidence-drawer" aria-label="证据详情" hidden></aside></div>
 </dialog>
-<script src="/static/lib/marked.min.js?v=235"></script>
-<script src="/static/lib/echarts.min.js?v=235" async></script>
-<script src="/static/js/app.util.js?v=235"></script>
-<script src="/static/js/app.chat-render.js?v=235"></script>
-<script src="/static/js/app.core.js?v=235"></script>
-<script src="/static/js/app.diagnostics.js?v=235"></script>
-<script src="/static/js/app.chat.js?v=235"></script>
-<script src="/static/js/app.market.js?v=235"></script>
-<script src="/static/js/app.reports.js?v=235"></script>
-<script src="/static/js/app.indicators.js?v=235"></script>
-<script src="/static/js/app.screener.js?v=235"></script>
-<script src="/static/js/app.indicator-chart.js?v=235"></script>
-<script src="/static/js/app.release.js?v=235"></script>
-<script src="/static/js/app.tour.js?v=235"></script>
-<script src="/static/js/app.workbench.js?v=235"></script>
-<script src="/static/js/app.research.js?v=235"></script>
-<script src="/static/js/app.hub.js?v=235"></script>
-<script src="/static/js/app.copilot.js?v=235"></script>
-<script src="/static/js/app.radar.js?v=235"></script>
-<script src="/static/js/app.intel.js?v=235"></script>
-<script src="/static/js/app.lhb.js?v=235"></script>
-<script src="/static/js/app.omnijump.js?v=235"></script>
+<script src="/static/lib/marked.min.js?v=236"></script>
+<script src="/static/lib/echarts.min.js?v=236" async></script>
+<script src="/static/js/app.util.js?v=236"></script>
+<script src="/static/js/app.chat-render.js?v=236"></script>
+<script src="/static/js/app.core.js?v=236"></script>
+<script src="/static/js/app.diagnostics.js?v=236"></script>
+<script src="/static/js/app.chat.js?v=236"></script>
+<script src="/static/js/app.market.js?v=236"></script>
+<script src="/static/js/app.reports.js?v=236"></script>
+<script src="/static/js/app.indicators.js?v=236"></script>
+<script src="/static/js/app.screener.js?v=236"></script>
+<script src="/static/js/app.indicator-chart.js?v=236"></script>
+<script src="/static/js/app.release.js?v=236"></script>
+<script src="/static/js/app.tour.js?v=236"></script>
+<script src="/static/js/app.workbench.js?v=236"></script>
+<script src="/static/js/app.research.js?v=236"></script>
+<script src="/static/js/app.hub.js?v=236"></script>
+<script src="/static/js/app.copilot.js?v=236"></script>
+<script src="/static/js/app.radar.js?v=236"></script>
+<script src="/static/js/app.intel.js?v=236"></script>
+<script src="/static/js/app.lhb.js?v=236"></script>
+<script src="/static/js/app.omnijump.js?v=236"></script>
 <div id="agentCursorStage" class="agent-cursor-stage" aria-hidden="true" hidden>
   <div id="agentVirtualCursor" class="agent-virtual-cursor">
     <svg class="agent-virtual-cursor__arrow" width="22" height="22" viewBox="0 0 24 24" fill="none">
@@ -574,6 +574,6 @@ __AGENT_SETTINGS__
     </span>
   </div>
 </div>
-<script src="/static/js/app.action-bus.js?v=235"></script>
+<script src="/static/js/app.action-bus.js?v=236"></script>
 </body>
 </html>

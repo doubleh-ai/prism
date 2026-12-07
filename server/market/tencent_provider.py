@@ -1,10 +1,11 @@
 """Tencent + Sina direct-HTTP market data provider (from TradingAgents-astock).
 
-Uses Tencent qt.gtimg.cn for real-time quotes (batch, sub-100ms) and
-Sina money.finance.sina.com.cn for daily K-line. Release acceptance checks
-their actual reachability separately from this provider implementation.
+Uses Tencent qt.gtimg.cn for real-time quotes and Sina for daily K-line and
+disclosed financial indicators. Release acceptance checks their actual
+reachability separately from this provider implementation.
 """
 
+import asyncio
 import bisect
 import json
 import logging
@@ -14,7 +15,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import date, datetime
 
 from .. import public_network
 from ..work_lifecycle import get_manager
@@ -26,6 +27,8 @@ from .resample import daily_fetch_limit, resample_kline
 log = logging.getLogger("stock-app")
 
 _TENCENT_URL = "https://qt.gtimg.cn/q="
+_SINA_INDICATORS_URL = "https://hq.sinajs.cn/list="
+_SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"([^"\r\n]*)"')
 _SINA_KLINE_URL = (
     "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 )
@@ -140,6 +143,63 @@ def _fetch_tencent_quotes(codes: list[str], timeout: float = 8) -> dict:
         fields = m.group(2).split("~")
         ticker = fields[2] if len(fields) > 2 else code_prefixed
         result[ticker] = fields
+    return result
+
+
+def _finite_float(raw: str) -> float | None:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _fetch_sina_financial_indicators(tickers: list[str], timeout: int = 4) -> dict[str, dict]:
+    """Read disclosed equity financials in batches, and keep valuation reads usable offline."""
+    symbols = [
+        _sina_symbol(ticker)
+        for ticker in dict.fromkeys(tickers)
+        if re.fullmatch(r"[0-9]{6}", ticker) and not _EXCHANGE_TRADED_FUND_RE.fullmatch(ticker)
+    ]
+    result = {}
+    for offset in range(0, len(symbols), 50):
+        batch = symbols[offset : offset + 50]
+        req = urllib.request.Request(
+            _SINA_INDICATORS_URL + ",".join(f"{symbol}_i" for symbol in batch),
+            headers={"Referer": "https://finance.sina.com.cn", "User-Agent": "Mozilla/5.0"},
+        )
+        try:
+            body = _fetch_public(req, timeout).decode("gb18030")
+        except Exception:
+            continue
+        requested = set(batch)
+        for row in _SINA_INDICATOR_ROW.finditer(body):
+            symbol, payload = row.groups()
+            if symbol not in requested:
+                continue
+            parts = payload.split(",")
+            if len(parts) <= 39 or (parts[30] and parts[30] != "EQA"):
+                continue
+            report = parts[39].split("|")
+            period = report[0]
+            if len(report) < 4 or not re.fullmatch(r"20\d{6}", period):
+                continue
+            try:
+                reporting_period = date.fromisoformat(period).isoformat()
+            except ValueError:
+                continue
+            roe = _finite_float(report[6]) if len(report) > 6 else None
+            ticker = symbol[2:]
+            result[ticker] = {
+                "reporting_period": reporting_period,
+                "net_profit": _finite_float(report[1]),
+                "revenue": _finite_float(report[3]),
+                "roe": roe if roe is not None else _finite_float(parts[16]),
+                "original_source_url": (
+                    "https://vip.stock.finance.sina.com.cn/corp/go.php/"
+                    f"vFD_FinancialGuideLine/stockid/{ticker}/displaytype/4.phtml"
+                ),
+            }
     return result
 
 
@@ -436,26 +496,47 @@ class TencentProvider:
     async def get_fundamentals(self, ticker: str) -> Fundamentals:
         if is_futures_continuous_ticker(ticker):
             raise ProviderUnavailable("tencent: fundamentals not applicable to futures")
-        try:
-            quotes = await get_manager().run_blocking("market", _fetch_tencent_quotes, [ticker], 8)
-        except ProviderUnavailable:
-            raise
+        quotes, financials = await self._fetch_fundamentals_sources([ticker])
         if ticker not in quotes:
             raise ProviderNotFound(f"tencent: no fundamentals quote for {ticker}")
-        f = quotes[ticker]
-        name = f[1] if len(f) > 1 and f[1] else ticker
+        return self._parse_fundamentals(ticker, quotes[ticker], financials.get(ticker))
+
+    async def get_fundamentals_batch(self, tickers: list[str]) -> dict[str, Fundamentals]:
+        symbols = [ticker for ticker in dict.fromkeys(tickers) if not is_futures_continuous_ticker(ticker)]
+        if not symbols:
+            return {}
+        quotes, financials = await self._fetch_fundamentals_sources(symbols)
+        result = {}
+        for ticker in symbols:
+            if ticker not in quotes:
+                continue
+            try:
+                result[ticker] = self._parse_fundamentals(ticker, quotes[ticker], financials.get(ticker))
+            except (ProviderUnavailable, ValueError):
+                continue
+        return result
+
+    @staticmethod
+    async def _fetch_fundamentals_sources(tickers: list[str]) -> tuple[dict, dict[str, dict]]:
+        manager = get_manager()
+        quote_fetch = manager.run_blocking("market", _fetch_tencent_quotes, tickers, 8)
+        if all(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) for ticker in tickers):
+            return await quote_fetch, {}
+        quotes, financials = await asyncio.gather(
+            quote_fetch,
+            manager.run_blocking("market", _fetch_sina_financial_indicators, tickers, 4),
+        )
+        return quotes, financials
+
+    def _parse_fundamentals(
+        self, ticker: str, fields: list[str], fin_extra: dict | None = None
+    ) -> Fundamentals:
+        name = fields[1] if len(fields) > 1 and fields[1] else ticker
+        is_fund = bool(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) or "ETF" in name.upper())
+        financials = {} if is_fund or fin_extra is None else fin_extra
 
         def _opt_float(idx: int) -> float | None:
-            if len(f) <= idx:
-                return None
-            raw = f[idx].strip()
-            if not raw:
-                return None
-            try:
-                val = float(raw)
-                return val if math.isfinite(val) else None
-            except ValueError:
-                return None
+            return _finite_float(fields[idx]) if len(fields) > idx else None
 
         pe_ttm = _opt_float(39)
         pe_static = _opt_float(53)
@@ -463,19 +544,20 @@ class TencentProvider:
         market_cap_yi = _opt_float(45)
         market_cap = market_cap_yi * 1e8 if market_cap_yi is not None and market_cap_yi > 0 else None
         accounting_scope = "腾讯实时行情估值快照"
+        if financials:
+            accounting_scope = "腾讯实时行情估值快照及新浪财经披露财务指标"
         if pe_ttm is None and pe_static is None and pb is None:
-            is_fund = bool(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) or "ETF" in name.upper())
             if is_fund and (_opt_float(3) or 0) > 0:
                 if market_cap is None:
                     float_market_cap_yi = _opt_float(44)
                     if float_market_cap_yi is not None and float_market_cap_yi > 0:
                         market_cap = float_market_cap_yi * 1e8
                 accounting_scope = "场内基金/ETF实时行情快照（无个股财报PE/PB口径）"
-            elif market_cap is None:
+            elif market_cap is None and not financials:
                 raise ProviderUnavailable("tencent: fundamentals fields unavailable in quote payload")
         retrieved_at = int(time.time())
-        data_timestamp = market_timestamp(f[30], "%Y%m%d%H%M%S") if len(f) > 30 else None
-        currency = f[82].strip() if len(f) > 82 and f[82].strip() else "CNY"
+        data_timestamp = market_timestamp(fields[30], "%Y%m%d%H%M%S") if len(fields) > 30 else None
+        currency = fields[82].strip() if len(fields) > 82 and fields[82].strip() else "CNY"
         return Fundamentals(
             ticker=ticker,
             name=name,
@@ -486,11 +568,11 @@ class TencentProvider:
             timestamp=data_timestamp or retrieved_at,
             data_timestamp=data_timestamp,
             retrieved_at=retrieved_at,
-            reporting_period=None,
             currency=currency,
             monetary_unit="元",
             accounting_scope=accounting_scope,
             source=self.name,
+            **financials,
         )
 
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:

@@ -1,9 +1,9 @@
 """Official exchange warrant reports for the covered futures products.
 
 Warrant quantities come from exchange-published reports, never from a platform
-estimate. These tests pin the two real formats (SHFE HTML and legacy JSON, CZCE
-xlsx and legacy GB18030 text), the explicit unavailability of uncovered products,
-and the rule that two data dates never share one observation or document.
+estimate. These tests pin the SHFE, CZCE and GFEX reports, the explicit
+unavailability of uncovered products, and the rule that two data dates never
+share one observation or document.
 """
 
 import asyncio
@@ -14,7 +14,7 @@ import httpx
 import pytest
 
 from server import futures_inventory as inventory
-from server import public_network
+from server import public_network, warehouse_receipts
 from server.database import get_db
 from server.futures import PRODUCTS
 from server.futures_inventory import parse_czce_text, parse_czce_xlsx, parse_shfe, parse_shfe_json
@@ -302,16 +302,106 @@ async def test_uncovered_products_never_fetch_and_never_estimate(monkeypatch):
     monkeypatch.setattr(
         public_network, "async_client", lambda **kwargs: pytest.fail("no network for uncovered products")
     )
-    for symbol in ("IF", "IC", "T", "TF", "TS", "AP", "SI", "LC", "PS"):
+    for symbol in ("IF", "IC", "T", "TF", "TS", "IH", "IM", "TL", "AP"):
         value = await inventory.snapshot(symbol)
         assert value["status"] == "inventory_unavailable"
         assert value["symbol"] == symbol
         assert "quantity" not in value and "change" not in value
         assert value["gaps"]
     assert "中国金融期货交易所" in (await inventory.snapshot("IF"))["reason"]
-    assert "广州期货交易所" in (await inventory.snapshot("SI", "2026-11-20"))["reason"]
     assert "苹果预报仓单" in (await inventory.snapshot("AP", "2026-11-20"))["reason"]
     assert "国债期货不设交易所仓单库存" in (await inventory.snapshot("TS"))["reason"]
+
+
+async def test_gfex_latest_exchange_tables_and_snapshot_step_over_empty_dates(monkeypatch):
+    requests = []
+    totals = [
+        {"varietyOrder": code.upper(), "variety": label, "whAbbr": "", "wbillQty": i, "diff": "-2"}
+        for i, (code, label) in enumerate(inventory.GFEX_SEGMENTS.values())
+    ]
+    totals.append({**totals[0], "whAbbr": "仓库", "wbillQty": 500})
+
+    def serve(request):
+        assert request.method == "POST"
+        assert str(request.url) == warehouse_receipts.GFEX_URL
+        assert request.headers["referer"] == warehouse_receipts.GFEX_SOURCE_URL
+        assert request.headers["user-agent"] == "Mozilla/5.0"
+        assert request.headers["accept-encoding"] == "identity"
+        assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+        day = request.content.decode("ascii").removeprefix("gen_date=")
+        requests.append(day)
+        assert day in {"20261120", "20261121"}
+        return httpx.Response(
+            200, json={"code": "0", "param": {"gen_date": [day]}, "data": totals if day == "20261120" else []}
+        )
+
+    monkeypatch.setattr(
+        public_network,
+        "async_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    )
+    saturday = date(2026, 11, 21)
+    monkeypatch.setattr(inventory, "_today", lambda: saturday)
+    rows = await inventory.latest_exchange_tables(iter(inventory.GFEX_SEGMENTS), saturday)
+    assert set(rows) == {"LC", "SI", "PS", "PT", "PD"}
+    assert requests == ["20261121", "20261120"]
+    for i, (symbol, row) in enumerate(rows.items()):
+        assert inventory.COVERED[symbol] == "GFEX"
+        assert row["data_as_of"] == "2026-11-20"
+        assert (row["quantity"], row["change"], row["unit"]) == (i, -2, "手")
+        assert row["source_name"] == "广州期货交易所"
+        assert row["source_url"] == warehouse_receipts.GFEX_SOURCE_URL
+
+    result = await inventory.snapshot("LC")
+    assert result["quantity"] == 0 and result["source"]["name"] == "广州期货交易所"
+    assert [row["error_code"] for row in result["source_attempts"]] == ["report_not_found", None]
+    assert (await inventory.snapshot("LC", saturday.isoformat()))["error_code"] == "report_not_found"
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"code": 0},
+        {"param": {"gen_date": ["20261119"]}},
+        {"param": {"gen_date": "20261120"}},
+        {"data": {}},
+        {"data": [None]},
+    ],
+)
+async def test_gfex_invalid_response_is_unavailable(patch):
+    def serve(request):
+        return httpx.Response(
+            200, json={"code": "0", "param": {"gen_date": ["20261120"]}, "data": [], **patch}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        row = await inventory.read_gfex(client, "LC", SHFE_DAY, _deadline())
+    assert row["status"] == "inventory_unavailable" and row["error_code"] == "invalid_source_data"
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"wbillQty": -1},
+        {"wbillQty": True},
+        {"wbillQty": 1.5},
+        {"diff": ""},
+        {"diff": 1.25},
+        {"whAbbr": "仓库"},
+    ],
+)
+async def test_gfex_invalid_subtotal_is_unavailable(patch):
+    subtotal = {"varietyOrder": "lc", "variety": "碳酸锂小计", "whAbbr": "", "wbillQty": 17, "diff": -2}
+
+    def serve(request):
+        return httpx.Response(
+            200, json={"code": "0", "param": {"gen_date": ["20261120"]}, "data": [{**subtotal, **patch}]}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        row = await inventory.read_gfex(client, "LC", SHFE_DAY, _deadline())
+    assert row["status"] == "inventory_unavailable" and row["error_code"] == "invalid_source_data"
+    assert "quantity" not in row and "change" not in row
 
 
 @pytest.mark.parametrize("observed", ["2026/11/20", "20261120", "2026-13-01"])
@@ -500,7 +590,8 @@ def test_inventory_capability_is_a_read_only_futures_tool():
     assert any(row["id"] == "futures_inventory" for row in native_catalog())
 
 
-async def test_dce_products_read_public_series_with_lot_unit(monkeypatch):
+@pytest.mark.parametrize("symbol,product_id", [("M", "63"), ("JM", "75")])
+async def test_dce_products_read_public_series_with_lot_unit(monkeypatch, symbol, product_id):
     from server import dce_alt
 
     dce_alt._TOKEN.update(value="", expires=0.0)
@@ -512,6 +603,7 @@ async def test_dce_products_read_public_series_with_lot_unit(monkeypatch):
             return httpx.Response(
                 200, headers={"_pcc": "_pcc_" + "a" * 170, "_pcc_expire": "1797953247303"}, content=b""
             )
+        assert request.url.params["productId"] == product_id
         return httpx.Response(
             200,
             json={
@@ -526,7 +618,7 @@ async def test_dce_products_read_public_series_with_lot_unit(monkeypatch):
         "async_client",
         lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(serve)),
     )
-    value = await inventory.snapshot("M", "2026-11-20")
+    value = await inventory.snapshot(symbol, "2026-11-20")
     assert value["status"] == "collected" and value["unit"] == "手" and value["quantity"] == 45559
     assert value["change"] == -634 and value["change_basis"] == "delta_vs_previous_disclosed_row"
     assert value["source"]["name"] == "99期货"
