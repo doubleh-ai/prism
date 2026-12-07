@@ -203,10 +203,14 @@
   });
   document.addEventListener('click',function(event){
     var link=event.target.closest('a[data-knowledge-claim]');
-    if(!link || event.defaultPrevented || event.button>0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)return;
+    if (!link || event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+        event.shiftKey || event.altKey || (link.target && link.target.toLowerCase() !== '_self') ||
+        link.hasAttribute('download')) return;
+    var openClaim = typeof App._openKnowledgeClaim === 'function';
+    if (!openClaim && !App.navigateInternalUrl(link.getAttribute('href'))) return;
     event.preventDefault();
     var dialog=document.getElementById('researchDialog');if(dialog && dialog.open)dialog.close();
-    App._openKnowledgeClaim(link.dataset.knowledgeClaim);
+    if (openClaim) App._openKnowledgeClaim(link.dataset.knowledgeClaim);
   });
   document.addEventListener('change',function(event){
     if(event.target.id==='researchRevisionSelect'){App._researchSelectedRevision=event.target.value;App._renderResearch();}

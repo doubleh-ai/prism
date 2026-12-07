@@ -14,17 +14,17 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=230">
-  <link rel="stylesheet" href="/static/css/portal.css?v=230">
-  <link rel="stylesheet" href="/static/css/futures.css?v=230">
-  <link rel="stylesheet" href="/static/css/copilot.css?v=230">
-  <script src="/static/js/futures-brief.js?v=230" defer></script>
-  <script src="/static/js/futures.js?v=230" defer></script>
-  <script src="/static/js/agent-settings.js?v=230" defer></script>
-  <script src="/static/js/futures-copilot.js?v=230" defer></script>
-  <script src="/static/js/app.radar.js?v=230" defer></script>
-  <script src="/static/js/app.intel.js?v=230" defer></script>
-  <script src="/static/js/app.omnijump.js?v=230" defer></script>
+  <script src="/static/js/agent-settings.js?v=233"></script>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg?v=233">
+  <link rel="stylesheet" href="/static/css/portal.css?v=233">
+  <link rel="stylesheet" href="/static/css/futures.css?v=233">
+  <link rel="stylesheet" href="/static/css/copilot.css?v=233">
+  <script src="/static/js/futures-brief.js?v=233" defer></script>
+  <script src="/static/js/futures.js?v=233" defer></script>
+  <script src="/static/js/futures-copilot.js?v=233" defer></script>
+  <script src="/static/js/app.radar.js?v=233" defer></script>
+  <script src="/static/js/app.intel.js?v=233" defer></script>
+  <script src="/static/js/app.omnijump.js?v=233" defer></script>
 </head>
 <body class="futures-with-rail">
   <a class="skip-link" href="#main">跳至主要内容</a>
@@ -32,12 +32,12 @@
   <div class="futures-shell" id="futuresShell">
     <nav class="icon-rail" id="iconRail" aria-label="研究空间导航">
       <a class="icon-rail-brand" href="/prism" title="Prism">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=230#mark"/></svg>
+        <svg width="28" height="28" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true" focusable="false"><use href="/static/prism-mark.svg?v=233#mark"/></svg>
         <span class="rail-brand-word">Prism<small>RESEARCH</small></span>
       </a>
 
       <button type="button" class="icon-rail-btn icon-rail-agent-btn" id="futuresRailAgentBtn" onclick="PrismFuturesCopilot.toggle()" title="跨全模块随行投研 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
-        <img src="/static/agent-mark.svg?v=230" width="18" height="18" alt="" aria-hidden="true">
+        <img src="/static/agent-mark.svg?v=233" width="18" height="18" alt="" aria-hidden="true">
         <span class="rail-label">随行 Agent<small class="rail-agent-sub">跨模块</small></span>
       </button>
       <span class="rail-section-label">研究空间</span>
@@ -101,7 +101,7 @@
             <span class="radar-pill-text" id="radarTopbarText">风向 · 巡检中</span>
           </button>
           <button type="button" class="topbar-agent-pill" id="futuresTopbarAgentBtn" onclick="PrismFuturesCopilot.toggle()" title="唤起或收起跨模块随行 Agent (⌘K)" aria-label="跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
-            <img src="/static/agent-mark.svg?v=230" width="16" height="16" alt="" aria-hidden="true">
+            <img src="/static/agent-mark.svg?v=233" width="16" height="16" alt="" aria-hidden="true">
             <span class="topbar-agent-pill__text" id="futuresTopbarAgentText">随行 Agent · 已联动期货</span>
             <span class="topbar-agent-pill__mobile" aria-hidden="true">Agent</span>
             <kbd class="topbar-agent-pill__kbd" aria-hidden="true">⌘K</kbd>
@@ -162,7 +162,7 @@
   </div>
   <button type="button" class="copilot-launcher agent-entry-launcher" id="futuresCopilotLauncher" onclick="PrismFuturesCopilot.open('docked')" aria-label="打开跨模块随行 Agent" aria-controls="futuresCopilotShell" aria-expanded="false">
     <span class="agent-entry-chevron" aria-hidden="true">◁</span>
-    <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=230" width="30" height="30" alt="" aria-hidden="true"></span>
+    <span class="copilot-launcher__spark"><img src="/static/agent-mark.svg?v=233" width="30" height="30" alt="" aria-hidden="true"></span>
     <span class="copilot-launcher__meta agent-entry-edge">
       <span>随行 Agent</span>
       <span class="copilot-launcher__sub">跨模块协同 · ⌘K</span>
@@ -177,6 +177,63 @@
     </span>
     <span class="agent-entry-invoke">立即唤起 <kbd aria-hidden="true">⌘K</kbd></span>
   </button>
+  <aside class="copilot-shell" id="futuresCopilotShell" data-copilot-state="closed" aria-label="随行投研 Agent">
+    <div class="copilot-resizer" id="futuresCopilotResizer" role="separator" aria-orientation="vertical" title="左右拖拽调整 Agent 窗口宽度 · 双击恢复默认"></div>
+    <div class="copilot-hd">
+      <div class="copilot-hd__left">
+        <span class="copilot-brand"><img src="/static/agent-mark.svg?v=233" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>
+        <button type="button" class="copilot-pill-btn agent-header-summary" id="futuresUnifiedSummaryBtn" title="打开 Agent 控制中心" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">全域随行</button>
+      </div>
+      <div class="copilot-hd__right">
+        <button type="button" class="copilot-icon-btn" id="futuresNewConvBtn" title="新建会话">＋</button>
+        <button type="button" class="copilot-icon-btn copilot-settings-btn" id="futuresSettingsBtn" title="Agent 控制中心与全局设置" aria-label="Agent 设置" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span>设置</span>
+        </button>
+        <button type="button" class="copilot-icon-btn" id="futuresWideBtn" title="宽屏/标准切换">⇔</button>
+        <button type="button" class="copilot-icon-btn" id="futuresCloseCopilot" title="收起 (⌘K)">✕</button>
+      </div>
+    </div>
+    <div class="copilot-ctx-bar" id="futuresCopilotCtxBar" hidden>
+      <div class="copilot-ctx-top">
+        <span class="copilot-ctx-label" id="futuresCopilotCtxLabel">当前关联：期货研究</span>
+        <button type="button" class="cp-ctx-reset" id="futuresCtxResetBtn">新话题</button>
+      </div>
+    </div>
+    <div class="copilot-proposal-bar" id="futuresProposalBar" hidden></div>
+    <div class="msgs-wrap"><div id="futuresCopilotMsgs" class="msgs"></div></div>
+    <div class="input-zone">
+      <div id="futuresModelNotice" class="research-status-notice cp-model-notice" role="status" hidden></div>
+      <div class="composer">
+        <div id="fcpImageStrip" class="composer-img-strip" hidden></div>
+        <input type="file" id="fcpImageInput" accept="image/png,image/jpeg,image/webp" hidden>
+        <textarea id="futuresCopilotInput" rows="2" placeholder="输入当前品种问题或 Ctrl+V 粘贴图表截图…"></textarea>
+        <div class="composer-bar">
+          <div class="composer-bar__left">
+            <div class="copilot-speed-toggle" id="futuresSpeedToggle" role="group" aria-label="响应速度模式">
+              <button type="button" class="speed-opt active" data-fcp-speed="compact" title="敏捷随行：快速直出核心结论">敏捷</button>
+              <button type="button" class="speed-opt" data-fcp-speed="deep" title="深度研报：全链条数据核验推演">深度</button>
+            </div>
+            <select id="futuresCopilotModel" hidden></select>
+            <button type="button" class="cmp-tool-btn" id="fcpImgBtn" title="粘贴或选择图片（当轮瞬时识别，原图阅后即焚不入库）">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><circle cx="5.5" cy="6.2" r="1.1" fill="currentColor"/><path d="M2.5 11.8l3.2-3 2.4 2.1 2.5-2.6 2.9 3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>附图</span>
+            </button>
+          </div>
+          <div class="composer-bar__right">
+            <button type="button" class="cmp-tool-btn" id="fcpFeedbackBtn" title="上报界面异常或产品建议（独立通道，不占对话上下文）">
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2l6 10.6H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.4v3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.2" r="0.7" fill="currentColor"/></svg>
+              <span>反馈</span>
+            </button>
+            <button type="button" id="futuresCopilotSend" class="cmp-send" title="发送 (Enter)">
+              <span>发送</span>
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
   __AGENT_SETTINGS__
 </body>
 </html>

@@ -248,15 +248,21 @@ async function marketDatesDoNotDependOnBrowserTimezone() {
     {ts:midnight,open:11,close:12,low:10,high:13,volume:200},
   ]);
   for(const axis of chartOptions.xAxis)assert.equal(JSON.stringify(axis.data),JSON.stringify(['2026-01-01','2026-10-21']));
-  const card=element();doc.getElementById('marketPanelInner').querySelector=selector=>selector==='.market-quote-card'?card:null;
+  const card=element(), quoteElements=new Map();
+  card.querySelector=selector=>{
+    if(!quoteElements.has(selector))quoteElements.set(selector,element());
+    return quoteElements.get(selector);
+  };
+  doc.getElementById('marketPanelInner').querySelector=selector=>selector==='.market-quote-card'?card:null;
   app.api=async url=>{
     assert.equal(url,'/api/quote/600000');
     return {ok:true,json:async()=>({name:'600000',price:12,data_timestamp:midnight,data_kind:'daily_close',source:'fixture'})};
   };
   await app._renderQuoteCard('600000','测试股票');
-  assert(card.innerHTML.includes('行情日期（日线收盘数据）：2026/10/21 北京时间'));
-  assert(!card.innerHTML.includes('00:00'),'a daily close is a date, not a midnight realtime quote');
-  assert(!card.innerHTML.includes('行情时间：'));
+  const quote=card.querySelector('.market-qc-data').innerHTML;
+  assert(quote.includes('行情日期（日线收盘数据）：2026/10/21 北京时间'));
+  assert(!quote.includes('00:00'),'a daily close is a date, not a midnight realtime quote');
+  assert(!quote.includes('行情时间：'));
 }
 async function completedAnalysisUsesRecordedDuration() {
   const {context,app,doc}=environment();

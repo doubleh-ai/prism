@@ -486,12 +486,14 @@ async function datedComparisonStaysBoundToTheVisibleSelection() {
 async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = false) {
   const nodes = new Map();
   const requests = [];
+  const framesToPaint = [];
+  let finishMe;
   let finishConversation;
   let finishReplay;
   let cancelledRun;
   const frames = (data) => new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n');
   const session = new Map([['prism_copilot_state', 'docked'], ['prism_active_conv:synthetic-A', 'shared-conv']]);
-  const persisted = new Map([['prism-copilot-mode', 'deep']]);
+  const persisted = new Map([['prism-copilot-mode', 'deep'], ['prism-copilot-width', '530']]);
   const template = fs.readFileSync('templates/futures.html', 'utf8');
   assert.match(template, /id="futuresCopilotModTag">已联动：期货/);
   assert.match(template, /id="futuresCopilotLauncherSubHint"/);
@@ -524,6 +526,10 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
     return nodes.get(id);
   }
   const messages = byId('futuresCopilotMsgs');
+  const shell = byId('futuresCopilotShell');
+  const launcher = byId('futuresCopilotLauncher');
+  const templateShell = template.match(/<aside[^>]*id="futuresCopilotShell"[^>]*>([\s\S]*?)<\/aside>/);
+  assert.ok(templateShell);
   const card = makeElement('section');
   const dialog = byId('copilotSettingsDialog');
   const personaStatus = makeElement('small');
@@ -542,6 +548,8 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
   const context = {
     console,
     location,
+    innerWidth: 1440,
+    requestAnimationFrame: callback => framesToPaint.push(callback),
     addEventListener() {},
     document: {
       readyState: 'complete',
@@ -593,29 +601,41 @@ async function futuresCopilotSharesSettingsAndConversation(unexpectedClose = fal
         ] },
       }[path];
       const reply = { ok: payload !== undefined, json: async () => payload };
+      if (path === '/api/me') {
+        return new Promise((resolve) => { finishMe = () => resolve(reply); });
+      }
       if (path === '/api/convs/shared-conv') {
         return new Promise((resolve) => { finishConversation = () => resolve(reply); });
       }
       return Promise.resolve(reply);
     },
   };
+  context.document.documentElement.style.setProperty = (name, value) => {
+    context.document.documentElement.style[name] = value;
+  };
   context.window = context;
   vm.createContext(context);
   for (const file of ['agent-settings.js', 'futures-copilot.js']) {
     vm.runInContext(fs.readFileSync('static/js/' + file, 'utf8'), context, { filename: file });
   }
-  await tick();
-  const root = context.document.documentElement.dataset;
-  assert.equal(root.agentEntry, 'spotlight');
-  const launcher = byId('futuresCopilotLauncher');
+  const root = context.document.documentElement;
+  assert.equal(root.dataset.agentEntry, 'spotlight');
+  assert.equal(root.style['--copilot-w'], '530px');
+  assert.equal(shell.getAttribute('data-copilot-state'), 'docked');
+  assert.equal(byId('futuresShell').classList.contains('copilot-split'), true);
   assert.equal(launcher.hidden, true);
   assert.equal(launcher.getAttribute('aria-expanded'), 'true');
+  assert.equal(root.classList.contains('copilot-hydrating'), true);
+  framesToPaint.shift()();
+  framesToPaint.shift()();
+  assert.equal(root.classList.contains('copilot-hydrating'), false);
+  finishMe();
+  await tick();
   assert.equal(byId('futuresCopilotModTag').textContent, '已联动：期货');
   assert.match(byId('futuresCopilotLauncherSubHint').textContent, /「期货」.*点击提问/);
-  const shell = context.document.body.children.find(node => node.id === 'futuresCopilotShell');
-  assert.match(shell.innerHTML, /class="[^"]*\bagent-header-summary\b/);
-  assert.match(shell.innerHTML, /id="futuresSettingsBtn"/);
-  assert.doesNotMatch(shell.innerHTML, /agent-header-shortcut|data-header-variant/);
+  assert.match(templateShell[1], /class="[^"]*\bagent-header-summary\b/);
+  assert.match(templateShell[1], /id="futuresSettingsBtn"/);
+  assert.doesNotMatch(templateShell[1], /agent-header-shortcut|data-header-variant/);
   assert.match(messages.innerHTML, /cp-cross-module-card/);
   assert.match(messages.innerHTML, /is-current" data-agent-module="futures"/);
   assert.match(messages.innerHTML, /data-agent-module="library"/);

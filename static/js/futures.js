@@ -378,7 +378,9 @@ function value(number, unit) {
 function facts(section, fields) {
   const list = node('dl', null, 'futures-facts');
   for (const [label, reading, unit] of fields) {
-    list.append(node('dt', label), node('dd', value(reading, unit)));
+    const pair = node('div');
+    pair.append(node('dt', label), node('dd', value(reading, unit)));
+    list.append(pair);
   }
   section.append(list);
 }
@@ -1402,9 +1404,9 @@ const OVERVIEW_TOUR_STEPS = [
     note: null,
   },
   {
-    sel: '#futuresTopbarAgentBtn',
+    sel: '#futuresCopilotLauncher, #futuresCopilotShell .copilot-hd, #futuresRailAgentBtn, #futuresTopbarAgentBtn',
     title: '跨模块随行 Agent',
-    text: '点击顶栏随行 Agent 或按 ⌘K，期货与股票工作区共享当前会话，Agent 会关联当前品种。打开 Agent 设置，切换入口与顶栏方案，配置投研画像、仓位盯盘和模型偏好。',
+    text: '点击底部浮岛或按 ⌘K 唤起 Agent，期货与股票工作区共享当前会话，Agent 会关联当前品种。在 Agent 设置中可切换入口并配置投研画像、仓位盯盘和模型偏好。',
     note: '随时点击右上角「?」可再次打开本指引。',
   },
 ];

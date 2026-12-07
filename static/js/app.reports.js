@@ -5,9 +5,7 @@ Object.assign(App, {
   _researchLibraryTab: 'journal',
 
   _initReports: function() {
-    var shell = document.getElementById('appShell');
-    if (shell) shell.classList.add('collapsed');
-    this._setResearchLibraryTab('journal');
+    this._setResearchLibraryTab(this._researchLibraryTab);
   },
 
   _setResearchLibraryTab: function(tab) {
@@ -15,6 +13,7 @@ Object.assign(App, {
     var isJournal = this._researchLibraryTab === 'journal';
     var shell = document.getElementById('appShell');
     if (shell) shell.setAttribute('data-library', this._researchLibraryTab);
+    if (this._syncContextSidebar) this._syncContextSidebar();
     var repTab = document.getElementById('researchReportsTab');
     var jnlTab = document.getElementById('researchJournalTab');
     if (repTab) repTab.setAttribute('aria-pressed', String(!isJournal));
@@ -344,7 +343,7 @@ Object.assign(App, {
 
     inner.innerHTML = '<div class="reports-lib reports-lib-detail">' +
       '<div class="reports-lib-detail-head">' +
-        '<button class="admin-secondary" onclick="App._activeSavedReportId=\'\';App._renderReportLibraryHome();App._renderReportSidebar()">返回列表</button>' +
+        '<button type="button" class="admin-secondary" onclick="App._activeSavedReportId=\'\';App._renderReportLibraryHome();App._renderReportSidebar()">← 返回报告列表</button>' +
         '<div class="reports-lib-detail-actions"><button class="admin-danger" onclick="App._deleteSavedReport(\'' + escAttr(rep.id) + '\')">删除</button></div>' +
       '</div>' +
       '<div class="reports-lib-hero reports-lib-hero-detail">' +

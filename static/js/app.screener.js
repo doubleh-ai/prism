@@ -43,6 +43,7 @@ Object.assign(App, {
     this._marketWorkspaceTab = tab;
     var shell = typeof document !== "undefined" && document.getElementById ? document.getElementById("appShell") : null;
     if (shell && shell.setAttribute) shell.setAttribute("data-market-subview", tab);
+    if (this._syncContextSidebar) this._syncContextSidebar();
     var tabs = document.querySelectorAll("[data-market-tab]");
     for (var i = 0; i < tabs.length; i++) {
       var active = tabs[i].getAttribute("data-market-tab") === tab;

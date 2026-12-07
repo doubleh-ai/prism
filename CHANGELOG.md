@@ -4,6 +4,23 @@ All notable changes to Prism are documented here. The format is based
 on [Keep a Changelog](https://keepachangelog.com/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [v0.30.1] - 2026-12-07
+
+### Changed
+
+- 行情与期货在底部浮岛、右侧拉手、左栏席位和顶栏入口中只显示所选的 Agent 入口。桌面 Agent 默认约占半屏，首次打开时收起左侧导航与列表，关闭后恢复分屏前的状态。
+- 个股工作区将紧凑报价条和 K 线置顶，可直接切换自选股，并通过三个标签查看产业链、量价回测及估值与风险日历。
+- 行情全景、风向雷达、龙虎榜、选股、指标实验室、复盘和期货根据工作区实际宽度调整布局。分屏时可就地筛选雷达事件，或从研报详情返回报告列表。静态资源统一至 `?v=233`。
+
+### Fixed
+
+- 自选股、指标编辑、风向雷达、圈内情报及复盘标签更新后，随行 Agent 即时同步当前工作区上下文。
+- 工作台内部链接原地切换，保留 Agent 会话和欢迎面板。股票与期货页面在首次渲染时恢复桌面 Agent 抽屉的开合状态和宽度。
+- 去除工作区切换时的层叠入场动画，龙虎榜切换时复用已加载的数据，筛选与搜索保留标题和统计卡片。
+- Agent 分屏时顶栏压缩控件间距，避免快捷键、风向状态和主题按钮重叠。
+
 ## [v0.30.0] - 2026-12-07
 
 ### Added

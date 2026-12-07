@@ -2,7 +2,6 @@
 (function () {
   'use strict';
 
-  var DEFAULT_COPILOT_W = 480;
   var AUTO_WIDE_COPILOT_W = 700;
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
@@ -141,12 +140,17 @@
     }
   }
 
+  function defaultDockWidth() {
+    return window.PrismAgentSettings?.defaultDockWidth?.() ?? 480;
+  }
+
   var origNewConv = App.newConv;
+  var restoredDock = window.PrismAgentSettings?.hydrateDock?.('appShell', 'copilotShell', 'copilotLauncher');
 
   Object.assign(App, {
-    _copilotState: 'closed',
+    _copilotState: restoredDock || 'closed',
     _copilotSplit: true,
-    _copilotUserWidth: 0,
+    _copilotUserWidth: window.PrismAgentSettings?.savedDockWidth?.() ?? 0,
     _copilotAutoWidened: false,
     _copilotResponseMode: 'compact',
     _personaData: null,
@@ -159,17 +163,8 @@
 
     _initCopilot: function () {
       var self = this;
-      try {
-        var savedW = parseInt(localStorage.getItem('prism-copilot-width') || '', 10);
-        if (savedW >= MIN_COPILOT_W && savedW <= MAX_COPILOT_W) {
-          this._copilotUserWidth = savedW;
-          setCssVar('--copilot-w', savedW + 'px');
-        } else {
-          setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-        }
-      } catch (e) {
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-      }
+      if (this._copilotUserWidth) setCssVar('--copilot-w', this._copilotUserWidth + 'px');
+      else this._syncDefaultCopilotWidth();
 
       var chatInp = document.getElementById('input');
       if (chatInp && !chatInp._prismImgPasteBound) {
@@ -243,26 +238,33 @@
       this._refreshCopilotContextBar();
       try {
         var saved = sessionStorage.getItem('prism_copilot_state');
-        if (saved === 'docked' || saved === 'expanded') {
+        if (this._copilotState === 'closed' && (saved === 'docked' || saved === 'expanded')) {
           this.openCopilot(saved, true);
         }
       } catch (e) {}
+    },
+
+    _syncDefaultCopilotWidth: function () {
+      if (!this._copilotUserWidth && !this._copilotAutoWidened) {
+        setCssVar('--copilot-w', defaultDockWidth() + 'px');
+      }
     },
 
     _bindCopilotResizer: function () {
       var handle = document.getElementById('copilotResizer');
       if (!handle || typeof handle.addEventListener !== 'function') return;
       var self = this;
+      var appShell = document.getElementById('appShell');
       var dragging = false;
+      var maxAllowed = MAX_COPILOT_W;
 
       handle.addEventListener('dblclick', function (ev) {
         ev.preventDefault();
         self._copilotUserWidth = 0;
         self._copilotAutoWidened = false;
         try { localStorage.removeItem('prism-copilot-width'); } catch (e) {}
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        self._syncDefaultCopilotWidth();
         if (self._copilotState === 'expanded') self.openCopilot('docked', true);
-        var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.remove('copilot-auto-wide');
         setTimeout(function () {
           if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
@@ -273,6 +275,7 @@
         if (ev.button !== 0) return;
         ev.preventDefault();
         dragging = true;
+        maxAllowed = window.PrismAgentSettings?.maxDockDragWidth?.(appShell, window.innerWidth || 1440) ?? MAX_COPILOT_W;
         if (handle.setPointerCapture) {
           try { handle.setPointerCapture(ev.pointerId); } catch (e) {}
         }
@@ -282,7 +285,6 @@
         if (self._copilotState === 'expanded') {
           self._copilotState = 'docked';
           var shell = document.getElementById('copilotShell');
-          var appShell = document.getElementById('appShell');
           if (shell) shell.setAttribute('data-copilot-state', 'docked');
           if (appShell) appShell.classList.remove('copilot-wide');
           try { sessionStorage.setItem('prism_copilot_state', 'docked'); } catch (e) {}
@@ -292,7 +294,6 @@
       handle.addEventListener('pointermove', function (ev) {
         if (!dragging) return;
         var vw = window.innerWidth || 1440;
-        var maxAllowed = Math.min(MAX_COPILOT_W, Math.max(MIN_COPILOT_W, vw - 260));
         var nextW = Math.round(Math.max(MIN_COPILOT_W, Math.min(maxAllowed, vw - ev.clientX)));
         self._copilotUserWidth = nextW;
         self._copilotAutoWidened = false;
@@ -334,9 +335,10 @@
       }
       var shouldWiden = hasRichBlock || longText;
       if (shouldWiden && !this._copilotAutoWidened) {
-        this._copilotAutoWidened = true;
         var vw = window.innerWidth || 1440;
-        var targetW = Math.min(AUTO_WIDE_COPILOT_W, Math.max(DEFAULT_COPILOT_W, vw - 300));
+        var targetW = Math.min(AUTO_WIDE_COPILOT_W, vw - 300);
+        if (targetW <= defaultDockWidth()) return;
+        this._copilotAutoWidened = true;
         setCssVar('--copilot-w', targetW + 'px');
         var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.add('copilot-auto-wide');
@@ -349,13 +351,22 @@
 
     openCopilot: function (nextState, silentFocus) {
       var target = nextState === 'expanded' ? 'expanded' : 'docked';
+      var wasClosed = this._copilotState === 'closed';
       this._copilotState = target;
+      this._syncDefaultCopilotWidth();
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
       var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', target);
-      if (launcher) launcher.hidden = true;
+      if (launcher) {
+        launcher.hidden = true;
+        launcher.setAttribute('aria-expanded', 'true');
+      }
       if (appShell) {
+        if (wasClosed && this._copilotSplit) {
+          window.PrismAgentSettings?.reclaimChrome?.(appShell, true);
+          this._syncSidebarToggleUi?.();
+        }
         appShell.classList.toggle('copilot-split', !!this._copilotSplit);
         appShell.classList.toggle('copilot-wide', target === 'expanded');
       }
@@ -366,7 +377,7 @@
       var self = this;
       setTimeout(function () {
         if (self._klineChart) { try { self._klineChart.resize(); } catch (e) {} }
-        if (!silentFocus) {
+        if (!silentFocus && self._copilotState !== 'closed') {
           var inp = document.getElementById('input');
           if (inp) inp.focus();
         }
@@ -375,14 +386,22 @@
 
     closeCopilot: function () {
       this._closeCopilotHistory();
+      var wasOpen = this._copilotState !== 'closed';
       this._copilotState = 'closed';
       var shell = document.getElementById('copilotShell');
       var launcher = document.getElementById('copilotLauncher');
       var appShell = document.getElementById('appShell');
       if (shell) shell.setAttribute('data-copilot-state', 'closed');
-      if (launcher) launcher.hidden = false;
+      if (launcher) {
+        launcher.hidden = false;
+        launcher.setAttribute('aria-expanded', 'false');
+      }
       if (appShell) {
         appShell.classList.remove('copilot-split', 'copilot-wide', 'copilot-auto-wide');
+        if (wasOpen && this._copilotSplit) {
+          window.PrismAgentSettings?.restoreChrome?.(appShell, true);
+          this._syncSidebarToggleUi?.();
+        }
       }
       try { sessionStorage.setItem('prism_copilot_state', 'closed'); } catch (e) {}
       this._syncCopilotEntry();
@@ -409,7 +428,6 @@
       }
       if (this._copilotState === 'expanded') {
         this._copilotAutoWidened = false;
-        if (!this._copilotUserWidth) setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
         this.openCopilot('docked', true);
       } else {
         this.openCopilot('expanded', true);
@@ -559,14 +577,14 @@
         return {
           surface: 'event_radar',
           response_mode: rmode,
-          summary: '风向雷达 · 全球与国内实时催化'
+          summary: window.PrismRadar?.getContextSummary?.() || '风向雷达 · 全球与国内实时催化'
         };
       }
       if (mode === 'intel') {
         return {
           surface: 'circle_intel',
           response_mode: rmode,
-          summary: '圈内情报与策略共享池'
+          summary: window.PrismIntel?.getContextSummary?.() || '圈内情报与策略共享池'
         };
       }
       if (mode === 'lhb') {
@@ -751,72 +769,40 @@
 
     showWelcome: function () {
       var list = document.getElementById('msgList');
-      if (!list) return;
+      var settings = window.PrismAgentSettings;
+      if (!list || !settings) return;
       var ctxBar = document.getElementById('copilotContextBar');
-      if (ctxBar) ctxBar.hidden = true;
+      if (ctxBar && !ctxBar.hidden) ctxBar.hidden = true;
 
       var ctx = this._currentPageContext ? (this._currentPageContext() || {}) : {};
-      var desc = ctx.summary || '行情工作区';
-      var starters = this._buildContextualStarters ? this._buildContextualStarters(ctx) : [];
-      this._welcomeStarters = starters;
+      this._welcomeStarters = this._buildContextualStarters ? this._buildContextualStarters(ctx) : [];
 
       var self = this;
-      var settings = window.PrismAgentSettings;
-      var welcomeCard = settings ? settings.welcomeMarkup(this._copilotModule(), {
+      settings.renderWelcome(list, {
+        module: this._copilotModule(),
+        description: ctx.summary || '行情工作区',
+        starterLabel: '针对当前画面的快捷提问',
+        starters: this._welcomeStarters,
+        starterAttribute: 'data-cp-starter',
+        capabilityError: this._capabilityError,
         canNavigate: function (module) {
           if (module === 'screener') return self.hasFeature('quant_screener');
           if (module === 'library') return self.hasFeature('indicator_lab');
           return true;
+        },
+        navigate: function (module) { self._openCopilotModule(module); },
+        onStarter: function (idx) {
+          var item = self._welcomeStarters[idx];
+          if (!item) return;
+          if (!self.model) {
+            var inp = document.getElementById('input');
+            if (inp) { inp.value = item.prompt; inp.focus(); }
+            if (self._toast) self._toast('已填入提问草稿 · 请先在运维控制台激活可用模型后再发送');
+            return;
+          }
+          self.intervene(item.prompt, item.skill, item.mode);
         }
-      }) : '';
-      var capErr = this._capabilityError
-        ? '<div class="cp-welcome__err" role="status">' + esc(this._capabilityError) + ' <button type="button" class="workbench-inline-retry" data-workbench-retry="capabilities">重试</button></div>'
-        : '';
-
-      list.innerHTML =
-        '<div class="cp-welcome">' +
-          welcomeCard +
-          '<div class="cp-welcome__ctx">' +
-            '<i class="status-dot live"></i>' +
-            '<span>已感知视口 · ' + esc(desc) + '</span>' +
-          '</div>' +
-          '<div class="cp-welcome__sec-lbl">针对当前画面的快捷提问</div>' +
-          '<div class="cp-starter-list">' +
-            starters.map(function (st, idx) {
-              return (
-                '<button type="button" class="cp-starter-card" data-cp-starter="' + idx + '">' +
-                  '<div class="cp-starter-card__body">' +
-                    '<strong>' + esc(st.title) + '</strong>' +
-                    '<span>' + esc(st.sub) + '</span>' +
-                  '</div>' +
-                  '<i class="cp-starter-card__arr" aria-hidden="true">→</i>' +
-                '</button>'
-              );
-            }).join('') +
-          '</div>' +
-          capErr +
-        '</div>';
-
-      if (settings) {
-        settings.bindWelcome(list, {
-          navigate: function (module) { self._openCopilotModule(module); }
-        });
-      }
-      if (typeof list.querySelectorAll === 'function') {
-        list.querySelectorAll('[data-cp-starter]').forEach(function (btn, idx) {
-          btn.onclick = function () {
-            var item = starters[idx];
-            if (!item) return;
-            if (!self.model) {
-              var inp = document.getElementById('input');
-              if (inp) { inp.value = item.prompt; inp.focus(); }
-              if (self._toast) self._toast('已填入提问草稿 · 请先在运维控制台激活可用模型后再发送');
-              return;
-            }
-            self.intervene(item.prompt, item.skill, item.mode);
-          };
-        });
-      }
+      });
     },
 
     _refreshCopilotContextBar: function () {
@@ -825,13 +811,15 @@
       var labelEl = document.getElementById('copilotCtxLabel');
       var ctxBar = document.getElementById('copilotContextBar');
       var desc = ctx.summary || '投研工作台';
-      if (subEl) subEl.textContent = '已感知：' + desc;
-      if (labelEl) labelEl.textContent = '当前关联：' + desc;
+      var launcherText = '已感知：' + desc;
+      var contextText = '当前关联：' + desc;
+      if (subEl && subEl.textContent !== launcherText) subEl.textContent = launcherText;
+      if (labelEl && labelEl.textContent !== contextText) labelEl.textContent = contextText;
       this._syncCopilotEntry();
       if (window.PrismAgentSettings) window.PrismAgentSettings.syncStatus();
 
       var hasMsgs = !!(this.msgs && this.msgs.length > 0);
-      if (ctxBar) ctxBar.hidden = !hasMsgs;
+      if (ctxBar && ctxBar.hidden !== !hasMsgs) ctxBar.hidden = !hasMsgs;
       if (!hasMsgs && this.showWelcome) {
         this.showWelcome();
       }
@@ -1405,11 +1393,13 @@
     }
   });
 
+  window.addEventListener('resize', function () { App._syncDefaultCopilotWidth(); });
+
   if (typeof origNewConv === 'function') {
     App.newConv = async function () {
       if (this._copilotAutoWidened && !this._copilotUserWidth) {
         this._copilotAutoWidened = false;
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        this._syncDefaultCopilotWidth();
         var appShell = document.getElementById('appShell');
         if (appShell) appShell.classList.remove('copilot-auto-wide');
       }

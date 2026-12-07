@@ -2,10 +2,8 @@
 (function () {
   'use strict';
 
-  var DEFAULT_COPILOT_W = 480;
   var AUTO_WIDE_COPILOT_W = 700;
   var MIN_COPILOT_W = 380;
-  var MAX_COPILOT_W = 920;
   var WORKSPACE_PATHS = {
     quote: '/prism?mode=market',
     lhb: '/prism?mode=lhb',
@@ -67,7 +65,7 @@
     account: '',
     openState: 'closed',
     split: true,
-    userWidth: 0,
+    userWidth: window.PrismAgentSettings?.savedDockWidth?.() ?? 0,
     autoWidened: false,
     convId: '',
     restoringConv: null,
@@ -84,6 +82,7 @@
     lastQuestion: '',
     pendingImageDataUrl: '',
     pendingImageMeta: '',
+    welcomeStarters: [],
     pageContext: { surface: 'futures_radar', summary: '期货极值与对账雷达' }
   };
 
@@ -99,6 +98,12 @@
     var root = document.documentElement;
     if (root && root.style && typeof root.style.setProperty === 'function') {
       root.style.setProperty(name, val);
+    }
+  }
+
+  function syncDefaultDockWidth() {
+    if (!state.userWidth && !state.autoWidened) {
+      setCssVar('--copilot-w', window.PrismAgentSettings.defaultDockWidth() + 'px');
     }
   }
 
@@ -242,6 +247,7 @@
       fShell.classList.toggle('copilot-split', splitOn);
       fShell.classList.toggle('copilot-wide', state.openState === 'expanded');
     }
+    syncRailToggle();
     try {
       sessionStorage.setItem('prism_copilot_state', state.openState);
     } catch (e) {}
@@ -262,9 +268,11 @@
   function maybeAutoWiden(accText) {
     if (state.openState !== 'docked' || state.userWidth > 0 || state.autoWidened) return;
     if (accText.length > 560 || accText.indexOf('| ---') >= 0 || accText.indexOf('|---') >= 0) {
-      state.autoWidened = true;
       var vw = window.innerWidth || 1440;
-      setCssVar('--copilot-w', Math.min(AUTO_WIDE_COPILOT_W, Math.max(DEFAULT_COPILOT_W, vw - 280)) + 'px');
+      var targetW = Math.min(AUTO_WIDE_COPILOT_W, vw - 280);
+      if (targetW <= window.PrismAgentSettings.defaultDockWidth()) return;
+      state.autoWidened = true;
+      setCssVar('--copilot-w', targetW + 'px');
     }
   }
 
@@ -311,37 +319,27 @@
   function renderFuturesWelcome() {
     var list = document.getElementById('futuresCopilotMsgs');
     if (!list) return;
-    if (list.querySelector('.msg')) return;
+    if (list.querySelector?.('.msg')) return;
     var ctxBar = document.getElementById('futuresCopilotCtxBar');
-    if (ctxBar) ctxBar.hidden = true;
+    if (ctxBar && !ctxBar.hidden) ctxBar.hidden = true;
 
     var ctx = state.pageContext || {};
     var desc = ctx.symbol
       ? ((ctx.name || '') + ' ' + ctx.symbol + (ctx.summary ? ' · ' + ctx.summary : '')).trim()
       : '全市场期货极值与对账雷达';
-    var starters = buildFuturesStarters(ctx);
+    state.welcomeStarters = buildFuturesStarters(ctx);
 
-    list.innerHTML =
-      '<div class="fcp-empty cp-welcome">' +
-        window.PrismAgentSettings.welcomeMarkup('futures', { canNavigate: canNavigate }) +
-        '<div class="cp-welcome__ctx"><i class="status-dot live"></i><span>已感知视口 · ' + esc(desc) + '</span></div>' +
-        '<div class="cp-welcome__sec-lbl">针对当前品种的快捷提问</div>' +
-        '<div class="cp-starter-list">' +
-          starters.map(function (st, idx) {
-            return (
-              '<button type="button" class="cp-starter-card" data-fcp-starter="' + idx + '">' +
-                '<div class="cp-starter-card__body"><strong>' + esc(st.title) + '</strong><span>' + esc(st.sub) + '</span></div>' +
-                '<i class="cp-starter-card__arr" aria-hidden="true">→</i>' +
-              '</button>'
-            );
-          }).join('') +
-        '</div>' +
-      '</div>';
-
-    window.PrismAgentSettings.bindWelcome(list, { navigate: navigateWorkspace });
-    list.querySelectorAll('[data-fcp-starter]').forEach(function (btn, idx) {
-      btn.onclick = function () {
-        var st = starters[idx];
+    window.PrismAgentSettings.renderWelcome(list, {
+      module: 'futures',
+      description: desc,
+      starterLabel: '针对当前品种的快捷提问',
+      starters: state.welcomeStarters,
+      starterAttribute: 'data-fcp-starter',
+      className: 'fcp-empty cp-welcome',
+      canNavigate: canNavigate,
+      navigate: navigateWorkspace,
+      onStarter: function (idx) {
+        var st = state.welcomeStarters[idx];
         if (!st) return;
         if (!state.model) {
           var inp = document.getElementById('futuresCopilotInput');
@@ -350,7 +348,7 @@
         }
         openCopilot('docked');
         sendPrompt(st.prompt, st.mode);
-      };
+      }
     });
   }
 
@@ -360,12 +358,12 @@
     var ctxBar = document.getElementById('futuresCopilotCtxBar');
     var list = document.getElementById('futuresCopilotMsgs');
     var text = ctx.symbol
-      ? ('已感知：' + (ctx.name || '') + ' ' + ctx.symbol + (ctx.summary ? ' · ' + ctx.summary : ''))
-      : '已感知：全市场期货极值与对账雷达';
+      ? ('当前关联：' + (ctx.name || '') + ' ' + ctx.symbol + (ctx.summary ? ' · ' + ctx.summary : ''))
+      : '当前关联：全市场期货极值与对账雷达';
     syncEntry();
-    if (label) label.textContent = text.replace(/^已感知：/, '当前关联：');
-    var hasMsgs = !!(list && list.querySelector('.msg'));
-    if (ctxBar) ctxBar.hidden = !hasMsgs;
+    if (label && label.textContent !== text) label.textContent = text;
+    var hasMsgs = !!list?.querySelector?.('.msg');
+    if (ctxBar && ctxBar.hidden !== !hasMsgs) ctxBar.hidden = !hasMsgs;
     if (!hasMsgs) renderFuturesWelcome();
   }
 
@@ -1052,14 +1050,21 @@
   }
 
   function openCopilot(nextState) {
-    state.openState = nextState || 'docked';
+    if (state.openState === 'closed' && state.split) {
+      window.PrismAgentSettings.reclaimChrome(document.getElementById('futuresShell'), false);
+    }
+    state.openState = nextState === 'expanded' ? 'expanded' : 'docked';
+    syncDefaultDockWidth();
     syncBodyLayout();
     restoreSavedConversation();
     var inp = document.getElementById('futuresCopilotInput');
-    if (inp) setTimeout(function () { inp.focus(); }, 60);
+    if (inp) setTimeout(function () { if (state.openState !== 'closed') inp.focus(); }, 60);
   }
 
   function closeCopilot() {
+    if (state.openState !== 'closed' && state.split) {
+      window.PrismAgentSettings.restoreChrome(document.getElementById('futuresShell'), false);
+    }
     state.openState = 'closed';
     syncBodyLayout();
   }
@@ -1073,6 +1078,15 @@
     window.PrismAgentSettings.open();
   }
 
+  function syncRailToggle() {
+    var fShell = document.getElementById('futuresShell');
+    var railBtn = document.getElementById('futuresRailCollapseBtn');
+    if (!fShell || !railBtn) return;
+    var collapsed = fShell.classList.contains('rail-collapsed');
+    railBtn.setAttribute('aria-expanded', String(!collapsed));
+    railBtn.title = collapsed ? '展开主导航栏' : '收起主导航栏';
+  }
+
   function wireShellChrome() {
     var fShell = document.getElementById('futuresShell');
     var railBtn = document.getElementById('futuresRailCollapseBtn');
@@ -1082,21 +1096,18 @@
       if (fShell && localStorage.getItem('prism-rail-collapsed') === '1') {
         fShell.classList.add('rail-collapsed');
       }
-      var savedW = parseInt(localStorage.getItem('prism-copilot-width') || '', 10);
-      if (savedW >= MIN_COPILOT_W && savedW <= MAX_COPILOT_W) {
-        state.userWidth = savedW;
-        setCssVar('--copilot-w', savedW + 'px');
-      } else {
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-      }
-    } catch (e) {
-      setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
-    }
+    } catch (e) {}
+    if (state.userWidth) setCssVar('--copilot-w', state.userWidth + 'px');
+    else syncDefaultDockWidth();
 
     if (railBtn && fShell) {
+      syncRailToggle();
       railBtn.onclick = function () {
         var collapsed = fShell.classList.toggle('rail-collapsed');
-        try { localStorage.setItem('prism-rail-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+        if (!fShell.classList.contains('copilot-split')) {
+          try { localStorage.setItem('prism-rail-collapsed', collapsed ? '1' : '0'); } catch (e) {}
+        }
+        syncRailToggle();
       };
     }
 
@@ -1126,19 +1137,22 @@
 
   function bindFuturesResizer(handle) {
     if (!handle) return;
+    var fShell = document.getElementById('futuresShell');
     var dragging = false;
+    var maxAllowed = 0;
     handle.addEventListener('dblclick', function (ev) {
       ev.preventDefault();
       state.userWidth = 0;
       state.autoWidened = false;
       try { localStorage.removeItem('prism-copilot-width'); } catch (e) {}
-      setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+      syncDefaultDockWidth();
       if (state.openState === 'expanded') openCopilot('docked');
     });
     handle.addEventListener('pointerdown', function (ev) {
       if (ev.button !== 0) return;
       ev.preventDefault();
       dragging = true;
+      maxAllowed = window.PrismAgentSettings.maxDockDragWidth(fShell, window.innerWidth || 1440);
       if (handle.setPointerCapture) { try { handle.setPointerCapture(ev.pointerId); } catch (e) {} }
       document.body.classList.add('copilot-resizing');
       if (state.openState === 'expanded') {
@@ -1149,7 +1163,6 @@
     handle.addEventListener('pointermove', function (ev) {
       if (!dragging) return;
       var vw = window.innerWidth || 1440;
-      var maxAllowed = Math.min(MAX_COPILOT_W, Math.max(MIN_COPILOT_W, vw - 240));
       var nextW = Math.round(Math.max(MIN_COPILOT_W, Math.min(maxAllowed, vw - ev.clientX)));
       state.userWidth = nextW;
       state.autoWidened = false;
@@ -1172,72 +1185,6 @@
     wireShellChrome();
     var content = document.getElementById('futures-content');
     state.account = (content && content.getAttribute('data-account')) || '';
-
-    var cssLink = document.querySelector('link[href*="copilot.css?v="]');
-    var vMatch = cssLink && cssLink.getAttribute('href') ? cssLink.getAttribute('href').match(/\?v=([^&#]+)/) : null;
-    var agentMarkSrc = '/static/agent-mark.svg' + (vMatch ? '?v=' + vMatch[1] : '');
-
-    var shell = document.createElement('aside');
-    shell.id = 'futuresCopilotShell';
-    shell.className = 'copilot-shell';
-    shell.setAttribute('data-copilot-state', 'closed');
-    shell.setAttribute('aria-label', '随行投研 Agent');
-    shell.innerHTML =
-      '<div class="copilot-resizer" id="futuresCopilotResizer" role="separator" aria-orientation="vertical" title="左右拖拽调整 Agent 窗口宽度 · 双击恢复默认"></div>' +
-      '<div class="copilot-hd">' +
-        '<div class="copilot-hd__left">' +
-          '<span class="copilot-brand"><img src="' + agentMarkSrc + '" class="copilot-brand__mark" width="19" height="19" alt="" aria-hidden="true">Prism Agent</span>' +
-          '<button type="button" class="copilot-pill-btn agent-header-summary" id="futuresUnifiedSummaryBtn" title="打开 Agent 控制中心" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">全域随行</button>' +
-        '</div>' +
-        '<div class="copilot-hd__right">' +
-          '<button type="button" class="copilot-icon-btn" id="futuresNewConvBtn" title="新建会话">＋</button>' +
-          '<button type="button" class="copilot-icon-btn copilot-settings-btn" id="futuresSettingsBtn" title="Agent 控制中心与全局设置" aria-label="Agent 设置" aria-haspopup="dialog" aria-controls="copilotSettingsDialog">' +
-            '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>' +
-            '<span>设置</span>' +
-          '</button>' +
-          '<button type="button" class="copilot-icon-btn" id="futuresWideBtn" title="宽屏/标准切换">⇔</button>' +
-          '<button type="button" class="copilot-icon-btn" id="futuresCloseCopilot" title="收起 (⌘K)">✕</button>' +
-        '</div>' +
-      '</div>' +
-      '<div class="copilot-ctx-bar" id="futuresCopilotCtxBar" hidden>' +
-        '<div class="copilot-ctx-top">' +
-          '<span class="copilot-ctx-label" id="futuresCopilotCtxLabel">当前关联：期货研究</span>' +
-          '<button type="button" class="cp-ctx-reset" id="futuresCtxResetBtn">新话题</button>' +
-        '</div>' +
-      '</div>' +
-      '<div class="copilot-proposal-bar" id="futuresProposalBar" hidden></div>' +
-      '<div class="msgs-wrap"><div id="futuresCopilotMsgs" class="msgs"></div></div>' +
-      '<div class="input-zone">' +
-        '<div id="futuresModelNotice" class="research-status-notice cp-model-notice" role="status" hidden></div>' +
-        '<div class="composer">' +
-          '<div id="fcpImageStrip" class="composer-img-strip" hidden></div>' +
-          '<input type="file" id="fcpImageInput" accept="image/png,image/jpeg,image/webp" hidden>' +
-          '<textarea id="futuresCopilotInput" rows="2" placeholder="输入当前品种问题或 Ctrl+V 粘贴图表截图…"></textarea>' +
-          '<div class="composer-bar">' +
-            '<div class="composer-bar__left">' +
-              '<div class="copilot-speed-toggle" id="futuresSpeedToggle" role="group" aria-label="响应速度模式">' +
-                '<button type="button" class="speed-opt active" data-fcp-speed="compact" title="敏捷随行：快速直出核心结论">敏捷</button>' +
-                '<button type="button" class="speed-opt" data-fcp-speed="deep" title="深度研报：全链条数据核验推演">深度</button>' +
-              '</div>' +
-              '<select id="futuresCopilotModel" hidden></select>' +
-              '<button type="button" class="cmp-tool-btn" id="fcpImgBtn" title="粘贴或选择图片（当轮瞬时识别，原图阅后即焚不入库）">' +
-                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.8" y="2.5" width="12.4" height="11" rx="2" stroke="currentColor" stroke-width="1.4"/><circle cx="5.5" cy="6.2" r="1.1" fill="currentColor"/><path d="M2.5 11.8l3.2-3 2.4 2.1 2.5-2.6 2.9 3.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-                '<span>附图</span>' +
-              '</button>' +
-            '</div>' +
-            '<div class="composer-bar__right">' +
-              '<button type="button" class="cmp-tool-btn" id="fcpFeedbackBtn" title="上报界面异常或产品建议（独立通道，不占对话上下文）">' +
-                '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2l6 10.6H2L8 2.2z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.4v3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="11.2" r="0.7" fill="currentColor"/></svg>' +
-                '<span>反馈</span>' +
-              '</button>' +
-              '<button type="button" id="futuresCopilotSend" class="cmp-send" title="发送 (Enter)">' +
-                '<span>发送</span>' +
-                '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 13V3M3.5 7.5L8 3l4.5 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
-              '</button>' +
-            '</div>' +
-          '</div>' +
-        '</div>' +
-      '</div>';
 
     var personaDlg = document.createElement('dialog');
     personaDlg.id = 'futuresPersonaDialog';
@@ -1266,7 +1213,7 @@
       '</header>' +
       '<div class="reader-dialog__body" id="futuresReaderBody"></div>';
 
-    document.body.append(shell, personaDlg, readerDlg);
+    document.body.append(personaDlg, readerDlg);
     try { state.responseMode = localStorage.getItem('prism-copilot-mode') === 'deep' ? 'deep' : 'compact'; } catch (e) {}
     syncFuturesSpeedMode();
     window.PrismAgentSettings.configure({
@@ -1290,7 +1237,6 @@
     document.getElementById('futuresWideBtn').onclick = function () {
       if (state.openState === 'expanded') {
         state.autoWidened = false;
-        if (!state.userWidth) setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
         openCopilot('docked');
       } else {
         openCopilot('expanded');
@@ -1301,7 +1247,7 @@
       state.convId = '';
       if (state.autoWidened && !state.userWidth) {
         state.autoWidened = false;
-        setCssVar('--copilot-w', DEFAULT_COPILOT_W + 'px');
+        syncDefaultDockWidth();
       }
       try { if (state.account) sessionStorage.removeItem(activeConversationKey()); } catch (e) {}
       var list = document.getElementById('futuresCopilotMsgs');
@@ -1364,6 +1310,12 @@
       }
     });
 
+    var restoredDock = window.PrismAgentSettings.hydrateDock?.('futuresShell', 'futuresCopilotShell', 'futuresCopilotLauncher');
+    if (restoredDock) {
+      state.openState = restoredDock;
+      syncBodyLayout();
+    }
+
     api('/api/me').then(function (r) { return r.ok ? r.json() : null; }).then(function (me) {
       if (me && me.user) state.account = me.user;
       state.features = (me && me.features && typeof me.features === 'object') ? me.features : {};
@@ -1376,6 +1328,10 @@
       renderFuturesWelcome();
       loadPersona();
       loadModels();
+      if (state.openState !== 'closed') {
+        restoreSavedConversation();
+        return;
+      }
       try {
         var savedOpen = sessionStorage.getItem('prism_copilot_state');
         if (savedOpen === 'docked' || savedOpen === 'expanded') openCopilot(savedOpen);
@@ -1406,6 +1362,8 @@
       window.PrismAgentSettings.syncStatus();
     }
   };
+
+  window.addEventListener('resize', syncDefaultDockWidth);
 
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', mountUI);

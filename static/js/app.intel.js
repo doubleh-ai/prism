@@ -80,6 +80,8 @@
     query: '',
     items: [],
     counts: { active: 0, private_mine: 0 },
+    feedRequest: 0,
+    feedLoaded: false,
     loading: false,
     submitting: false,
     draftVis: 'circle',
@@ -293,6 +295,7 @@
   }
 
   async function loadIntelFeed() {
+    var request = ++intelState.feedRequest;
     intelState.loading = true;
     renderIntelFeedList();
     try {
@@ -303,13 +306,18 @@
       var r = await api('/api/intel/feed?' + qs);
       if (!r.ok) throw new Error('failed');
       var data = await r.json();
+      if (request !== intelState.feedRequest) return;
       intelState.items = data.items || [];
-      intelState.counts = data.counts || { active: 0, private_mine: 0 };
+      intelState.counts = data.counts || { active: intelState.items.length, private_mine: 0 };
+      intelState.feedLoaded = true;
     } catch (e) {
-      toast('读取圈内情报失败');
+      if (request === intelState.feedRequest) toast('读取圈内情报失败');
     } finally {
-      intelState.loading = false;
-      renderIntelFeedList();
+      if (request === intelState.feedRequest) {
+        intelState.loading = false;
+        renderIntelFeedList();
+        if (window.App && window.App._refreshCopilotContextBar) window.App._refreshCopilotContextBar();
+      }
     }
   }
 
@@ -422,6 +430,10 @@
   }
 
   window.PrismIntel = {
+    getContextSummary: function () {
+      var summary = '圈内情报与策略共享池';
+      return intelState.feedLoaded ? summary + '（鲜活 ' + intelState.counts.active + ' 条）' : summary;
+    },
     renderWorkspace: function () {
       renderIntelShell();
       loadIntelFeed();

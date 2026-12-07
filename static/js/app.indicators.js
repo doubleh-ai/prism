@@ -272,6 +272,7 @@ Object.assign(App, {
         '<button class="mi-btn mi-btn-text" onclick="App._cancelIndicatorEditor()">取消</button>' +
       "</div></div>";
     this._bindIndicatorPreviewInputs(pv);
+    if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
   },
 
   _planSelect: function(key, label, value, opts) {
@@ -454,6 +455,7 @@ Object.assign(App, {
       this._indicatorEditId = null;
       var pv = document.getElementById("indicatorPreview");
       if (pv) pv.innerHTML = '<div class="indicator-editor-empty">指标已保存，选择另一项继续配置。</div>';
+      if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
       this._loadIndicators();
     }
   },
@@ -463,6 +465,7 @@ Object.assign(App, {
     this._indicatorEditId = null;
     var pv = document.getElementById("indicatorPreview");
     if (pv) pv.innerHTML = '<div class="indicator-editor-empty">从左侧选择指标进行配置，或在上方输入描述生成新指标。</div>';
+    if (this._refreshCopilotContextBar) this._refreshCopilotContextBar();
   },
 
   _deleteIndicator: async function(id) {

@@ -18,7 +18,7 @@ def test_runtime_shell_login_and_diagnostics_share_asset_generation():
     sw = (root / "static/sw.js").read_text()
     login = (root / "templates/login.html").read_text()
     assert re.search(r"_clientAssetVersion: '([^']+)'", core).group(1) == version
-    assert re.search(r"CACHE_NAME\s*=\s*'prism-workbench-v(\d+)'", sw).group(1) == version
+    assert re.search(r"CACHE_NAME\s*=\s*'prism-(?:shell|workbench)-v(\d+)'", sw).group(1) == version
     assert f"path + '?v={version}'" in sw
     assert f"app.css?v={version}" in login
     for name in ("futures", "partials/futures-journal"):
