@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.30.1] - 2026-12-07
+
 ### Changed
 
 - 行情与期货在底部浮岛、右侧拉手、左栏席位和顶栏入口中只显示所选的 Agent 入口。桌面 Agent 默认约占半屏，首次打开时收起左侧导航与列表，关闭后恢复分屏前的状态。
