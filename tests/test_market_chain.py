@@ -108,6 +108,37 @@ async def test_failover_to_second_provider():
     assert b.calls == 1
 
 
+async def test_batch_quotes_keep_fresh_hits_and_single_quote_fallbacks():
+    class PartialBatch(FakeProvider):
+        async def get_quotes_batch(self, tickers):
+            batch_calls.append(tickers)
+            return {"600002": Quote(ticker="600002", price=2, timestamp=1, source=self.name)}
+
+    class PartialSingle(FakeProvider):
+        async def get_quote(self, ticker):
+            single_calls.append(ticker)
+            if ticker != "600003":
+                raise ProviderUnavailable("missing fixture")
+            return await super().get_quote(ticker)
+
+    batch_calls, single_calls = [], []
+    cache = MarketCache()
+    chain = ProviderChain([PartialBatch("batch", fail=True), PartialSingle("single")], cache=cache)
+    for symbol, ttl in (("600001", 60), ("600004", -1)):
+        cached = Quote(ticker=symbol, price=10, timestamp=1, source="batch")
+        cache.set(chain._cache_key("quote", "batch", symbol), cached.model_dump(), ttl=ttl)
+
+    quotes = await chain.get_quotes_batch(["600001", "600002", "600003", "600004", "600005"])
+
+    assert batch_calls == [["600002", "600003", "600004", "600005"]]
+    assert sorted(single_calls) == ["600003", "600004", "600005"]
+    assert quotes["600001"]["price"] == 10 and not quotes["600001"]["stale"]
+    assert quotes["600002"]["price"] == 2 and not quotes["600002"]["stale"]
+    assert quotes["600003"]["source"] == "single" and not quotes["600003"]["stale"]
+    assert quotes["600004"]["price"] == 10 and quotes["600004"]["stale"]
+    assert quotes["600005"] == {"error": "unavailable"}
+
+
 @pytest.mark.asyncio
 async def test_stale_fallback_when_all_fail():
     cache = MarketCache()

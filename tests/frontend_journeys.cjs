@@ -15,7 +15,7 @@ function element() {
 function env(setup = () => {}) {
   const elements=new Map(),timers=new Map(),listeners={},storageReads=[],charts=[];let timer=0;
   const doc={cookie:'',hidden:false,visibilityState:'visible',documentElement:element(),body:{dataset:{}},addEventListener(k,fn){(listeners[k]||=[]).push(fn);},querySelectorAll(){return [];},querySelector(){return null;},createElement:element,getElementById(id){if(!elements.has(id))elements.set(id,element());return elements.get(id);}};
-  const ctx={console,document:doc,marked:marked.marked,TextEncoder,TextDecoder,URL,URLSearchParams,Intl,Date,JSON,Map,Set,Promise,AbortController,Event:class{},
+  const ctx={console,document:doc,marked:marked.marked,TextEncoder,TextDecoder,URL,URLSearchParams,Intl,Date,JSON,Map,Set,Promise,AbortController,Event:class{},innerWidth:1440,
     navigator:{},location:{href:'',pathname:'/prism',search:''},localStorage:{getItem(k){storageReads.push(k);return null;},setItem(){},removeItem(){}},sessionStorage:{getItem(){return null;},setItem(){},removeItem(){}},matchMedia(){return {matches:false};},addEventListener(){},getComputedStyle(){return {getPropertyValue(){return '';}};},requestAnimationFrame(){return 1;},cancelAnimationFrame(){},setTimeout(fn,delay){timers.set(++timer,{fn,delay});return timer;},clearTimeout(id){timers.delete(id);},setInterval(){return 1;},clearInterval(){},fetch(){throw new Error('Network is forbidden in frontend regression');},confirm(){return true;},NodeFilter:{SHOW_TEXT:4},echarts:{init(){const chart={setOption(o){this.option=o;},dispose(){},resize(){},dispatchAction(){}};charts.push(chart);return chart;}}};
   ctx.window=ctx;vm.createContext(ctx);
   setup(ctx);
@@ -134,6 +134,28 @@ async function actualChartOrder() {
   assert(scripts.indexOf('app.indicator-chart.js')>scripts.indexOf('app.market.js'));
   assert(scripts.indexOf('app.copilot.js')>scripts.indexOf('app.chat.js'));
   for(const zone of ['UTC','America/Los_Angeles','Asia/Shanghai']){process.env.TZ=zone;const {app,charts}=env();app.renderKlineChart(element(),[bar(1)]);assert.equal(charts[0].option.xAxis[0].data[0],'2026-10-21');assert.match(app._quoteTimeLabel({data_kind:'daily_close',data_timestamp:bar(1).ts}),/2026.*10.*21/);assert(!app._quoteTimeLabel({data_kind:'daily_close',data_timestamp:bar(1).ts}).includes('00:00'));}
+
+  const handlers = {};
+  const {app, charts, doc} = env(ctx => {
+    const init = ctx.echarts.init;
+    ctx.echarts.init = () => Object.assign(init(), {
+      on(name, handler) { handlers[name] = handler; }
+    });
+  });
+  const first = {...bar(10), close: null};
+  const second = {...bar(20), open: 18, ts: first.ts + 86400};
+  app.renderKlineChart(element(), [first, second]);
+  const hud = doc.getElementById('marketKlineHud');
+  const tooltip = charts[0].option.tooltip.formatter;
+  for (const value of [0.8, 99, NaN, '2026-10-22']) {
+    handlers.updateAxisPointer({axesInfo: [{value}]});
+    assert.match(hud.innerHTML, /2026-10-22.*\+11\.11%/);
+  }
+  handlers.updateAxisPointer({axesInfo: [{value: -4}]});
+  assert.match(hud.innerHTML, /2026-10-21/);
+  for (const dataIndex of [0.8, 99, NaN]) {
+    assert.match(tooltip({dataIndex}), /2026-10-22.*涨跌 \+11\.11%/);
+  }
 }
 async function klineIdentityAndReverseResponses() {
   const {app}=env();app._currentTicker='AAA';app._lastKline=[bar(111)];app._klineIdentity={ticker:'AAA',period:'1d'};
@@ -500,6 +522,91 @@ async function desktopSplitReclaimsAndRestoresChrome() {
   assert.equal(doc.documentElement.style['--copilot-w'], '720px');
   app.closeCopilot();
   assert.deepEqual(chrome(), before);
+}
+
+async function copilotSuspendsDesktopSplitOnNarrowViewports() {
+  const stateKey = 'prism_copilot_state';
+  const storage = new Map([[stateKey, 'docked']]);
+  const writes = [];
+  const resizeListeners = [];
+  const frames = [];
+  const {app, ctx, doc, timers} = env(context => {
+    context.innerWidth = 390;
+    context.location.search = '?mode=library';
+    context.matchMedia = query => ({matches: query === '(max-width: 900px)' && context.innerWidth <= 900});
+    context.localStorage.getItem = key => key === 'prism-sidebar-collapsed' ? '1' : null;
+    context.addEventListener = (type, listener) => { if (type === 'resize') resizeListeners.push(listener); };
+    context.requestAnimationFrame = callback => frames.push(callback);
+    context.sessionStorage.getItem = key => storage.get(key) ?? null;
+    context.sessionStorage.setItem = (key, value) => {
+      storage.set(key, value);
+      if (key === stateKey) writes.push(value);
+    };
+    context.sessionStorage.removeItem = key => storage.delete(key);
+  });
+  const shell = doc.getElementById('copilotShell');
+  const workbench = doc.getElementById('appShell');
+  const launcher = doc.getElementById('copilotLauncher');
+  shell.setAttribute('data-copilot-state', 'closed');
+  launcher.setAttribute('aria-expanded', 'false');
+  app.api = async url => url === '/api/me' ? response({user: 'test-owner'}) : {ok: false};
+  await app.init();
+  await tick();
+  timers.clear();
+
+  let focuses = 0;
+  doc.getElementById('input').focus = () => { focuses += 1; };
+  const resize = width => {
+    ctx.innerWidth = width;
+    for (const listener of resizeListeners) listener();
+    for (const paint of frames.splice(0)) paint();
+    for (const [id, {fn}] of timers) {
+      timers.delete(id);
+      fn();
+    }
+  };
+  const assertLayout = (state, split = false) => {
+    assert.equal(app._copilotState, state);
+    assert.equal(shell.getAttribute('data-copilot-state'), state);
+    assert.equal(workbench.classList.contains('copilot-split'), split);
+    assert.equal(workbench.classList.contains('copilot-wide'), split && state === 'expanded');
+    assert.equal(launcher.hidden, state !== 'closed');
+    assert.equal(launcher.getAttribute('aria-expanded'), String(state !== 'closed'));
+  };
+  assertLayout('closed');
+  assert.equal(storage.get(stateKey), 'docked');
+  assert.deepEqual(writes, []);
+  assert.equal(workbench.classList.contains('collapsed'), false);
+
+  resize(1440);
+  assertLayout('docked', true);
+  assert.equal(focuses, 0);
+  assert.equal(workbench.classList.contains('rail-collapsed'), true);
+  assert.equal(workbench.classList.contains('collapsed'), true);
+  app.openCopilot('expanded', true);
+  writes.length = 0;
+  resize(390);
+  assertLayout('closed');
+  assert.equal(storage.get(stateKey), 'expanded');
+  assert.deepEqual(writes, []);
+  assert.equal(workbench.classList.contains('rail-collapsed'), false);
+  assert.equal(workbench.classList.contains('collapsed'), true);
+
+  resize(1440);
+  assertLayout('expanded', true);
+  assert.equal(focuses, 0);
+  resize(390);
+  app.closeCopilot();
+  assert.equal(storage.get(stateKey), 'closed');
+  resize(1440);
+  assertLayout('closed');
+
+  resize(390);
+  app.toggleCopilot();
+  assertLayout('docked');
+  app.openCopilot('expanded', true);
+  resize(900);
+  assertLayout('expanded');
 }
 
 async function sidebarFollowsWorkspace() {
@@ -1261,4 +1368,4 @@ async function dualModeGuidedCursorAndChangeManifest() {
   assert.deepEqual(effects, []);
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,copilotSuspendsDesktopSplitOnNarrowViewports,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

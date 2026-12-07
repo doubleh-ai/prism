@@ -1,6 +1,7 @@
 """Prism V4.1 tests: Event Radar classifier, dedup, SSRF-proof Bark push, topbar chrome & Option C brand."""
 
 from datetime import datetime
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -9,6 +10,34 @@ import pytest
 from server import event_radar, public_network
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+
+def test_sec_8k_poll_uses_current_feed_query_and_headers(monkeypatch):
+    sec_requests = []
+
+    def fetch_bytes(url, *, timeout, headers=None):
+        if urlsplit(url).hostname == "www.sec.gov":
+            sec_requests.append((url, headers))
+
+    monkeypatch.setattr(event_radar, "_fetch_bytes_public", fetch_bytes)
+    monkeypatch.setattr(event_radar, "fetch_cross_market_tape", lambda **_: [])
+    monkeypatch.setattr(event_radar, "_auto_enrich_fresh_alerts", lambda _: None)
+    monkeypatch.setattr(event_radar, "_maybe_run_scheduled_briefing", lambda: None)
+    monkeypatch.setattr(event_radar, "_last_poll_meta", {})
+    event_radar.poll_once()
+
+    [(url, headers)] = sec_requests
+    assert parse_qs(urlsplit(url).query, keep_blank_values=True) == {
+        "action": ["getcurrent"],
+        "type": ["8-K"],
+        "owner": ["include"],
+        "count": ["20"],
+        "output": ["atom"],
+    }
+    assert headers == {
+        "User-Agent": "PrismResearch/1.0 (contact@prism-research.org)",
+        "Accept": "application/atom+xml,application/xml,*/*",
+    }
 
 
 def test_state_council_midday_flash_scores_t0_and_builds_midday_playbook():

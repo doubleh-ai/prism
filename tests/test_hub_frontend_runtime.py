@@ -30,7 +30,10 @@ def test_futures_panel_renders_dates_sources_and_reason_codes():
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "futures panel ok: 6 data scenarios and cross-workspace Agent continuity" in result.stdout
+    assert (
+        "futures panel ok: 6 data scenarios, cross-workspace Agent continuity and responsive split"
+        in result.stdout
+    )
 
 
 def test_standalone_futures_brief_and_explicit_interpretation():

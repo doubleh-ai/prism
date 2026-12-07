@@ -7,7 +7,7 @@ from httpx import ASGITransport, AsyncClient
 
 from server import iteration_digest
 from server.activity import ActivityMiddleware
-from server.database import record_activity
+from server.database import get_db, record_activity
 from server.diagnostics import (
     build_iteration_digest,
     record_agent_friction,
@@ -18,6 +18,7 @@ from server.release import APP_VERSION
 
 _DIGEST = "/api/admin/diagnostics/iteration-digest"
 _RESOLVE = "/api/admin/diagnostics/resolve-batch"
+_ACKNOWLEDGE = "/api/admin/diagnostics/acknowledge"
 
 
 def _by_cluster(digest):
@@ -208,3 +209,106 @@ async def test_http_5xx_stays_resolved_when_activity_also_records_request(client
     resolved = await client.post(_RESOLVE, headers=ops_headers, json={"ids": cluster["event_ids"]})
     assert resolved.json() == {"ok": True, "resolved": 1}
     assert (await client.get(_DIGEST, headers=ops_headers)).json()["clusters"] == []
+
+
+async def test_acknowledge_defaults_clear_both_digest_scopes_and_keep_activity(
+    client, ops_headers, auth_cookies
+):
+    now = int(time.time())
+    for version in (APP_VERSION, "v0.0.1"):
+        record_diagnostic(kind="js_error", message="synthetic failure", version=version)
+        record_activity(
+            feature="api",
+            action="get",
+            status="failed",
+            meta={"app_version": version, "status_code": 429},
+            created_at=now,
+        )
+    record_activity(feature="api", action="get", created_at=now)
+    with get_db() as db:
+        activity_ids = [row[0] for row in db.execute("SELECT id FROM activity_events ORDER BY id")]
+
+    non_admin = await client.post(_ACKNOWLEDGE, cookies=auth_cookies)
+    assert non_admin.status_code == 403
+    no_csrf = await client.post(_ACKNOWLEDGE, headers={**ops_headers, "X-Requested-With": "wrong"})
+    assert no_csrf.status_code == 403
+    assert build_iteration_digest(include_historical=True)["summary"]["total_occurrences"] == 4
+
+    response = await client.post(_ACKNOWLEDGE, headers=ops_headers)
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ok"] is True
+    assert result["resolved"] == 2
+    assert result["acked_activity_id"] == activity_ids[-1]
+    assert result["iteration_digest"]["clusters"] == []
+    for include_historical in (False, True):
+        digest = await client.get(
+            _DIGEST, headers=ops_headers, params={"include_historical": include_historical}
+        )
+        assert digest.json() == result["iteration_digest"]
+
+    with get_db() as db:
+        assert [row[0] for row in db.execute("SELECT id FROM activity_events ORDER BY id")] == activity_ids
+        state = db.execute("SELECT * FROM diagnostics_digest_state WHERE scope='global'").fetchone()
+        assert state["acked_activity_id"] == activity_ids[-1]
+        assert state["acked_at"] >= now
+        assert state["acked_by"] == ops_headers["X-Prism-Ops-Principal"]
+
+    repeated = await client.post(_ACKNOWLEDGE, headers=ops_headers, json={})
+    assert repeated.json() == {**result, "resolved": 0}
+
+    event_id = record_diagnostic(kind="js_error", message="synthetic failure", version=APP_VERSION)
+    record_activity(
+        feature="api",
+        action="get",
+        status="failed",
+        meta={"app_version": APP_VERSION, "status_code": 429},
+        created_at=now,
+    )
+    for include_historical in (False, True):
+        clusters = _by_cluster(build_iteration_digest(include_historical=include_historical))
+        assert clusters["frontend.runtime_error"]["event_ids"] == [event_id]
+        assert clusters["api.request_failed"]["occurrences"] == 1
+
+
+@pytest.mark.parametrize("advance_activity_watermark", [False, True])
+async def test_acknowledge_current_diagnostics_and_activity_watermark_independently(
+    client, ops_headers, advance_activity_watermark
+):
+    record_activity(feature="api", action="get")
+    baseline = (await client.post(_ACKNOWLEDGE, headers=ops_headers, json={})).json()["acked_activity_id"]
+    current_id = record_diagnostic(kind="js_error", message="synthetic current", version=APP_VERSION)
+    historical_id = record_diagnostic(kind="js_error", message="synthetic historical", version="v0.0.1")
+    record_activity(
+        feature="api", action="get", status="failed", meta={"app_version": APP_VERSION, "status_code": 429}
+    )
+
+    response = await client.post(
+        _ACKNOWLEDGE,
+        headers=ops_headers,
+        json={"include_historical": False, "advance_activity_watermark": advance_activity_watermark},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert result["resolved"] == 1
+    assert result["acked_activity_id"] == baseline + int(advance_activity_watermark)
+    current = _by_cluster(result["iteration_digest"])
+    assert set(current) == (set() if advance_activity_watermark else {"api.request_failed"})
+    historical = _by_cluster(build_iteration_digest(include_historical=True))
+    assert historical["frontend.runtime_error"]["event_ids"] == [historical_id]
+    with get_db() as db:
+        resolved_at = db.execute(
+            "SELECT resolved_at FROM diagnostic_events WHERE id=?", [current_id]
+        ).fetchone()[0]
+        assert resolved_at is not None
+
+
+@pytest.mark.parametrize(
+    "content",
+    ['{"unexpected":true}', '{"include_historical":"true"}', '{"advance_activity_watermark":null}', "null"],
+)
+async def test_acknowledge_rejects_invalid_payload(client, ops_headers, content):
+    event_id = record_diagnostic(kind="server_exception", message="synthetic")
+    response = await client.post(_ACKNOWLEDGE, headers=ops_headers, content=content)
+    assert response.status_code == 422
+    assert _by_cluster(build_iteration_digest())["api.server_5xx"]["event_ids"] == [event_id]

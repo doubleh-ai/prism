@@ -9,22 +9,26 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # ── 目录 ──
 DATA_DIR = Path(os.environ.get("STOCK_DATA_DIR", PROJECT_ROOT / "data"))
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+with contextlib.suppress(OSError):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
 TEMPLATE_DIR = PROJECT_ROOT / "templates"
 STATIC_DIR = PROJECT_ROOT / "static"
 
 # ── 密钥（持久化到 data/，不会进 git） ──
 SECRET_KEY_FILE = DATA_DIR / "secret_key"
-if SECRET_KEY_FILE.exists():
-    SECRET_KEY = SECRET_KEY_FILE.read_text().strip()
-else:
-    SECRET_KEY = secrets.token_hex(32)
-    SECRET_KEY_FILE.write_text(SECRET_KEY)
-    # Restrict permissions: only the owner can read the secret. This
-    # is best-effort on POSIX; ignored on Windows. In containers,
-    # run as a non-root user so the file isn't world-readable.
-    with contextlib.suppress(OSError):
+SECRET_KEY = None
+with contextlib.suppress(OSError):
+    if SECRET_KEY_FILE.exists():
+        SECRET_KEY = SECRET_KEY_FILE.read_text().strip()
+    else:
+        SECRET_KEY = secrets.token_hex(32)
+        SECRET_KEY_FILE.write_text(SECRET_KEY)
+        # Restrict permissions: only the owner can read the secret. This
+        # is best-effort on POSIX; ignored on Windows. In containers,
+        # run as a non-root user so the file isn't world-readable.
         os.chmod(SECRET_KEY_FILE, 0o600)
+if SECRET_KEY is None:
+    SECRET_KEY = secrets.token_hex(32)
 
 # ── LLM API Keys（每个平台独立配置）──
 # 旧 LLM_API_KEY 仅兼容原有 DeepSeek 配置，不跨提供方继承凭证。

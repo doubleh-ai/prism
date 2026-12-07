@@ -5,6 +5,7 @@ are GET-only, so no CSRF header is required.
 """
 
 import asyncio
+import inspect
 import logging
 import re
 from typing import Annotated, Literal
@@ -78,11 +79,17 @@ async def api_quote(ticker: str, request: Request):
 
 @router.get("/quotes")
 async def api_quotes_batch(request: Request, tickers: str = ""):
-    """Batch quote — multiple tickers in one parallel fan-out request (comma-separated)."""
+    """Fetch quotes for up to twenty comma-separated tickers."""
     ticker_list = [t.strip() for t in tickers.split(",") if t.strip()][:20]
     if not ticker_list:
         return JSONResponse(status_code=400, content={"error": "no tickers"})
+    valid_tickers = [ticker for ticker in ticker_list if _TICKER_RE.fullmatch(ticker)]
     chain = get_chain()
+    get_quotes_batch = getattr(chain, "get_quotes_batch", None)
+    has_batch = callable(get_quotes_batch) and (
+        inspect.getattr_static(chain, "get_quotes_batch", None) is not None
+        or inspect.iscoroutinefunction(get_quotes_batch)
+    )
 
     async def _one(sym: str):
         try:
@@ -91,8 +98,11 @@ async def api_quotes_batch(request: Request, tickers: str = ""):
         except Exception:
             return sym, {"error": "unavailable"}
 
-    pairs = await asyncio.gather(*(_one(t) for t in ticker_list))
-    return {"quotes": dict(pairs)}
+    if valid_tickers and has_batch:
+        quotes = await get_quotes_batch(valid_tickers)
+    else:
+        quotes = dict(await asyncio.gather(*(_one(ticker) for ticker in valid_tickers)))
+    return {"quotes": {ticker: quotes.get(ticker, {"error": "unavailable"}) for ticker in ticker_list}}
 
 
 @router.get("/quote/{ticker}/kline")

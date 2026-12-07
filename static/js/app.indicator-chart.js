@@ -22,6 +22,11 @@
     return (v == null || isNaN(n)) ? '-' : n.toFixed(digits == null ? 2 : digits);
   }
 
+  function _clampKlineIdx(rawIdx, len) {
+    if (!Number.isFinite(rawIdx) || len <= 0) return Math.max(0, len - 1);
+    return Math.round(Math.max(0, Math.min(rawIdx, len - 1)));
+  }
+
   function _ma(arr, n) {
     var r = [];
     for (var i = 0; i < arr.length; i++) {
@@ -422,6 +427,7 @@
 
     var selfApp = this;
     function barVolStats(idx) {
+      idx = _clampKlineIdx(idx, kline.length);
       var liveQ = selfApp._currentQuote || null;
       var isLastDaily = (idx === kline.length - 1 && selfApp._currentPeriod === '1d');
       var priorSum = 0, priorCnt = 0;
@@ -437,11 +443,12 @@
     }
 
     function updateKlineHud(idx) {
+      idx = _clampKlineIdx(idx, kline.length);
       var hud = typeof document !== 'undefined' && document.getElementById ? document.getElementById('marketKlineHud') : null;
       if (!hud || !kline.length) return;
-      if (idx == null || idx < 0 || idx >= kline.length) idx = kline.length - 1;
       var row = kline[idx] || {};
-      var prevC = idx > 0 ? Number(kline[idx - 1].close) : Number(row.open || row.close);
+      var prevRow = idx > 0 ? kline[idx - 1] : null;
+      var prevC = prevRow && prevRow.close != null ? Number(prevRow.close) : Number(row.open || row.close);
       var cl = Number(row.close);
       var chgVal = prevC ? (cl - prevC) : 0;
       var chgPct = prevC ? (chgVal / prevC * 100) : 0;
@@ -504,13 +511,15 @@
       var axis = params[0] && (params[0].axisValue || params[0].name);
       var idx = dateIdx[axis];
       if (idx == null && params[0]) idx = params[0].dataIndex;
+      idx = _clampKlineIdx(idx, kline.length);
       var row = kline[idx] || {};
-      var previousClose = idx > 0 ? Number(kline[idx - 1].close) : Number(row.open || row.close);
+      var prevRow = idx > 0 ? kline[idx - 1] : null;
+      var previousClose = prevRow && prevRow.close != null ? Number(prevRow.close) : Number(row.open || row.close);
       var close = Number(row.close);
       var changePct = previousClose ? (close - previousClose) / previousClose * 100 : 0;
       var amplitude = previousClose ? (Number(row.high) - Number(row.low)) / previousClose * 100 : 0;
       var vRatio = (vma5[idx] && vma5[idx] > 0) ? (vols[idx] / vma5[idx]) : null;
-      var lines = ['<b>' + esc(axis || '') + '</b>'];
+      var lines = ['<b>' + esc(dates[idx] || '') + '</b>'];
       lines.push('开 ' + _num(row.open) + ' · 高 ' + _num(row.high) + ' · 低 ' + _num(row.low) + ' · 收 ' + _num(row.close));
       lines.push('<span style="color:' + (changePct >= 0 ? P.rise : P.fall) + '">涨跌 ' + (changePct >= 0 ? '+' : '') + _num(changePct) + '%</span> · 振幅 ' + _num(amplitude) + '%');
       lines.push('量 ' + (App._fmtVolume ? App._fmtVolume(row.volume) : _num(row.volume, 0)) +
@@ -758,7 +767,7 @@
         var ai = ev && ev.axesInfo && ev.axesInfo[0];
         if (ai && ai.value != null) {
           var ix0 = typeof ai.value === 'number' ? ai.value : dateIdx[ai.value];
-          if (ix0 != null && ix0 >= 0 && ix0 < kline.length) updateKlineHud(ix0);
+          updateKlineHud(_clampKlineIdx(ix0, kline.length));
         }
       });
       chart.on('globalout', function() {

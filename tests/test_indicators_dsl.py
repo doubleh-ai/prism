@@ -43,6 +43,37 @@ def test_cross_up_is_signal_and_fires():
     assert bool(s.any())  # the jump causes a crossover
 
 
+@pytest.mark.parametrize(
+    ("phrase", "operator"),
+    [
+        ("KDJ 金叉", "cross_up"),
+        ("KDJ死叉", "cross_down"),
+        ("均线多头排列", "and"),
+        ("站上20日线", "gt"),
+        ("收盘价跌破20日线", "cross_down"),
+    ],
+)
+def test_common_indicator_phrases_use_local_rules(monkeypatch, phrase, operator):
+    from server.indicators.translator import translate
+    from server.services import auxiliary_model
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Known rules must remain local")
+
+    monkeypatch.setattr(auxiliary_model, "run_text", forbidden)
+    result = translate(phrase)
+    assert result["source"] == "rule"
+    assert result["kind"] == "signal"
+    assert result["dsl"].keys() == {operator}
+    params = {item["key"]: item["value"] for item in result["params"]["items"]}
+    assert validate(result["dsl"], params)
+
+    close = np.array([10.0] * 20 + [15.0] * 10 + [12.0] * 10 + [8.0] * 20)
+    frame = _df().assign(close=close, open=close, high=close + 0.5, low=close - 0.5)
+    signals = evaluate(result["dsl"], frame, params=params)
+    assert is_signal(signals) and bool(signals.any())
+
+
 def test_and_combination_evaluates():
     dsl = {
         "and": [

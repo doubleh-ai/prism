@@ -480,7 +480,9 @@ html[data-theme="dark"] body.futures-with-rail {
   background: var(--bg, #f7f8f4);
   border-left: 1px solid var(--border, #dfe5da);
   box-shadow: -10px 0 32px rgba(20, 36, 28, 0.08);
-  transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1), transform 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+  visibility: visible;
+  transition: width 0.22s cubic-bezier(0.4, 0, 0.2, 1),
+    transform 0.2s cubic-bezier(0.4, 0, 0.2, 1), visibility 0s linear;
 }
 .dark .copilot-shell {
   background: var(--bg, #101114);
@@ -490,24 +492,30 @@ html[data-theme="dark"] body.futures-with-rail {
 .copilot-shell[data-copilot-state="closed"] {
   transform: translateX(104%);
   pointer-events: none;
+  visibility: hidden;
+  box-shadow: none;
+  transition-delay: 0s, 0s, 0.2s;
 }
 .copilot-shell[data-copilot-state="expanded"] {
   width: var(--copilot-expanded-w);
 }
 
 /* Apply the stored desktop layout while the workbench scripts load. */
-html[data-copilot-restore] .copilot-shell[data-copilot-state="closed"] {
-  transform: none;
-  pointer-events: auto;
-}
-html[data-copilot-restore="expanded"] .copilot-shell {
-  width: var(--copilot-expanded-w);
-}
-html[data-copilot-restore] .agent-entry-launcher {
-  display: none !important;
-}
-html.copilot-hydrating :is(.copilot-shell, .icon-rail, .main, .futures-shell, .futures-shell-main) {
-  transition: none !important;
+@media (min-width: 901px) {
+  html[data-copilot-restore] .copilot-shell[data-copilot-state="closed"] {
+    transform: none;
+    pointer-events: auto;
+    visibility: visible;
+  }
+  html[data-copilot-restore="expanded"] .copilot-shell {
+    width: var(--copilot-expanded-w);
+  }
+  html[data-copilot-restore] .agent-entry-launcher {
+    display: none !important;
+  }
+  html.copilot-hydrating :is(.copilot-shell, .icon-rail, .main, .futures-shell, .futures-shell-main) {
+    transition: none !important;
+  }
 }
 
 @media (prefers-reduced-motion: no-preference) {
@@ -3012,6 +3020,12 @@ button.radar-tape-pill {
     max-width: 100vw !important;
     overflow-x: hidden !important;
   }
+  .futures-shell,
+  .futures-shell-main {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    overflow-x: clip !important;
+  }
   .mobile-rail-hide {
     display: none !important;
   }
@@ -3048,8 +3062,8 @@ button.radar-tape-pill {
   /* Mobile Copilot Drawer: full-screen overlay sheet above safe-area */
   .copilot-shell,
   .copilot-shell[data-copilot-state="expanded"] {
-    width: 100vw !important;
-    max-width: 100vw !important;
+    width: 100% !important;
+    max-width: 100% !important;
     left: 0;
     right: 0;
     border-left: 0;
@@ -8216,20 +8230,21 @@ html:is([data-agent-entry="rail"], [data-agent-entry="topbar"]) .agent-entry-lau
 .agent-entry-spotlight,
 .agent-entry-invoke { display: none; }
 
-:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__text {
-  display: none;
-}
-:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__mobile {
-  display: inline;
+@media (min-width: 901px) {
+  :is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__text {
+    display: none;
+  }
+  :is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar-agent-pill__mobile {
+    display: inline;
+  }
+  :is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar {
+    gap: 6px;
+    padding-inline: 10px;
+  }
 }
 @media (max-width: 1220px) {
   .topbar-agent-pill__text { display: none; }
   .topbar-agent-pill__mobile { display: inline; }
-}
-
-:is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar {
-  gap: 6px;
-  padding-inline: 10px;
 }
 @media (min-width: 901px) and (max-width: 1220px) {
   :is(html[data-copilot-restore], .app-shell.copilot-split, .futures-shell.copilot-split) .topbar {

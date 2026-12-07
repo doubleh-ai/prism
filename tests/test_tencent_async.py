@@ -161,6 +161,23 @@ async def test_quote_unit_conversion_keeps_missing_and_zero_values(network, raw)
     assert quote.turnover == 0
 
 
+async def test_tencent_batch_keeps_valid_quotes_when_rows_are_missing_or_malformed(network):
+    payload = "\n".join(
+        [
+            QUOTE,
+            'v_sh600519="51~样本~600519~invalid~5";',
+            'v_sh600036="51~样本~600036~inf~5";',
+        ]
+    )
+    network["handler"] = lambda request: httpx.Response(200, content=payload.encode("gbk"))
+    quotes = await tencent_provider.TencentProvider().get_quotes_batch(
+        ["002050", "600519", "600036", "000001"]
+    )
+    assert list(quotes) == ["002050"]
+    assert quotes["002050"].price == 45.74
+    assert len(network["requests"]) == 1
+
+
 async def test_tencent_fundamentals_parses_live_valuation_fields(network):
     fields = [""] * 85
     fields[0] = "1"
@@ -189,8 +206,49 @@ async def test_tencent_fundamentals_parses_live_valuation_fields(network):
     assert fund.accounting_scope == "腾讯实时行情估值快照"
 
 
+@pytest.mark.parametrize(
+    ("ticker", "name", "exchange", "float_cap", "total_cap", "expected_cap"),
+    [
+        ("500001", "样本基金", "sh", "", "", None),
+        ("510300", "样本基金", "sh", "8.5", "12.3", 12.3e8),
+        ("520001", "样本基金", "sh", "8.5", "", 8.5e8),
+        ("560001", "样本基金", "sh", "0", "", None),
+        ("580001", "样本基金", "sh", "-1", "", None),
+        ("159001", "样本基金", "sz", "", "0", None),
+        ("160001", "样本基金", "sz", "8.5", "0", 8.5e8),
+        ("002050", "样本ETF", "sz", "", "", None),
+    ],
+)
+async def test_tencent_fundamentals_returns_fund_quote_snapshot(
+    network, ticker, name, exchange, float_cap, total_cap, expected_cap
+):
+    fields = [""] * 47
+    fields[:4] = ["51", name, ticker, "4.5"]
+    fields[44] = float_cap
+    fields[45] = total_cap
+    payload = f'v_{exchange}{ticker}="' + "~".join(fields) + '";'
+    network["handler"] = lambda request: httpx.Response(200, content=payload.encode("gbk"))
+
+    fund = await tencent_provider.TencentProvider().get_fundamentals(ticker)
+
+    assert network["requests"][0].url.path == f"/q={exchange}{ticker}"
+    assert fund.name == name and fund.source == "tencent"
+    assert fund.pe_ttm is fund.pe_static is fund.pb is None
+    assert fund.market_cap == expected_cap
+    assert fund.accounting_scope == "场内基金/ETF实时行情快照（无个股财报PE/PB口径）"
+
+
+@pytest.mark.parametrize("price", ["", "0", "-1", "inf"])
+async def test_tencent_fundamentals_requires_positive_fund_price_for_snapshot(network, price):
+    payload = f'v_sh510300="1~样本ETF~510300~{price}";'
+    network["handler"] = lambda request: httpx.Response(200, content=payload.encode("gbk"))
+    with pytest.raises(ProviderUnavailable):
+        await tencent_provider.TencentProvider().get_fundamentals("510300")
+
+
 async def test_tencent_fundamentals_unavailable_when_valuation_fields_blank(network):
-    payload = 'v_sz002050="51~三花智控~002050~45.74~45.50~45.80";'
+    fields = ["51", "三花智控", "002050", "45.74", "45.50", "45.80"] + [""] * 38 + ["8.5"]
+    payload = 'v_sz002050="' + "~".join(fields) + '";'
     network["handler"] = lambda request: httpx.Response(200, content=payload.encode("gbk"))
     with pytest.raises(ProviderUnavailable):
         await tencent_provider.TencentProvider().get_fundamentals("002050")

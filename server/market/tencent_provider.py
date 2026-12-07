@@ -8,6 +8,7 @@ their actual reachability separately from this provider implementation.
 import bisect
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -41,6 +42,7 @@ _FACTOR_LOCK = threading.Lock()
 _FACTOR_TTL = 600.0
 # Continuous futures codes (product letters + "0") are not A-share tickers.
 _FUTURES_CONTINUOUS_RE = re.compile(r"^[A-Za-z]{1,2}0$")
+_EXCHANGE_TRADED_FUND_RE = re.compile(r"(?:5[01268][0-9]{4}|159[0-9]{3}|16[0-9]{4})")
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_FUTURES_BODY_BYTES = 4 * 1024 * 1024
 
@@ -98,7 +100,7 @@ def _sina_symbol(ticker: str) -> str:
 
 def _tencent_prefix(ticker: str) -> str:
     """'002050' → 'sz002050', '600519' → 'sh600519'."""
-    if ticker.startswith("6"):
+    if ticker.startswith(("5", "6")):
         return "sh" + ticker
     if ticker.startswith(("4", "8", "92")):
         return "bj" + ticker
@@ -197,24 +199,37 @@ class TencentProvider:
     name = "tencent"
 
     async def get_quote(self, ticker: str) -> Quote:
-        try:
-            quotes = await get_manager().run_blocking("market", _fetch_tencent_quotes, [ticker], 8)
-        except ProviderUnavailable:
-            raise
+        quotes = await get_manager().run_blocking("market", _fetch_tencent_quotes, [ticker], 8)
         if ticker not in quotes:
             raise ProviderNotFound(f"tencent: no quote for {ticker}")
-        f = quotes[ticker]
+        return self._parse_quote(ticker, quotes[ticker])
+
+    async def get_quotes_batch(self, tickers: list[str]) -> dict[str, Quote]:
+        if not tickers:
+            return {}
+        quotes = await get_manager().run_blocking("market", _fetch_tencent_quotes, tickers, 8)
+        result = {}
+        for ticker in tickers:
+            if ticker not in quotes:
+                continue
+            try:
+                result[ticker] = self._parse_quote(ticker, quotes[ticker])
+            except ProviderUnavailable:
+                continue
+        return result
+
+    def _parse_quote(self, ticker: str, fields: list[str]) -> Quote:
         try:
-            metrics = parse_tencent_quote_metrics(f)
-            price = float(f[3]) if f[3] else 0.0
-            prev_close = float(f[4]) if f[4] else 0.0
+            metrics = parse_tencent_quote_metrics(fields)
+            price = float(fields[3]) if fields[3] else 0.0
+            prev_close = float(fields[4]) if fields[4] else 0.0
             change = price - prev_close
             change_pct = (change / prev_close * 100.0) if prev_close else 0.0
             retrieved_at = int(time.time())
             data_timestamp = metrics["data_timestamp"]
-            return Quote(
+            quote = Quote(
                 ticker=ticker,
-                name=f[1] if len(f) > 1 else ticker,
+                name=fields[1],
                 price=price,
                 change=change,
                 change_pct=change_pct,
@@ -224,9 +239,9 @@ class TencentProvider:
                 volume_ratio=metrics["volume_ratio"],
                 float_shares=metrics["float_shares"],
                 float_market_cap=metrics["float_market_cap"],
-                high=float(f[33]) if len(f) > 33 and f[33] else None,
-                low=float(f[34]) if len(f) > 34 and f[34] else None,
-                open=float(f[5]) if len(f) > 5 and f[5] else None,
+                high=float(fields[33]) if len(fields) > 33 and fields[33] else None,
+                low=float(fields[34]) if len(fields) > 34 and fields[34] else None,
+                open=float(fields[5]) if len(fields) > 5 and fields[5] else None,
                 prev_close=prev_close,
                 timestamp=data_timestamp or retrieved_at,
                 data_timestamp=data_timestamp,
@@ -235,7 +250,10 @@ class TencentProvider:
                 data_kind="quote",
                 source=self.name,
             )
-        except (ValueError, IndexError) as e:
+            if any(isinstance(value, float) and not math.isfinite(value) for _, value in quote):
+                raise ValueError("non-finite quote value")
+            return quote
+        except (ArithmeticError, LookupError, TypeError, ValueError) as e:
             raise ProviderUnavailable(f"tencent: bad quote data: {e}") from e
 
     async def get_kline(
@@ -425,6 +443,7 @@ class TencentProvider:
         if ticker not in quotes:
             raise ProviderNotFound(f"tencent: no fundamentals quote for {ticker}")
         f = quotes[ticker]
+        name = f[1] if len(f) > 1 and f[1] else ticker
 
         def _opt_float(idx: int) -> float | None:
             if len(f) <= idx:
@@ -434,7 +453,7 @@ class TencentProvider:
                 return None
             try:
                 val = float(raw)
-                return val if val == val else None
+                return val if math.isfinite(val) else None
             except ValueError:
                 return None
 
@@ -443,14 +462,23 @@ class TencentProvider:
         pb = _opt_float(46)
         market_cap_yi = _opt_float(45)
         market_cap = market_cap_yi * 1e8 if market_cap_yi is not None and market_cap_yi > 0 else None
-        if pe_ttm is None and pe_static is None and pb is None and market_cap is None:
-            raise ProviderUnavailable("tencent: fundamentals fields unavailable in quote payload")
+        accounting_scope = "腾讯实时行情估值快照"
+        if pe_ttm is None and pe_static is None and pb is None:
+            is_fund = bool(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) or "ETF" in name.upper())
+            if is_fund and (_opt_float(3) or 0) > 0:
+                if market_cap is None:
+                    float_market_cap_yi = _opt_float(44)
+                    if float_market_cap_yi is not None and float_market_cap_yi > 0:
+                        market_cap = float_market_cap_yi * 1e8
+                accounting_scope = "场内基金/ETF实时行情快照（无个股财报PE/PB口径）"
+            elif market_cap is None:
+                raise ProviderUnavailable("tencent: fundamentals fields unavailable in quote payload")
         retrieved_at = int(time.time())
         data_timestamp = market_timestamp(f[30], "%Y%m%d%H%M%S") if len(f) > 30 else None
         currency = f[82].strip() if len(f) > 82 and f[82].strip() else "CNY"
         return Fundamentals(
             ticker=ticker,
-            name=f[1] if len(f) > 1 and f[1] else ticker,
+            name=name,
             pe_ttm=pe_ttm,
             pe_static=pe_static,
             pb=pb,
@@ -461,7 +489,7 @@ class TencentProvider:
             reporting_period=None,
             currency=currency,
             monetary_unit="元",
-            accounting_scope="腾讯实时行情估值快照",
+            accounting_scope=accounting_scope,
             source=self.name,
         )
 

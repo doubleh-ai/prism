@@ -48,8 +48,7 @@ _FED_RSS_URL = "https://www.federalreserve.gov/feeds/press_monetary.xml"
 _CNBC_WORLD_RSS_URL = "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114"
 _CNBC_TECH_RSS_URL = "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910"
 _SEC_8K_ATOM_URL = (
-    "https://www.sec.gov/cgi-bin/browse-edgar"
-    "?action=getcurrent&type=8-K&company=&dateb=&owner=include&start=0&count=25&output=atom"
+    "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&owner=include&count=20&output=atom"
 )
 _TENCENT_TAPE_URL = (
     "https://qt.gtimg.cn/q=whUSDCNH,sh000300,hkHSTECH,usIXIC,usNVDA,s_sh518880,s_sh512480,s_sz159980"
@@ -3418,7 +3417,10 @@ def poll_once() -> dict[str, object]:
         b = _fetch_bytes_public(
             _SEC_8K_ATOM_URL,
             timeout=4.5,
-            headers={"User-Agent": "PrismResearchWorkbench/1.0 (contact@prism.local)"},
+            headers={
+                "User-Agent": "PrismResearch/1.0 (contact@prism-research.org)",
+                "Accept": "application/atom+xml,application/xml,*/*",
+            },
         )
         return ("sec8k", _parse_sec_8k_atom(b, limit=20) if b else [])
 

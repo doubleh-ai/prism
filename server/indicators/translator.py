@@ -589,6 +589,31 @@ def _rule_translate(user_input: str) -> dict | None:
     upper = raw.upper()
     compact = re.sub(r"\s+", "", upper)
 
+    if kdj_cross := re.fullmatch(r"KDJ(?:出现|形成)?(金叉|死叉)[。！？]?", compact):
+        rising = kdj_cross[1] == "金叉"
+        op = "cross_up" if rising else "cross_down"
+        k_line = {"kdj_k": {"param": ["window", 9]}}
+        # The standard D-line smoothing weight is 1/3, equivalent to EMA span 5.
+        d_line = {"series_ema": [k_line, 5]}
+        return _out(
+            f"KDJ{kdj_cross[1]}",
+            "signal",
+            "K 上穿 D" if rising else "K 下穿 D",
+            {op: [k_line, d_line]},
+            {"items": [_param("window", "KDJ周期", 9, 2, 60, 1, "日")]},
+        )
+
+    if re.fullmatch(r"均线多头排列[。！？]?", compact):
+        windows = (("fast", "短期均线", 5), ("mid", "中期均线", 10), ("slow", "长期均线", 20))
+        fast, mid, slow = ({"ma": {"param": [key, n]}} for key, _, n in windows)
+        return _out(
+            "均线多头排列",
+            "signal",
+            "短期均线高于中期均线，中期均线高于长期均线",
+            {"and": [{"gt": [fast, mid]}, {"gt": [mid, slow]}]},
+            {"items": [_param(key, label, n, 2, 250, 1, "日") for key, label, n in windows]},
+        )
+
     if (
         "MACD" in compact
         and any(x in raw for x in ("金叉", "上穿", "上叉"))
@@ -751,18 +776,20 @@ def _rule_translate(user_input: str) -> dict | None:
     if tv_combo:
         return tv_combo
 
-    if ma_nums and any(x in raw for x in ("站上", "突破", "高于")) or ma_nums and ">" in compact:
+    price_drop = re.fullmatch(r"(?:收盘价?|股价|价格)?跌破\d+日(?:均线|线)[。！？]?", compact)
+    if ma_nums and (price_drop or any(x in raw for x in ("站上", "突破", "高于")) or ">" in compact):
         n = ma_nums[0]
-        params = {"items": [_param("window", "均线周期", n, 2, 250, 1, "日")]}
-        dsl = {"gt": [{"price": "close"}, {"ma": {"param": ["window", n]}}]}
+        params = {"items": [_param("window", "均线周期", n, 2, 300, 1, "日")]}
+        op = "cross_down" if price_drop else "gt"
+        dsl = {op: [{"price": "close"}, {"ma": {"param": ["window", n]}}]}
         return _out(
-            f"收盘站上MA{n}",
+            f"收盘跌破MA{n}" if price_drop else f"收盘站上MA{n}",
             "signal",
-            "收盘价高于指定均线",
+            "收盘价下穿指定均线" if price_drop else "收盘价高于指定均线",
             dsl,
             params,
-            _base_plan("signal"),
-            _visual("signal_track", "#34d399"),
+            _base_plan("signal", lookback=max(120, n + 5)),
+            _visual("signal_track", "#ef4444" if price_drop else "#34d399"),
         )
 
     rsi = re.search(r"RSI\s*\(?\s*(\d+)?\s*\)?", compact)

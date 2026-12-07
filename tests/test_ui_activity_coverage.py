@@ -80,6 +80,7 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     assert classify_activity(_req("GET", "/api/quotes", "tickers=600519&bg=1")) is None
     assert classify_activity(_req("GET", "/api/market/etf-flows", "limit=8&bg=1")) is None
     assert classify_activity(_req("GET", "/api/indicators/scan-jobs/j1", "bg=1")) is None
+    assert classify_activity(_req("GET", "/api/indicators/scan-jobs", "bg=1")) is None
     assert classify_activity(_req("GET", "/api/radar/feed", "", [(b"x-prism-background", b"1")])) is None
     assert classify_activity(_req("POST", "/api/radar/refresh", "bg=1")).action == "refresh"
     assert classify_activity(_req("PUT", "/api/private-agent/state", "bg=1")).feature == "private_agent"
@@ -94,6 +95,7 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     assert classify_activity(_req("GET", "/api/admin/radar-ops")) is None
     assert classify_activity(_req("GET", "/api/admin/billing-ops/summary")) is None
     assert classify_activity(_req("GET", "/api/admin/users")) is None
+    assert classify_activity(_req("POST", "/api/admin/diagnostics/acknowledge")) is None
     assert classify_activity(_req("PUT", "/api/private-agent/state")).feature == "private_agent"
     assert classify_activity(_req("GET", "/api/futures/overview", "symbol=RB")).feature == "futures"
     assert classify_activity(_req("GET", "/api/lhb/ashare")).feature == "lhb"
@@ -101,6 +103,22 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     assert classify_activity(_req("PUT", "/api/user/model-preference")).feature == "model"
     deep_act = classify_activity(_req("POST", "/api/industry/stock-radar/000977/deep-mine"))
     assert deep_act is not None and deep_act.feature == "industry" and deep_act.action == "deep_mine"
+
+    for method, path, action, target_type, target_id in (
+        ("GET", "/scan-jobs", "list_scan_jobs", "", ""),
+        ("GET", "/scan-jobs/j1", "open_scan_job", "scan_job", "j1"),
+        ("GET", "/scan-jobs/cancel", "open_scan_job", "scan_job", "cancel"),
+        ("POST", "/scan-jobs/j1/cancel", "cancel_scan_job", "scan_job", "j1"),
+        ("DELETE", "/scan-jobs/j1", "delete_scan_job", "scan_job", "j1"),
+        ("POST", "/i1/scan-jobs", "start_scan_job", "indicator", "i1"),
+    ):
+        spec = classify_activity(_req(method, f"/api/indicators{path}"))
+        assert (spec.feature, spec.action, spec.target_type, spec.target_id) == (
+            "screener",
+            action,
+            target_type,
+            target_id,
+        )
 
     csrf = auth_cookies.get("csrf_token", "")
     save_pos = await client.put(
@@ -196,6 +214,33 @@ async def test_admin_futures_ops_reads_real_series_and_sqlite_tables(client, ops
     assert isinstance(fo["auto_interpretations"]["latest_updated_at"], int)
     assert fo["journal_tracking"]["total"] >= 1
     assert fo["journal_tracking"]["pending"] >= 1
+
+
+async def test_disconnects_do_not_create_server_exception_diagnostics():
+    from anyio import EndOfStream
+    from starlette.requests import ClientDisconnect, Request
+
+    from server.activity import ActivityMiddleware
+    from server.database import get_db
+
+    request = Request(
+        {"type": "http", "method": "GET", "path": "/api/test", "headers": [], "query_string": b""}
+    )
+    middleware = ActivityMiddleware(app=None)
+    alternate_disconnect = type("ClientDisconnect", (Exception,), {})
+
+    for exc in (ClientDisconnect(), alternate_disconnect(), EndOfStream(), ValueError("synthetic")):
+
+        async def fail(_request):
+            raise exc
+
+        with pytest.raises(type(exc)) as raised:
+            await middleware.dispatch(request, fail)
+        assert raised.value is exc
+
+    with get_db() as db:
+        rows = db.execute("SELECT message FROM diagnostic_events WHERE kind='server_exception'").fetchall()
+    assert [row["message"] for row in rows] == ["ValueError: synthetic"]
 
 
 @pytest.mark.asyncio

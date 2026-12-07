@@ -32,7 +32,7 @@ from server.market.chain import ProviderChain
 from server.market.clock import MARKET_TZ, market_timestamp
 from server.market.models import Fundamentals, KLine
 from server.market.provider import NoProviderAvailable, ProviderUnavailable
-from server.market.series_store import latest_settled_weekday, market_now
+from server.market.series_store import latest_settled_weekday
 from server.market.tencent_provider import TencentProvider
 from server.private_agent import init_private_agent_db
 
@@ -338,7 +338,9 @@ async def test_kline_without_providers_is_explicitly_unavailable(client, mcp_hea
 @pytest.mark.parametrize("adjustment", ["qfq", "hfq"])
 async def test_index_adjustment_fallback_for_single_and_batch(client, mcp_headers, monkeypatch, adjustment):
     calls = []
-    last = latest_settled_weekday(market_now())
+    fixed_now = datetime(2026, 12, 4, 16, 0, tzinfo=MARKET_TZ)
+    monkeypatch.setattr("server.market.chain.market_now", lambda: fixed_now)
+    last = latest_settled_weekday(fixed_now)
     dates = [
         last - timedelta(days=i) for i in reversed(range(10)) if (last - timedelta(days=i)).weekday() < 5
     ]

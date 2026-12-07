@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import ClientDisconnect
 
 from . import config
 from .database import get_db, record_activity, username_from_request_token
@@ -193,6 +194,18 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("market", "thermometer")
     if path == "/api/data-providers":
         return ActivityEventSpec("market", "provider_health")
+
+    if path == "/api/indicators/scan-jobs":
+        return ActivityEventSpec("screener", "list_scan_jobs")
+    if match := re.fullmatch(r"/api/indicators/scan-jobs/([^/]+)(/cancel)?", path):
+        job_id = match[1]
+        if match[2]:
+            return ActivityEventSpec("screener", "cancel_scan_job", "scan_job", job_id)
+        if method == "DELETE":
+            return ActivityEventSpec("screener", "delete_scan_job", "scan_job", job_id)
+        return ActivityEventSpec("screener", "open_scan_job", "scan_job", job_id)
+    if method == "POST" and (match := re.fullmatch(r"/api/indicators/([^/]+)/scan-jobs", path)):
+        return ActivityEventSpec("screener", "start_scan_job", "indicator", match[1])
 
     if path.startswith("/api/indicators"):
         parts = [p for p in path.split("/") if p]
@@ -415,6 +428,8 @@ class ActivityMiddleware(BaseHTTPMiddleware):
         try:
             response = await call_next(request)
         except Exception as exc:
+            if isinstance(exc, ClientDisconnect) or type(exc).__name__ in {"ClientDisconnect", "EndOfStream"}:
+                raise
             try:
                 from .diagnostics import record_diagnostic
 

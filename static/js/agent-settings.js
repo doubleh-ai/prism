@@ -86,6 +86,11 @@
   function hydrateDock(workbenchId, shellId, launcherId) {
     const state = root.dataset.copilotRestore;
     if (!state) return;
+    delete root.dataset.copilotRestore;
+    if (!(window.innerWidth > 900)) {
+      root.classList.remove('copilot-hydrating');
+      return;
+    }
     const workbench = byId(workbenchId);
     reclaimChrome(workbench, workbenchId === 'appShell', true);
     workbench?.classList.add('copilot-split');
@@ -96,7 +101,6 @@
       launcher.hidden = true;
       launcher.setAttribute('aria-expanded', 'true');
     }
-    delete root.dataset.copilotRestore;
     window.requestAnimationFrame(() => window.requestAnimationFrame(() => root.classList.remove('copilot-hydrating')));
     return state;
   }

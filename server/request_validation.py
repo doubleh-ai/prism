@@ -54,7 +54,7 @@ class ClosedModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-async def read_model_body(request, model, *, maximum=32768):
+async def read_model_body(request, model, *, maximum=32768, allow_empty=False):
     content = bytearray()
     async for chunk in request.stream():
         content.extend(chunk)
@@ -70,7 +70,7 @@ async def read_model_body(request, model, *, maximum=32768):
         return result
 
     try:
-        value = json.loads(content, object_pairs_hook=unique)
+        value = {} if allow_empty and not content else json.loads(content, object_pairs_hook=unique)
         return model.model_validate(value)
     except (ValueError, TypeError, RecursionError, OverflowError, ValidationError):
         raise HTTPException(422, "请求内容格式无效，请检查字段、长度、时间与时区") from None

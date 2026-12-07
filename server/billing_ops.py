@@ -448,7 +448,7 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
             (
                 k
                 for k in [preferred, *config.MODELS]
-                if k in config.MODELS and config.MODELS[k].get("api_key") and config.MODELS[k].get("model")
+                if k in config.MODELS and configuration_status(config.MODELS[k])["configured"]
             ),
             "minimax-m3",
         )
