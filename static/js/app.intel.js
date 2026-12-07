@@ -665,6 +665,9 @@
   var paState = {
     tab: 'position',
     hub: null,
+    wechatMp: null,
+    bindDialog: null,
+    refreshRequest: 0,
     draftHoldings: []
   };
 
@@ -693,6 +696,9 @@
 
     dlg.querySelector('#paCloseBtn').onclick = function () { dlg.close(); };
     dlg.addEventListener('click', function (ev) { if (ev.target === dlg) dlg.close(); });
+    dlg.addEventListener('close', function () {
+      if (paState.bindDialog && paState.bindDialog.open) paState.bindDialog.close();
+    });
     dlg.querySelectorAll('#paTabBar button').forEach(function (btn) {
       btn.onclick = function () {
         paState.tab = btn.getAttribute('data-pa-tab') || 'position';
@@ -952,48 +958,200 @@
     });
   }
 
+  async function sendPersonalPushTest(button, status) {
+    button.disabled = true;
+    var report = status ? function (message) { status.textContent = message; } : toast;
+    if (status) report('正在发送测试通知…');
+    try {
+      var r = await api('/api/private-agent/push/test', { method: 'POST' });
+      var d = await r.json().catch(function () { return {}; });
+      report(r.ok ? '测试通知已发出，请查收。' : (d.detail || '请先保存个人推送凭证后再测试。'));
+    } catch (e) {
+      report('发送结果暂未确认，请先查看通知。');
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  async function openWechatBindDialog() {
+    if (paState.bindDialog && paState.bindDialog.open) return;
+    var dlg = document.createElement('dialog');
+    dlg.className = 'persona-dialog persona-dialog--compact';
+    dlg.id = 'paWechatBindDialog';
+    dlg.setAttribute('aria-labelledby', 'paWechatBindTitle');
+    dlg.innerHTML =
+      '<div class="persona-dialog__hd">' +
+        '<h2 id="paWechatBindTitle">绑定个人微信</h2>' +
+        '<button type="button" class="copilot-icon-btn" aria-label="关闭绑定窗口" autofocus>✕</button>' +
+      '</div>' +
+      '<div class="persona-dialog__body pa-wechat-bind">' +
+        '<div class="pa-wechat-bind__instructions"></div>' +
+        '<p class="pa-wechat-note" role="status">正在生成绑定会话…</p>' +
+      '</div>';
+    var status = dlg.querySelector('[role="status"]');
+    var controller = new AbortController();
+    var timer;
+    dlg.querySelector('button').onclick = function () { dlg.close(); };
+    dlg.addEventListener('click', function (ev) { if (ev.target === dlg) dlg.close(); });
+    dlg.addEventListener('close', function () {
+      clearTimeout(timer);
+      controller.abort();
+      dlg.remove();
+      if (paState.bindDialog === dlg) paState.bindDialog = null;
+    });
+    paState.bindDialog = dlg;
+    document.body.appendChild(dlg);
+    dlg.showModal();
+
+    try {
+      var r = await api('/api/wechat/mp/bind-session', { method: 'POST', signal: controller.signal });
+      if (!dlg.open) return;
+      if (!r.ok) {
+        status.textContent = '暂时无法生成绑定会话。请关闭窗口后重试。';
+        return;
+      }
+      var session = await r.json();
+      if (!dlg.open) return;
+      var account = esc(session.account_label || '公众号');
+      var ttl = Number(session.expires_in) || 600;
+      var deadline = Date.now() + ttl * 1000;
+      var qr = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(session.qr_data_url || '');
+      dlg.querySelector('.pa-wechat-bind__instructions').innerHTML =
+        (qr ? '<img class="pa-wechat-bind__qr" src="' + escAttr(session.qr_data_url) + '" width="180" height="180" alt="微信绑定二维码">' +
+          '<p>微信扫码并关注「' + account + '」。</p>' :
+          '<p>在微信中关注「' + account + '」，打开公众号聊天。</p>') +
+        '<p>' + (qr ? '或向' : '向') + '公众号发送绑定码：<strong class="pa-wechat-bind__code">' + esc(session.bind_code) + '</strong></p>';
+      var pendingText = '等待微信确认 · ' + Math.ceil(ttl / 60) + ' 分钟内有效';
+      status.textContent = pendingText;
+
+      async function poll() {
+        if (!dlg.open) return;
+        try {
+          var response = await api('/api/wechat/mp/bind-session/' + encodeURIComponent(session.scene_str), { signal: controller.signal });
+          if (!response.ok) throw new Error('bind_status_unavailable');
+          var data = await response.json();
+          if (!dlg.open) return;
+          if (data.status === 'bound') {
+            status.textContent = '微信已确认，正在更新绑定状态…';
+            var previous = paState.wechatMp;
+            var refreshed = await window.PrismPrivateAgent.refresh();
+            if (!refreshed || !paState.wechatMp) {
+              paState.wechatMp = Object.assign({}, previous, { bound: true, enabled: true, masked_openid: data.masked_openid });
+              renderPrivateBody();
+            }
+            if (dlg.open) dlg.close();
+            return;
+          }
+          if (data.status === 'expired' || Date.now() >= deadline) {
+            status.textContent = '绑定码已过期。请关闭窗口后重新发起绑定。';
+            return;
+          }
+          status.textContent = pendingText;
+        } catch (e) {
+          if (!dlg.open) return;
+          if (Date.now() >= deadline) {
+            status.textContent = '绑定会话已到期。请关闭窗口后刷新绑定状态。';
+            return;
+          }
+          status.textContent = '暂未读到绑定状态，正在重试…';
+        }
+        timer = setTimeout(poll, 2000);
+      }
+      timer = setTimeout(poll, 2000);
+    } catch (e) {
+      if (dlg.open) status.textContent = '暂时无法生成绑定会话。请关闭窗口后重试。';
+    }
+  }
+
   function renderPersonalPushTab(body) {
+    var mp = paState.wechatMp;
     var p = paState.hub.push || {};
-    var provs = paState.hub.push_providers || [];
-    var curProv = p.provider || 'pushplus';
-    var meta = provs.find(function (x) { return x.id === curProv; }) || provs[0] || {
+    var provs = (paState.hub.push_providers || []).filter(function (provider) {
+      return !provider.scan_bind && provider.id !== 'wechat_mp';
+    });
+    var meta = provs.find(function (x) { return x.id === p.provider; }) || provs[0] || {
       id: 'pushplus', label: 'PushPlus · 个人微信直推', secret_label: 'PushPlus Token', placeholder: '粘贴 32 位个人 Token', guide: '微信扫码登录 pushplus.plus 复制一对一 Token 即可。'
     };
+    var hasManualSecret = p.provider === meta.id && p.has_secret;
 
     body.innerHTML =
-      '<div class="pa-priv-banner">' +
-        '<b>个人独立通知通道：</b>这里绑定的是<b>只属于你个人账号</b>的手机或微信，仅在你自己的「私人盯盘守望」触发时推送给你本人，不会打扰圈内其他人。' +
-      '</div>' +
-      '<form id="paPushForm" class="pa-form">' +
+      '<section class="pa-wechat-card" aria-labelledby="paWechatTitle">' +
+        '<h3 id="paWechatTitle">个人微信一对一提醒（<span data-prism-tip-term="微信官方直推" tabindex="0">微信官方直连</span> · 扫码即绑）</h3>' +
+        (mp && mp.bound ?
+          '<p class="pa-wechat-bound">✓ 已绑定个人微信 · ' + esc(mp.masked_openid) + '</p>' +
+          (!mp.available ? '<p class="pa-wechat-note">网关暂不可用，已绑定的微信会保留。</p>' : '') +
+          '<div class="pa-push-actions">' +
+            '<button type="button" class="market-primary-btn" id="paWechatTestBtn"' + (!mp.available ? ' disabled' : '') + '>发送测试消息到我微信</button>' +
+            '<button type="button" class="market-secondary-btn" id="paWechatUnbindBtn">解除绑定</button>' +
+          '</div>' : mp && mp.available ?
+          '<p class="pa-wechat-note">通过「' + esc(mp.account_label || '公众号') + '」接收 T0 风向与私人盯盘提醒。' +
+            (p.enabled && p.provider !== 'wechat_mp' ? '绑定后将切换当前个人通知通道。' : '') + '</p>' +
+          '<button type="button" class="market-primary-btn" id="paWechatBindBtn">微信扫码一键绑定</button>' :
+          '<p class="pa-wechat-note">' + (mp ? '管理员配置微信官方服务号/测试号网关后，即可在此扫码一键绑定个人微信。' : '暂时无法读取微信通道状态，重新打开个人专属通知可重试。') + '</p>') +
+        '<p class="pa-wechat-note pa-wechat-feedback" id="paWechatStatus" role="status"></p>' +
+      '</section>' +
+      '<details class="pa-advanced-push"' + (p.enabled && p.provider !== 'wechat_mp' ? ' open' : '') + '>' +
+        '<summary>高级极客通道（Bark / Webhook，按需可选）</summary>' +
+        '<form id="paPushForm" class="pa-form">' +
+        (mp && mp.bound ? '<p class="pa-wechat-note">保存高级通道将替换当前个人微信绑定。</p>' : '') +
         '<label class="pa-field">' +
           '<span>选择通知方式</span>' +
           '<select id="paPushProv">' +
-            provs.map(function (pr) {
-              return '<option value="' + escAttr(pr.id) + '"' + (pr.id === curProv ? ' selected' : '') + '>' + esc(pr.label) + '</option>';
+            (provs.length ? provs : [meta]).map(function (pr) {
+              return '<option value="' + escAttr(pr.id) + '"' + (pr.id === meta.id ? ' selected' : '') + '>' + esc(pr.label) + '</option>';
             }).join('') +
           '</select>' +
         '</label>' +
         '<div id="paPushGuide" class="pa-guide-box">' + esc(meta.guide || '') + '</div>' +
         '<label class="pa-field">' +
-          '<span id="paPushSecLabel">' + esc(meta.secret_label || '推送凭证') + (p.has_secret ? ('（已存 ' + esc(p.masked_secret) + '）') : '') + '</span>' +
-          '<input type="password" id="paPushSecret" autocomplete="off" placeholder="' + escAttr(p.has_secret ? '留空保持已存凭证，或输入新凭证覆盖' : (meta.placeholder || '')) + '">' +
+          '<span id="paPushSecLabel">' + esc(meta.secret_label || '推送凭证') + (hasManualSecret ? ('（已存 ' + esc(p.masked_secret) + '）') : '') + '</span>' +
+          '<input type="password" id="paPushSecret" autocomplete="off" placeholder="' + escAttr(hasManualSecret ? '留空保持已存凭证，或输入新凭证覆盖' : (meta.placeholder || '')) + '">' +
         '</label>' +
         '<label class="intel-anon-chk" style="margin:4px 0;">' +
-          '<input type="checkbox" id="paPushEnabled"' + (p.enabled !== false ? ' checked' : '') + '> <span>启用个人盯盘推送</span>' +
+          '<input type="checkbox" id="paPushEnabled"' + (p.provider === meta.id && p.enabled === false ? '' : ' checked') + '> <span>启用个人盯盘推送</span>' +
         '</label>' +
-        '<div class="pa-actions" style="display:flex;gap:10px;flex-wrap:wrap;">' +
+        '<div class="pa-push-actions">' +
           '<button type="submit" class="market-primary-btn">保存个人通道</button>' +
-          '<button type="button" class="market-qc-btn-secondary" id="paPushTestBtn">发送测试通知到我手机</button>' +
+          (p.provider !== 'wechat_mp' ? '<button type="button" class="market-qc-btn-secondary" id="paPushTestBtn">发送测试通知到我手机</button>' : '') +
         '</div>' +
-      '</form>';
+        '</form>' +
+      '</details>';
+
+    var mpBind = body.querySelector('#paWechatBindBtn');
+    if (mpBind) mpBind.onclick = openWechatBindDialog;
+    var mpStatus = body.querySelector('#paWechatStatus');
+    var mpTest = body.querySelector('#paWechatTestBtn');
+    var mpUnbind = body.querySelector('#paWechatUnbindBtn');
+    if (mpTest) mpTest.onclick = function () { return sendPersonalPushTest(mpTest, mpStatus); };
+    if (mpUnbind) mpUnbind.onclick = async function () {
+      mpUnbind.disabled = true;
+      mpTest.disabled = true;
+      try {
+        var res = await api('/api/wechat/mp/unbind', { method: 'POST' });
+        if (!res.ok) throw new Error('unbind_failed');
+        paState.refreshRequest++;
+        paState.wechatMp = Object.assign({}, paState.wechatMp, { bound: false, enabled: false, masked_openid: '' });
+        if (p.provider === 'wechat_mp') paState.hub.push = Object.assign({}, p, { has_secret: false, enabled: false, masked_secret: '' });
+        renderPrivateBody();
+        var feedback = body.querySelector('#paWechatStatus');
+        if (feedback) feedback.textContent = '已解除个人微信绑定。';
+      } catch (e) {
+        mpStatus.textContent = '暂时无法确认解绑结果，请重新打开确认状态。';
+      } finally {
+        mpTest.disabled = !mp.available;
+        mpUnbind.disabled = false;
+      }
+    };
+    if (window.PrismGlossary) window.PrismGlossary.scan(body);
 
     var provSel = body.querySelector('#paPushProv');
     provSel.onchange = function () {
       var m = provs.find(function (x) { return x.id === provSel.value; });
       if (!m) return;
       body.querySelector('#paPushGuide').textContent = m.guide || '';
-      body.querySelector('#paPushSecLabel').textContent = m.secret_label || '推送凭证';
-      body.querySelector('#paPushSecret').placeholder = m.placeholder || '';
+      var saved = p.provider === m.id && p.has_secret;
+      body.querySelector('#paPushSecLabel').textContent = (m.secret_label || '推送凭证') + (saved ? '（已存 ' + p.masked_secret + '）' : '');
+      body.querySelector('#paPushSecret').placeholder = saved ? '留空保持已存凭证，或输入新凭证覆盖' : (m.placeholder || '');
     };
 
     body.querySelector('#paPushForm').onsubmit = async function (ev) {
@@ -1012,23 +1170,17 @@
       });
       var d = await r.json().catch(function () { return {}; });
       if (!r.ok) { toast(d.detail || '保存失败'); return; }
+      paState.refreshRequest++;
       paState.hub.push = d.push;
+      if (paState.wechatMp && d.push.provider !== 'wechat_mp') {
+        paState.wechatMp = Object.assign({}, paState.wechatMp, { bound: false, enabled: false, masked_openid: '' });
+      }
       toast('✓ 个人通知通道已保存');
       renderPrivateBody();
     };
 
-    body.querySelector('#paPushTestBtn').onclick = async function () {
-      var btn = body.querySelector('#paPushTestBtn');
-      btn.disabled = true;
-      try {
-        var r = await api('/api/private-agent/push/test', { method: 'POST' });
-        var d = await r.json().catch(function () { return {}; });
-        if (!r.ok) { toast(d.detail || '请先保存个人推送凭证后再测试'); return; }
-        toast('✓ 测试通知已发出，请查看手机或微信！');
-      } finally {
-        btn.disabled = false;
-      }
-    };
+    var manualTest = body.querySelector('#paPushTestBtn');
+    if (manualTest) manualTest.onclick = function () { return sendPersonalPushTest(manualTest); };
   }
 
   window.PrismPrivateAgent = {
@@ -1043,13 +1195,19 @@
       await this.refresh();
     },
     refresh: async function () {
+      var request = ++paState.refreshRequest;
       try {
-        var r = await api('/api/private-agent/hub');
-        if (!r.ok) return;
-        paState.hub = await r.json();
+        var data = await Promise.all([
+          api('/api/private-agent/hub').then(function (res) { return res.ok ? res.json() : null; }),
+          api('/api/wechat/mp/status').then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; })
+        ]);
+        if (request !== paState.refreshRequest || !data[0]) return;
+        paState.hub = data[0];
+        paState.wechatMp = data[1];
         syncCopilotPrivateContext();
         var dlg = document.getElementById('privateAgentDialog');
         if (dlg && dlg.open) renderPrivateBody();
+        return true;
       } catch (e) {}
     }
   };

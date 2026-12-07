@@ -381,6 +381,15 @@
     );
   }
 
+  function renderNotificationButtons(buttonClass, notifyId) {
+    var enabled = notifyEnabled();
+    return '<button type="button" class="' + buttonClass + ' radar-notify-btn' + (enabled ? ' is-on' : '') + '" id="' + notifyId + '" ' +
+      'title="T0 突发可在后台弹出浏览器系统通知" aria-pressed="' + enabled + '" ' +
+      'onclick="window.PrismRadar.toggleBrowserNotify()">' + (enabled ? 'T0 提醒已开启' : '开启 T0 浏览器提醒') + '</button>' +
+      '<button type="button" class="' + buttonClass + ' radar-wechat-btn" data-prism-tip-term="微信官方直推" ' +
+      'onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open(\'push\')">微信提醒</button>';
+  }
+
   function renderWorkspaceView() {
     var sideEl = document.getElementById('radarSidebarInner');
     var roomEl = document.getElementById('radarWarroom');
@@ -419,9 +428,7 @@
           '<div class="radar-side-card__meta">6 路中英一手源并行 · ' + esc(cadence) + 's 轮询</div>' +
           '<div class="radar-side-card__actions">' +
             '<button type="button" class="market-secondary-btn" id="radarSideRefreshBtn" onclick="window.PrismRadar.refreshNow()">↻ 立即巡检</button>' +
-            '<button type="button" class="market-secondary-btn radar-notify-btn' + (notifyEnabled() ? ' is-on' : '') + '" id="radarNotifyBtn" ' +
-              'title="开启后：页面在后台或最小化时，T0 突发也会弹出系统浏览器通知（后台每 60 秒检查一次）" ' +
-              'onclick="window.PrismRadar.toggleBrowserNotify()">' + (notifyEnabled() ? 'T0 提醒已开启' : '开启 T0 浏览器提醒') + '</button>' +
+            '<div class="radar-side-card__notifications">' + renderNotificationButtons('market-secondary-btn', 'radarNotifyBtn') + '</div>' +
           '</div>' +
         '</div>' +
         '<div class="radar-side-section-lbl">级别与地域筛选</div>' +
@@ -431,6 +438,7 @@
               '<span>' + f[1] + '</span><b>' + f[2] + '</b></button>';
           }).join('') +
         '</div>';
+      if (window.PrismGlossary) window.PrismGlossary.scan(sideEl);
     }
 
     var mobileFilterHtml =
@@ -440,6 +448,7 @@
             f[1] + ' ' + f[2] + '</button>';
         }).join('') +
         '<button type="button" class="radar-chip" onclick="window.PrismRadar.refreshNow()">↻ 巡检</button>' +
+        renderNotificationButtons('radar-chip', 'radarMobileNotifyBtn') +
       '</div>';
 
     var headerHtml =
@@ -457,6 +466,7 @@
           '<h3>当前筛选下暂无风向快讯</h3>' +
           '<p>点击「巡检」拉取最新一手电报，或切换至「全部」查看。</p>' +
         '</div>';
+      if (window.PrismGlossary) window.PrismGlossary.scan(roomEl);
       return;
     }
 
@@ -489,6 +499,7 @@
         renderPlaybookCardHtml(activeEv, true) +
       '</div>' +
       '<div class="radar-warroom__list" aria-label="实时风向快讯流">' + listHtml + '</div>';
+    if (window.PrismGlossary) window.PrismGlossary.scan(roomEl);
   }
 
   function renderFeedList() {
@@ -998,6 +1009,7 @@
      Zero-mutation attribute annotator + instant floating popover
      ═══════════════════════════════════════════════════════════ */
   var PRISM_GLOSSARY = {
+    '微信官方直推': { t: '微信官方直推', d: '关注并绑定已配置的公众号后，Prism 可以把风向与私人盯盘提醒发到你的微信。支持微信扫码或向公众号发送绑定码。' },
     '慢速演示': { t: '慢速演示', d: '桌面用虚拟鼠标逐步展示 Agent 如何操作工作台。你可以暂停跟随或随时接手。' },
     '极速直达': { t: '极速直达', d: 'Agent 直接完成工作台操作，在回复末尾列出数据修改、后台任务和视图跳转。' },
     'PE(TTM)': { t: 'PE(TTM) · 滚动市盈率', d: '市值 ÷ 最近连续 4 个季度净利润总和，反映“按现在赚钱速度，回本需要几年”。比静态市盈率更能反映最新业绩变化。' },

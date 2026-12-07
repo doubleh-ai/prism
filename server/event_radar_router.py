@@ -12,21 +12,12 @@ from starlette.concurrency import run_in_threadpool
 from . import event_radar
 from .auth import require_admin, require_auth, verify_csrf
 from .database import get_db
+from .event_radar import PushProviderLiteral
 
 router = APIRouter(prefix="/api/radar", tags=["radar"])
 admin_router = APIRouter(prefix="/api/admin/radar-ops", tags=["admin"])
 
 
-PushProviderLiteral = Literal[
-    "ntfy",
-    "pushplus",
-    "serverchan",
-    "bark",
-    "feishu",
-    "wecom",
-    "dingtalk",
-    "telegram",
-]
 DeliveryModeLiteral = Literal[
     "timeSensitive",
     "critical",
@@ -295,6 +286,7 @@ _PUSH_ERROR_MESSAGES = {
     "invalid_serverchan_key": "Server酱 SendKey 格式无效，请复制以 SCT 开头的 SendKey",
     "invalid_bark_device_key": "Bark Device Key 格式无效，请复制 Bark App 里的设备 Key 或 https://api.day.app/ 链接",
     "invalid_wecom_key": "企业微信机器人 Webhook / Key 格式无效",
+    "invalid_wechat_mp_openid": "微信官方直推接收人格式无效，请重新扫码绑定",
     "invalid_feishu_hook": "飞书机器人 Webhook 格式无效",
     "invalid_dingtalk_token": "钉钉机器人 Webhook / Token 格式无效",
     "invalid_telegram_secret": "Telegram 凭证格式无效，请按 BotToken@ChatID 格式填写（如 123456:AAH...@987654321）",

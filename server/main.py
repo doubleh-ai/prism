@@ -137,6 +137,9 @@ from .research import router as research_router
 from .research.knowledge import init_knowledge_db
 from .research.knowledge import router as knowledge_router
 from .watchlist import router as watchlist_router
+from .wechat_mp import admin_router as wechat_mp_admin_router
+from .wechat_mp import init_wechat_mp_db
+from .wechat_mp import user_router as wechat_mp_user_router
 from .work_adapters import WorkAdmissionMiddleware
 from .work_lifecycle import KINDS, bind_manager
 from .work_runtime import open_runtime
@@ -163,6 +166,7 @@ init_journal_hub_db()
 init_private_agent_db()
 init_model_routes_db()
 init_event_radar_db()
+init_wechat_mp_db()
 init_dragon_tiger_db()
 sync_ops_provider_credentials()
 if os.environ.get("PRISM_SINGLE_WORKER") == "1":
@@ -1025,6 +1029,8 @@ app.include_router(journal_hub_router)
 app.include_router(model_routes_router)
 app.include_router(event_radar_router)
 app.include_router(event_radar_admin_router)
+app.include_router(wechat_mp_user_router)
+app.include_router(wechat_mp_admin_router)
 app.include_router(billing_ops_router)
 app.include_router(user_model_router)
 app.include_router(operations_router)

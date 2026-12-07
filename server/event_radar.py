@@ -21,11 +21,13 @@ import html
 import json
 import logging
 import re
+import sqlite3
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from typing import Literal
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -195,6 +197,7 @@ _PUSHPLUS_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
 _SERVERCHAN_KEY_RE = re.compile(r"^SCT[A-Za-z0-9]{8,64}$")
 _TELEGRAM_SECRET_RE = re.compile(r"^(\d{6,16}:[A-Za-z0-9_-]{20,64})@(-?\d{5,20})$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{12,180}$")
+WECHAT_MP_OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 _GEMINI_KEY_RE = re.compile(r"^[A-Za-z0-9_.:+/=-]{16,256}$")
 _INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\xa0]")
 _EMBEDDED_GOOGLE_KEY_RE = re.compile(r"(AIza[A-Za-z0-9_.-]{25,120}|AQ\.[A-Za-z0-9_.:+/=-]{20,200})")
@@ -204,7 +207,20 @@ _HEADER_OR_ENV_KEY_RE = re.compile(
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
+PushProviderLiteral = Literal[
+    "wechat_mp", "ntfy", "pushplus", "serverchan", "bark", "feishu", "wecom", "dingtalk", "telegram"
+]
+
 PUSH_PROVIDER_CATALOG: tuple[dict[str, object], ...] = (
+    {
+        "id": "wechat_mp",
+        "label": "微信官方直推 · 扫码一对一 (推荐 · 免填Token)",
+        "os": "个人微信全平台 (iOS/Android/鸿蒙/手表)",
+        "guide": "使用微信扫码绑定个人账号，或向已关注的公众号发送绑定码。",
+        "scan_bind": True,
+        "mode_label": "微信模板样式",
+        "modes": [["markdown", "标准微信模板卡片 (推荐)"], ["compact", "精简摘要"]],
+    },
     {
         "id": "ntfy",
         "label": "ntfy · 全端开源锁屏 (安卓/iOS/桌面)",
@@ -2699,6 +2715,11 @@ def normalize_push_secret(provider: str, raw_value: str) -> str:
     if not val:
         raise ValueError("empty_push_secret")
 
+    if provider == "wechat_mp":
+        if not WECHAT_MP_OPENID_RE.fullmatch(val):
+            raise ValueError("invalid_wechat_mp_openid")
+        return val
+
     if provider == "ntfy":
         if "://" in val:
             parsed = urlsplit(val)
@@ -2830,9 +2851,11 @@ def normalize_push_secret(provider: str, raw_value: str) -> str:
     raise ValueError("unsupported_push_provider")
 
 
-def _sync_legacy_system_channel_if_needed(owner: str = SYSTEM_OWNER) -> None:
+def _sync_legacy_system_channel_if_needed(
+    owner: str = SYSTEM_OWNER, *, db: sqlite3.Connection | None = None
+) -> None:
     """Ensure legacy single-channel config in user_radar_channels appears in radar_push_endpoints."""
-    with get_db() as db:
+    with get_db() if db is None else contextlib.nullcontext(db) as db:
         count = db.execute("SELECT COUNT(*) FROM radar_push_endpoints WHERE owner=?", [owner]).fetchone()[0]
         if count > 0:
             return
@@ -2881,10 +2904,13 @@ def _serialize_push_endpoint(row) -> dict[str, object]:
     }
 
 
-def list_ops_push_channels(owner: str = SYSTEM_OWNER) -> list[dict[str, object]]:
-    init_event_radar_db()
-    _sync_legacy_system_channel_if_needed(owner)
-    with get_db() as db:
+def list_ops_push_channels(
+    owner: str = SYSTEM_OWNER, *, db: sqlite3.Connection | None = None
+) -> list[dict[str, object]]:
+    if db is None:
+        init_event_radar_db()
+    _sync_legacy_system_channel_if_needed(owner, db=db)
+    with get_db() if db is None else contextlib.nullcontext(db) as db:
         rows = db.execute(
             "SELECT * FROM radar_push_endpoints WHERE owner=? ORDER BY id ASC",
             [owner],
@@ -2902,8 +2928,10 @@ def add_ops_push_channel(
     min_tier: str = "T0",
     bark_level: str | None = None,
     notify_watchlist: bool = True,
+    db: sqlite3.Connection | None = None,
 ) -> dict[str, object]:
-    init_event_radar_db()
+    if db is None:
+        init_event_radar_db()
     if provider not in _SUPPORTED_PROVIDERS:
         raise ValueError("unsupported_push_provider")
     if min_tier not in _MIN_TIERS:
@@ -2916,7 +2944,7 @@ def add_ops_push_channel(
         clean_label = str(meta["label"]).split(" ")[0] if meta else provider
 
     now = time.time()
-    with get_db() as db:
+    with get_db() if db is None else contextlib.nullcontext(db) as db:
         cnt = db.execute("SELECT COUNT(*) FROM radar_push_endpoints WHERE owner=?", [owner]).fetchone()[0]
         if int(cnt) >= 16:
             raise ValueError("push_channel_limit_exceeded")
@@ -3003,10 +3031,11 @@ def delete_ops_push_channel(channel_id: int, owner: str = SYSTEM_OWNER) -> bool:
     return cur.rowcount > 0
 
 
-def get_user_push_config(username: str) -> dict[str, object]:
-    init_event_radar_db()
+def get_user_push_config(username: str, *, db: sqlite3.Connection | None = None) -> dict[str, object]:
+    if db is None:
+        init_event_radar_db()
     if username == SYSTEM_OWNER:
-        channels = list_ops_push_channels(SYSTEM_OWNER)
+        channels = list_ops_push_channels(SYSTEM_OWNER, db=db)
         if channels:
             active = next((c for c in channels if c["enabled"]), channels[0])
             return {
@@ -3022,7 +3051,7 @@ def get_user_push_config(username: str) -> dict[str, object]:
                 "channel_count": len(channels),
                 "enabled_count": sum(1 for c in channels if c["enabled"]),
             }
-    with get_db() as db:
+    with get_db() if db is None else contextlib.nullcontext(db) as db:
         row = db.execute(
             "SELECT provider, endpoint_secret, enabled, min_tier, bark_level, notify_watchlist, "
             "updated_at, last_sent_at, last_status FROM user_radar_channels WHERE username=?",
@@ -3066,8 +3095,10 @@ def save_user_push_config(
     min_tier: str = "T0",
     bark_level: str = "timeSensitive",
     notify_watchlist: bool = True,
+    db: sqlite3.Connection | None = None,
 ) -> dict[str, object]:
-    init_event_radar_db()
+    if db is None:
+        init_event_radar_db()
     if provider not in _SUPPORTED_PROVIDERS:
         raise ValueError("unsupported_push_provider")
     if min_tier not in _MIN_TIERS:
@@ -3076,8 +3107,8 @@ def save_user_push_config(
         raise ValueError("invalid_bark_level")
 
     now = time.time()
-    with get_db() as db:
-        existing = db.execute(
+    with get_db() if db is None else contextlib.nullcontext(db) as conn:
+        existing = conn.execute(
             "SELECT endpoint_secret, provider FROM user_radar_channels WHERE username=?", [username]
         ).fetchone()
         if secret is not None and secret.strip():
@@ -3089,7 +3120,7 @@ def save_user_push_config(
         else:
             canonical = ""
 
-        db.execute(
+        conn.execute(
             """INSERT INTO user_radar_channels
                (username, provider, endpoint_secret, enabled, min_tier, bark_level, notify_watchlist, updated_at)
                VALUES (?,?,?,?,?,?,?,?)
@@ -3113,14 +3144,14 @@ def save_user_push_config(
             ],
         )
         if username == SYSTEM_OWNER and canonical:
-            first_ep = db.execute(
+            first_ep = conn.execute(
                 "SELECT id FROM radar_push_endpoints WHERE owner=? ORDER BY id ASC LIMIT 1",
                 [SYSTEM_OWNER],
             ).fetchone()
             meta = next((p for p in PUSH_PROVIDER_CATALOG if p["id"] == provider), None)
             lbl = str(meta["label"]).split(" ")[0] if meta else provider
             if first_ep:
-                db.execute(
+                conn.execute(
                     """UPDATE radar_push_endpoints
                        SET label=?, provider=?, endpoint_secret=?, enabled=?, min_tier=?,
                            bark_level=?, notify_watchlist=?, updated_at=?
@@ -3138,7 +3169,7 @@ def save_user_push_config(
                     ],
                 )
             else:
-                db.execute(
+                conn.execute(
                     """INSERT INTO radar_push_endpoints
                        (owner, label, provider, endpoint_secret, enabled, min_tier, bark_level,
                         notify_watchlist, updated_at)
@@ -3155,7 +3186,7 @@ def save_user_push_config(
                         now,
                     ],
                 )
-    return get_user_push_config(username)
+    return get_user_push_config(username, db=db)
 
 
 def send_push_notification(
@@ -3171,8 +3202,14 @@ def send_push_notification(
     """Deliver one bounded HTTPS push notification to an allowlisted official cross-platform gateway."""
     canonical = normalize_push_secret(provider, secret)
     compact = bark_level == "compact"
-    rendered_body = body[:240] if compact else body[:900]
+    if provider == "wechat_mp":
+        from .wechat_mp import send_template_alert
 
+        return send_template_alert(
+            canonical, title=title, subtitle=subtitle, body=body[:80] if compact else body
+        )
+
+    rendered_body = body[:240] if compact else body[:900]
     if provider == "ntfy":
         endpoint = "https://ntfy.sh"
         prio = 5 if bark_level in {"urgent", "critical"} else (3 if bark_level == "default" else 4)
@@ -3305,7 +3342,8 @@ def format_event_push_copy(event: dict[str, object]) -> tuple[str, str, str]:
 
 
 _PUSH_ERROR_STATUS = re.compile(
-    r"(?:http_|api_code_|errcode_|feishu_code_|tg_err_)-?[0-9]{1,10}|tg_err_unknown"
+    r"(?:http_|api_code_|errcode_|feishu_code_|tg_err_|wechat_mp_err_|wechat_token_err_)-?[0-9]{1,10}"
+    r"|tg_err_unknown|wechat_mp_not_configured"
 )
 _PUSH_TRANSPORT_ERRORS = {
     "ConnectError",
