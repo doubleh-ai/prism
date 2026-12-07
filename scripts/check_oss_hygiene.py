@@ -142,7 +142,7 @@ def check_asset_coherence(errors: list[str]) -> None:
     core = (ROOT / "static/js/app.core.js").read_text(encoding="utf-8")
     sw = (ROOT / "static/sw.js").read_text(encoding="utf-8")
     m_core = re.search(r"_clientAssetVersion:\s*'(\d+)'", core)
-    m_sw = re.search(r"CACHE_NAME\s*=\s*'prism-(?:shell|workbench)-v(\d+)'", sw)
+    m_sw = re.search(r"CACHE_NAME\s*=\s*'prism-v(\d+)'", sw)
     if not m_core or not m_sw:
         errors.append("Could not parse _clientAssetVersion in app.core.js or CACHE_NAME in sw.js")
         return

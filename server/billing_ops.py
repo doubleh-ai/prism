@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import config, public_network
+from . import config, model_network
 from .agent.provider import configuration_status
 from .auth import require_admin, require_auth, verify_csrf
 from .database import get_db
@@ -909,7 +909,9 @@ def probe_upstream_providers() -> dict[str, Any]:
         ds_info: dict[str, Any] = {"configured": True, "balance": None, "models": [], "status": "ok"}
         headers = {"Authorization": f"Bearer {ds_key}", "Accept": "application/json"}
         try:
-            with public_network.sync_client(timeout=6.0) as client:
+            with model_network.sync_client(
+                endpoint="https://api.deepseek.com", model="deepseek-probe", timeout=6.0
+            ) as client:
                 b_resp = client.get("https://api.deepseek.com/user/balance", headers=headers)
                 if b_resp.status_code == 200:
                     b_json = b_resp.json()
@@ -941,18 +943,20 @@ def probe_upstream_providers() -> dict[str, Any]:
         providers["deepseek"] = {"configured": False}
 
     # 2. MiniMax CN & Global (/v1/token_plan/remains check)
-    for slot, key_val, host_label, remains_url in (
+    for slot, key_val, host_label, endpoint, probe_model in (
         (
             "minimax_cn",
             (config.MINIMAX_CN_API_KEY or "").strip(),
             "MiniMax 国内",
-            "https://www.minimaxi.com/v1/token_plan/remains",
+            "https://www.minimaxi.com/v1",
+            "minimax-cn-probe",
         ),
         (
             "minimax_global",
             (config.MINIMAX_API_KEY or "").strip(),
             "MiniMax 国际",
-            "https://www.minimax.io/v1/token_plan/remains",
+            "https://www.minimax.io/v1",
+            "minimax-global-probe",
         ),
     ):
         if not key_val:
@@ -965,9 +969,9 @@ def probe_upstream_providers() -> dict[str, Any]:
             "note": "按量充值账户余额请见开放平台账单页；本面板实时统计 Prism 精确消耗",
         }
         try:
-            with public_network.sync_client(timeout=5.5) as client:
+            with model_network.sync_client(endpoint=endpoint, model=probe_model, timeout=5.5) as client:
                 r = client.get(
-                    remains_url,
+                    f"{endpoint}/token_plan/remains",
                     headers={"Authorization": f"Bearer {key_val}", "Content-Type": "application/json"},
                 )
                 if r.status_code == 200:
@@ -984,7 +988,9 @@ def probe_upstream_providers() -> dict[str, Any]:
     if oa_key:
         oa_info: dict[str, Any] = {"configured": True, "models": [], "status": "ok"}
         try:
-            with public_network.sync_client(timeout=6.0) as client:
+            with model_network.sync_client(
+                endpoint="https://api.openai.com/v1", model="openai-probe", timeout=6.0
+            ) as client:
                 r = client.get(
                     "https://api.openai.com/v1/models",
                     headers={"Authorization": f"Bearer {oa_key}"},
@@ -1010,7 +1016,9 @@ def probe_upstream_providers() -> dict[str, Any]:
         km_info: dict[str, Any] = {"configured": True, "models": [], "status": "ok"}
         headers = {"Authorization": f"Bearer {kimi_key}", "Accept": "application/json"}
         try:
-            with public_network.sync_client(timeout=6.0) as client:
+            with model_network.sync_client(
+                endpoint="https://api.moonshot.cn/v1", model="kimi-probe", timeout=6.0
+            ) as client:
                 br = client.get("https://api.moonshot.cn/v1/users/me/balance", headers=headers)
                 if br.status_code == 200:
                     bd = (br.json() or {}).get("data") or {}

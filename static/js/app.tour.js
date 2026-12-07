@@ -24,7 +24,7 @@ Object.assign(App, {
       {sel:"#marketScanExtraBox",title:"核心量价条件与 ? 悬浮提示",text:"保留最常用的均量线、换手率、量比与高低分位 4 项核心控件；鼠标移至任意 ? 图标即可悬浮查看实战阈值说明。"},
       {sel:"#marketScanAdvFold",title:"进阶防骗炮与指标叠加",text:"按需展开可勾选真阳线防冲高回落、站上 20 日生命线、涨跌幅与流通市值区间，或叠加 MACD/均线金叉指标。"},
       {sel:"#marketScanScopeFold",title:"股票池与信号回溯",text:"信号回溯（1=仅看最新，3~5=近几日触发）与最低成交额（10000万=1亿）等范围设置均收纳在此，标题栏实时显示摘要。"},
-      {sel:"#marketScanStart",title:"秒级扫描与 Agent 精选",text:"启动扫描后实时输出换手、量比与四象限标签，完成后可点击「按画像优中选优」交由随行 Agent 二次把关。"},
+      {sel:"#marketScanStart",title:"秒级扫描与 Agent 精选",text:"启动扫描后实时输出换手、量比与四象限标签，完成后可点击「优中选优」交由随行 Agent 二次把关。"},
     ],
     indicators: [
       {sel:"#indicatorInput",title:"生成量化指标",text:"输入中文条件或通达信、同花顺公式，也可让随行 Agent 代为编译并保存指标。"},

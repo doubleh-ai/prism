@@ -3,7 +3,7 @@ const test = require('node:test');
 
 test('activation removes only obsolete Prism caches', async () => {
   const handlers = {};
-  const names = new Set(['prism-workbench-v0', 'prism-shell-v0', 'other-product-cache']);
+  const names = new Set(['prism-workbench-v0', 'prism-shell-v0', 'prism-v0', 'other-product-cache']);
   let installed;
   global.self = {
     addEventListener: (name, callback) => { handlers[name] = callback; },

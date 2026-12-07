@@ -23,7 +23,7 @@ def test_report_library_static_contract():
     version = asset_version.group(1)
     assert f"app.reports.js?v={version}" in template
     assert f"app.chat-render.js?v={version}" in template
-    assert f"prism-shell-v{version}" in sw
+    assert f"prism-v{version}" in sw
     assert f"path + '?v={version}'" in sw
     assert "/api/reports/library" in reports_js
     assert "/save-report" in reports_js
