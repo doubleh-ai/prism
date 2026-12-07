@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from ..database import get_db
+from ..diagnostics import record_diagnostic
 from ..market.clock import MARKET_TZ
 from ..work_lifecycle import LifecycleError, WorkHandle, get_manager
 from .dsl import (
@@ -1064,6 +1065,18 @@ async def _run_job(
     except Exception as exc:
         log.exception("indicator scan job %s failed", job.get("id"))
         _persist_job(job, status="failed", error=str(exc), completed=True)
+        try:
+            record_diagnostic(
+                username=str(job.get("username") or ""),
+                kind="server_scan_job_failed",
+                severity="error",
+                component="indicator_scanner",
+                page="/api/indicators/scan-jobs",
+                message=f"{type(exc).__name__}: {exc}",
+                context={"route": "/api/indicators/scan-jobs", "repair_scope": "indicators"},
+            )
+        except Exception:
+            log.warning("could not record scan job diagnostic", exc_info=True)
     finally:
         _CANCEL_REQUESTED.discard(job["id"])
 

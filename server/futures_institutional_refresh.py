@@ -151,6 +151,8 @@ async def _refresh_one(publisher):
     except Exception as exc:
         # A failed or interrupted collection keeps its short claim and all earlier evidence.
         _log.warning("Futures institutional collection failed for %s (%s)", publisher, type(exc).__name__)
+        return False
+    return True
 
 
 async def refresh_due(manager):
@@ -161,8 +163,8 @@ async def refresh_due(manager):
         return
     with lease:
         async with asyncio.TaskGroup() as group:
-            for publisher in PUBLISHERS:
-                group.create_task(_refresh_one(publisher))
+            tasks = [group.create_task(_refresh_one(publisher)) for publisher in PUBLISHERS]
+    return all(task.result() is not False for task in tasks)
 
 
 def latest(symbol, cutoff):

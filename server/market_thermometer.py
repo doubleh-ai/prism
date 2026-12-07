@@ -150,8 +150,8 @@ async def fetch_autopilot_quotes(symbols: list[str]) -> dict[str, dict]:
         return {}
     batches = await asyncio.gather(
         *(
-            get_manager().run_blocking("market", _fetch_quotes, valid[i : i + 25])
-            for i in range(0, len(valid), 25)
+            get_manager().run_blocking("market", _fetch_quotes, valid[i : i + 50])
+            for i in range(0, len(valid), 50)
         )
     )
     return {symbol: quote for batch in batches for symbol, quote in batch.items()}
@@ -356,19 +356,22 @@ def extract_futures_wind_vane(linked: dict | None = None, limit: int = 8) -> lis
         basis = row.get("basis_preview")
         if not isinstance(basis, dict) or not basis.get("status"):
             basis = {"status": "unavailable"}
-        if preview.get("close") is None and basis["status"] not in ("collected", "stale"):
+        receipt = row.get("warehouse_receipt")
+        has_receipt = isinstance(receipt, dict) and receipt.get("status") == "collected"
+        if preview.get("close") is None and basis["status"] not in ("collected", "stale") and not has_receipt:
             continue
-        result.append(
-            {
-                "symbol": symbol,
-                "name": row.get("name") or symbol,
-                "price": preview.get("close"),
-                "change_pct": preview.get("change_pct"),
-                "pct_5y": preview.get("pct_5y"),
-                "data_as_of": preview.get("data_as_of"),
-                "basis_preview": basis,
-            }
-        )
+        item = {
+            "symbol": symbol,
+            "name": row.get("name") or symbol,
+            "price": preview.get("close"),
+            "change_pct": preview.get("change_pct"),
+            "pct_5y": preview.get("pct_5y"),
+            "data_as_of": preview.get("data_as_of"),
+            "basis_preview": basis,
+        }
+        if has_receipt:
+            item["warehouse_receipt"] = receipt.copy()
+        result.append(item)
         if len(result) == limit:
             break
     return result

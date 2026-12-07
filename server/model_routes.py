@@ -12,7 +12,7 @@ import json
 import re
 import time
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
@@ -21,6 +21,7 @@ from pydantic import Field, model_validator
 from . import config
 from .agent.provider import configuration_status
 from .auth import require_admin, verify_csrf
+from .background_monitor import record_streak_failure, record_streak_success
 from .database import get_db
 from .request_validation import ClosedModel, read_model_body
 
@@ -119,6 +120,62 @@ def _route(db, purpose):
             **_deployment_routes.get(purpose, {}),
         }
     return {"purpose": purpose, "version": 0, "configured": False}
+
+
+def inspect_routes_health(*, sync_diagnostics: bool = True) -> dict[str, Any]:
+    """Inspect effective routes using local configuration only."""
+    init_model_routes_db()
+    routes = []
+    broken_purposes = []
+    with get_db() as db:
+        for purpose in PURPOSES:
+            route = _route(db, purpose)
+            configured = bool(route.get("configured"))
+            enabled = not configured or bool(route["enabled"])
+            model_id = route.get("model_id") or config.DEFAULT_MODEL
+            # Stored IDs normally come from the registered choices. Keep a removed
+            # slot identifiable while suppressing malformed persisted values.
+            safe_id = isinstance(model_id, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", model_id)
+            model_ready = bool(
+                configuration_status(config.MODELS.get(model_id) if safe_id else None)["configured"]
+            )
+            status = "disabled" if not enabled else "ok" if model_ready else "misconfigured"
+            if status == "misconfigured":
+                broken_purposes.append(purpose)
+            routes.append(
+                {
+                    "purpose": purpose,
+                    "configured": configured,
+                    "enabled": enabled,
+                    "model_id": model_id if safe_id else "",
+                    "model_ready": model_ready,
+                    "status": status,
+                }
+            )
+        if sync_diagnostics and not broken_purposes:
+            record_streak_success("model_routes")
+            db.execute(
+                "UPDATE diagnostic_events SET resolved_at=? WHERE kind='server_model_route_invalid' "
+                "AND resolved_at IS NULL",
+                [int(time.time())],
+            )
+    if sync_diagnostics and broken_purposes:
+        record_streak_failure(
+            "model_routes",
+            threshold=1,
+            cooldown_seconds=1800,
+            kind="server_model_route_invalid",
+            severity="error",
+            component="model_routes",
+            page="/api/admin/model-routes",
+            message=f"Model routes point to unready models: {', '.join(broken_purposes)}",
+            context={"route": "/api/admin/model-routes"},
+        )
+    return {
+        "status": "degraded" if broken_purposes else "ok",
+        "broken_purposes": broken_purposes,
+        "routes": routes,
+    }
 
 
 def _choices():

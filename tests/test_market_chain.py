@@ -139,6 +139,42 @@ async def test_batch_quotes_keep_fresh_hits_and_single_quote_fallbacks():
     assert quotes["600005"] == {"error": "unavailable"}
 
 
+async def test_batch_fundamentals_mix_fresh_cache_provider_and_single_fallback():
+    class PartialBatch(FakeProvider):
+        async def get_fundamentals_batch(self, tickers):
+            batch_calls.append(tickers)
+            return {"600002": Fundamentals(ticker="600002", timestamp=1, source=self.name, roe=5.0)}
+
+    class PartialSingle(FakeProvider):
+        async def get_fundamentals(self, ticker):
+            single_calls.append(ticker)
+            if ticker != "600003":
+                raise ProviderUnavailable("missing fixture")
+            return await super().get_fundamentals(ticker)
+
+    batch_calls, single_calls = [], []
+    cache = MarketCache()
+    chain = ProviderChain([PartialBatch("batch", fail=True), PartialSingle("single")], cache=cache)
+    for symbol, ttl in (("600001", 60), ("600004", -1)):
+        fund = Fundamentals(ticker=symbol, timestamp=1, source="batch", pb=2.0)
+        cache.set(chain._cache_key("fundamentals", "batch", symbol), fund.model_dump(), ttl=ttl)
+
+    symbols = ["600001", "600002", "600003", "600004", "600005", "600002"]
+    results = await chain.get_fundamentals_batch(symbols)
+
+    assert batch_calls == [["600002", "600003", "600004", "600005"]]
+    assert sorted(single_calls) == ["600003", "600004", "600005"]
+    assert list(results) == symbols[:4]
+    assert results["600001"][0].pb == 2.0 and results["600001"][1] is False
+    assert results["600002"][0].roe == 5.0 and results["600002"][1] is False
+    assert results["600003"][0].source == "single" and results["600003"][1] is False
+    assert results["600004"][0].stale and results["600004"][1] is True
+    assert await chain.get_fundamentals_batch(symbols[:3]) == {
+        symbol: results[symbol] for symbol in symbols[:3]
+    }
+    assert len(batch_calls) == 1 and len(single_calls) == 3
+
+
 @pytest.mark.asyncio
 async def test_stale_fallback_when_all_fail():
     cache = MarketCache()

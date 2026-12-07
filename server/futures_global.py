@@ -383,7 +383,9 @@ def parse_global_kline_jsonp(text: str) -> list[dict]:
     return bars
 
 
-async def refresh_global_quotes(*, force: bool = False) -> tuple[dict[str, dict], float | None]:
+async def refresh_global_quotes(
+    *, force: bool = False, raise_http_errors: bool = False
+) -> tuple[dict[str, dict], float | None]:
     now_mono = time.monotonic()
     cached_quotes = _quote_cache.get("quotes")
     if (
@@ -398,6 +400,8 @@ async def refresh_global_quotes(*, force: bool = False) -> tuple[dict[str, dict]
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
     async with public_network.async_client(timeout=5.0) as client:
         hf_resp = await client.get(url_hf, headers=headers)
+    if raise_http_errors:
+        hf_resp.raise_for_status()
 
     quotes: dict[str, dict] = {}
     fx = _quote_cache.get("usdcnh")

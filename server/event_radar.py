@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import config, public_network
+from . import background_monitor, config, public_network
 from .database import get_db
 from .work_lifecycle import LifecycleError, Manager
 
@@ -344,6 +344,7 @@ _last_poll_meta: dict[str, object] = {
     "last_poll_ok": False,
     "events_ingested": 0,
     "sources_ok": [],
+    "sources_failed": [],
     "interval_seconds": 30,
 }
 _last_manual_refresh_at: float = 0.0
@@ -2618,9 +2619,20 @@ def _maybe_run_scheduled_briefing(now: datetime | None = None) -> None:
             return
     try:
         brief = generate_global_briefing(slot=slot, force=False)
+    except Exception as exc:
+        background_monitor.record_streak_failure(
+            "radar_briefing",
+            threshold=2,
+            kind="server_radar_source_degraded",
+            component="radar.briefing",
+            page="/api/radar/feed",
+            message=f"Scheduled radar briefing failed: {type(exc).__name__}",
+            context={"route": "/api/radar/feed"},
+        )
+        return
+    background_monitor.record_streak_success("radar_briefing")
+    with contextlib.suppress(Exception):
         dispatch_briefing_to_channels(brief)
-    except Exception:
-        pass
 
 
 def dispatch_briefing_to_channels(brief: dict[str, object]) -> int:
@@ -2634,7 +2646,8 @@ def dispatch_briefing_to_channels(brief: dict[str, object]) -> int:
         ).fetchall()
     sent = 0
     for ep in eps:
-        ok, _ = send_push_notification(
+        ok, _ = _deliver_radar_push(
+            f"ep:{ep['id']}",
             ep["provider"],
             ep["endpoint_secret"],
             title=f"[全球简报] Prism · {brief['title']}",
@@ -3275,6 +3288,55 @@ def format_event_push_copy(event: dict[str, object]) -> tuple[str, str, str]:
     return title, subtitle, "\n".join(lines)
 
 
+_PUSH_ERROR_STATUS = re.compile(
+    r"(?:http_|api_code_|errcode_|feishu_code_|tg_err_)-?[0-9]{1,10}|tg_err_unknown"
+)
+_PUSH_TRANSPORT_ERRORS = {
+    "ConnectError",
+    "ConnectTimeout",
+    "PoolTimeout",
+    "ReadError",
+    "ReadTimeout",
+    "RemoteProtocolError",
+    "TimeoutError",
+    "ValueError",
+    "WriteError",
+    "WriteTimeout",
+}
+
+
+def _deliver_radar_push(
+    key: str, provider: str, secret: str, *, title: str, subtitle: str, body: str, bark_level: str
+) -> tuple[bool, str]:
+    try:
+        ok, status_text = send_push_notification(
+            provider, secret, title=title, subtitle=subtitle, body=body, bark_level=bark_level
+        )
+    except Exception as exc:
+        # Invalid saved settings must not prevent unrelated channels from sending.
+        ok, status_text = False, type(exc).__name__
+    key = f"radar_push:{key}:{provider}"
+    if ok:
+        background_monitor.record_streak_success(key)
+    else:
+        safe_provider = provider if provider in _SUPPORTED_PROVIDERS else "unknown"
+        safe_status = (
+            status_text
+            if _PUSH_ERROR_STATUS.fullmatch(status_text) or status_text in _PUSH_TRANSPORT_ERRORS
+            else "delivery_error"
+        )
+        background_monitor.record_streak_failure(
+            key,
+            threshold=3,
+            kind="server_push_delivery_failed",
+            component=f"push.{safe_provider}",
+            page="/api/radar/feed",
+            message=f"Push delivery failed on provider '{safe_provider}': {safe_status}",
+            context={"route": "/api/radar/feed"},
+        )
+    return ok, status_text
+
+
 def dispatch_alerts_for_events(events: list[dict[str, object]]) -> int:
     """Send notifications across all enabled multi-platform Ops endpoints for newly ingested T0/T1 events."""
     if not events:
@@ -3323,7 +3385,8 @@ def dispatch_alerts_for_events(events: list[dict[str, object]]) -> int:
                     [event["id"], ep_key],
                 ).fetchone():
                     continue
-            ok, status_text = send_push_notification(
+            ok, status_text = _deliver_radar_push(
+                ep_key,
                 ep["provider"],
                 ep["endpoint_secret"],
                 title=title,
@@ -3356,7 +3419,8 @@ def dispatch_alerts_for_events(events: list[dict[str, object]]) -> int:
                     "SELECT 1 FROM radar_deliveries WHERE event_id=? AND username=?", [event["id"], u]
                 ).fetchone():
                     continue
-            ok, status_text = send_push_notification(
+            ok, status_text = _deliver_radar_push(
+                f"legacy:{u}",
                 ch["provider"],
                 ch["endpoint_secret"],
                 title=title,
@@ -3379,39 +3443,52 @@ def dispatch_alerts_for_events(events: list[dict[str, object]]) -> int:
     return sent_count
 
 
+def _parse_wire_payload(payload, parser, **kwargs) -> list[dict[str, object]]:
+    if payload is None:
+        return []
+    try:
+        return parser(payload, **kwargs)
+    except Exception as exc:
+        log.warning("Event radar wire parser %s failed: %s", parser.__name__, type(exc).__name__)
+        return []
+
+
 def poll_once() -> dict[str, object]:
     """Parallel multi-region poll (CN + Global primary wires + live tape), auto-Gemini funnel & Bark push."""
     raw_items: list[dict[str, object]] = []
     sources_ok: list[str] = []
+    sources_failed: list[str] = []
 
     def _job_cls():
         j = _fetch_json_public(_CLS_URL, timeout=4.5)
-        return ("cls", _parse_cls_rows(j) if j else [])
+        return "cls", j is not None, _parse_wire_payload(j, _parse_cls_rows)
 
     def _job_sina():
         j = _fetch_json_public(_SINA_URL, timeout=4.5)
-        return ("sina", _parse_sina_rows(j) if j else [])
+        return "sina", j is not None, _parse_wire_payload(j, _parse_sina_rows)
 
     def _job_em():
         j = _fetch_json_public(_EASTMONEY_URL, timeout=4.5)
-        return ("eastmoney", _parse_eastmoney_rows(j) if j else [])
+        return "eastmoney", j is not None, _parse_wire_payload(j, _parse_eastmoney_rows)
 
     def _job_fed():
         b = _fetch_bytes_public(_FED_RSS_URL, timeout=4.5)
         return (
             "fed",
-            _parse_rss_feed(b, source_label="美联储官方 (Fed)", prefix="fed", limit=10) if b else [],
+            b is not None,
+            _parse_wire_payload(b, _parse_rss_feed, source_label="美联储官方 (Fed)", prefix="fed", limit=10),
         )
 
     def _job_cnbc():
         b1 = _fetch_bytes_public(_CNBC_WORLD_RSS_URL, timeout=4.5)
         b2 = _fetch_bytes_public(_CNBC_TECH_RSS_URL, timeout=4.5)
-        rows = []
-        if b1:
-            rows.extend(_parse_rss_feed(b1, source_label="CNBC 全球宏观", prefix="cnbcw", limit=12))
-        if b2:
-            rows.extend(_parse_rss_feed(b2, source_label="CNBC 全球科技链", prefix="cnbct", limit=12))
-        return ("cnbc", rows)
+        rows = _parse_wire_payload(
+            b1, _parse_rss_feed, source_label="CNBC 全球宏观", prefix="cnbcw", limit=12
+        )
+        rows.extend(
+            _parse_wire_payload(b2, _parse_rss_feed, source_label="CNBC 全球科技链", prefix="cnbct", limit=12)
+        )
+        return "cnbc", b1 is not None or b2 is not None, rows
 
     def _job_sec():
         b = _fetch_bytes_public(
@@ -3422,19 +3499,41 @@ def poll_once() -> dict[str, object]:
                 "Accept": "application/atom+xml,application/xml,*/*",
             },
         )
-        return ("sec8k", _parse_sec_8k_atom(b, limit=20) if b else [])
+        return "sec8k", b is not None, _parse_wire_payload(b, _parse_sec_8k_atom, limit=20)
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futs = [pool.submit(fn) for fn in (_job_cls, _job_sina, _job_em, _job_fed, _job_cnbc, _job_sec)]
+        futs = {
+            pool.submit(fn): name
+            for name, fn in (
+                ("cls", _job_cls),
+                ("sina", _job_sina),
+                ("eastmoney", _job_em),
+                ("fed", _job_fed),
+                ("cnbc", _job_cnbc),
+                ("sec8k", _job_sec),
+            )
+        }
         tape_fut = pool.submit(fetch_cross_market_tape, force=True)
-        for f in futs:
+        for f, name in futs.items():
             try:
-                name, rows = f.result(timeout=6.0)
-                if rows:
-                    sources_ok.append(name)
-                    raw_items.extend(rows)
+                name, fetch_ok, rows = f.result(timeout=6.0)
             except Exception:
+                fetch_ok, rows = False, []
+            if fetch_ok:
+                sources_ok.append(name)
+                raw_items.extend(rows)
+                background_monitor.record_streak_success(f"radar_source:{name}")
                 continue
+            sources_failed.append(name)
+            background_monitor.record_streak_failure(
+                f"radar_source:{name}",
+                threshold=3,
+                kind="server_radar_source_degraded",
+                component=f"radar.{name}",
+                page="/api/radar/feed",
+                message=f"Event radar source '{name}' failed {{streak}} consecutive polls",
+                context={"route": "/api/radar/feed"},
+            )
         try:
             tape = tape_fut.result(timeout=4.5)
         except Exception:
@@ -3455,18 +3554,18 @@ def poll_once() -> dict[str, object]:
     # Funnel Layer 3: Push enriched playbook to iOS Bark / allowlisted mobile webhooks
     pushed = dispatch_alerts_for_events(fresh_alerts)
     win = detect_trading_window()
-    _last_poll_meta.update(
-        {
-            "last_poll_at": int(time.time()),
-            "last_poll_ok": bool(sources_ok),
-            "sources_ok": sources_ok,
-            "events_ingested": len(created),
-            "pushed": pushed,
-            "interval_seconds": win["cadence_seconds"],
-            "window_tag": win["tag"],
-        }
-    )
-    return dict(_last_poll_meta)
+    poll_meta = {
+        "last_poll_at": int(time.time()),
+        "last_poll_ok": bool(sources_ok),
+        "sources_ok": sources_ok,
+        "sources_failed": sources_failed,
+        "events_ingested": len(created),
+        "pushed": pushed,
+        "interval_seconds": win["cadence_seconds"],
+        "window_tag": win["tag"],
+    }
+    _last_poll_meta.update(poll_meta)
+    return poll_meta
 
 
 def list_radar_feed(username: str, *, limit: int = 50, tier: str = "all") -> dict[str, object]:
@@ -3587,9 +3686,21 @@ async def run_radar_collector_loop(manager: Manager) -> None:
             continue
         try:
             with lease:
-                await manager.run_blocking("auxiliary", poll_once)
+                result = await manager.run_blocking("auxiliary", poll_once)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.warning("event_radar_poll_failed: %s", type(exc).__name__)
+            background_monitor.record_loop_failure(
+                "radar_collector",
+                cadence_seconds=cadence,
+                error=type(exc).__name__,
+                page="/api/radar/feed",
+            )
+        else:
+            background_monitor.record_loop_success(
+                "radar_collector",
+                cadence_seconds=cadence,
+                meta={key: result[key] for key in ("sources_ok", "sources_failed")},
+            )
         await asyncio.sleep(max(15, cadence))

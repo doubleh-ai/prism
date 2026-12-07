@@ -1,20 +1,24 @@
 """Read one dated warrant report per covered product.
 
-SHFE/INE reports are parsed from the exchange table with only the labelled
-warehouse total published. DCE varieties read the public 99期货 warrant series
-instead of the DCE site, which rejects automated requests; that adapter keeps
-the disclosed lot unit and marks the row as a secondary source.
+SHFE/INE and GFEX reports supply exchange-published warehouse totals. DCE
+varieties use the public 99期货 series, which keeps the disclosed lot unit and
+marks the row as a secondary source.
 """
 
 import asyncio
+import json
 import re
+import time
+from collections import OrderedDict
 from datetime import date
+from weakref import WeakValueDictionary
 
 import httpx
 from bs4 import BeautifulSoup
 
 from . import dce_alt
 from .data_availability import source_failure
+from .exchange_futures import _fetch
 
 # Match the published table and row exactly. In particular, CU excludes BC copper
 # and the RB warehouse table excludes the separately reported factory warrants.
@@ -32,10 +36,62 @@ TABLES = {
     "NR": ("20号胶(仓库)", "吨", "仓库", "期货", "总计"),
     "LU": ("低硫燃料油(仓库)", "吨", "仓库", "期货", "总计"),
 }
+GFEX_SEGMENTS = {
+    "LC": ("lc", "碳酸锂小计"),
+    "SI": ("si", "工业硅小计"),
+    "PS": ("ps", "多晶硅小计"),
+    "PT": ("pt", "铂小计"),
+    "PD": ("pd", "钯小计"),
+}
+GFEX_URL = "http://www.gfex.com.cn/u/interfacesWebTdWbillWeeklyQuotes/loadList"
+GFEX_SOURCE_URL = "http://www.gfex.com.cn/gfex/cdrb/hqsj_tjsj.shtml"
+GFEX_SOURCE_NAME = "广州期货交易所"
+_GFEX_HEADERS = {
+    "User-Agent": "Mozilla/5.0",
+    "Referer": GFEX_SOURCE_URL,
+    "Content-Type": "application/x-www-form-urlencoded",
+}
+_RAW_REPORT_TTL = 120
+_RAW_REPORT_LIMIT = 32
+_RAW_REPORTS: OrderedDict[tuple[str, date], tuple[float, bytes]] = OrderedDict()
+_REPORT_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, date], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 
 
 def report_url(day: date):
     return f"https://www.shfe.com.cn/data/tradedata/future/stockdata/dailystock_{day:%Y%m%d}/ZH/all.html"
+
+
+async def _fetch_raw(client, url: str, day: date, deadline: float, **request) -> bytes:
+    if isinstance(getattr(client, "_transport", None), httpx.MockTransport):
+        return await _fetch(client, url, deadline, **request)
+
+    loop = asyncio.get_running_loop()
+    if deadline <= loop.time():
+        raise TimeoutError()
+    key = (url, day)
+    # Use a lock for each exchange day so unrelated reports can load concurrently.
+    lock_key = (loop, url, day)
+    lock = _REPORT_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _REPORT_LOCKS[lock_key] = lock
+    async with asyncio.timeout_at(deadline), lock:
+        cached = _RAW_REPORTS.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            _RAW_REPORTS.move_to_end(key)
+            return cached[1]
+        raw = await _fetch(client, url, deadline, **request)
+        _RAW_REPORTS[key] = (time.monotonic() + _RAW_REPORT_TTL, raw)
+        _RAW_REPORTS.move_to_end(key)
+        if len(_RAW_REPORTS) > _RAW_REPORT_LIMIT:
+            _RAW_REPORTS.popitem(last=False)
+        return raw
+
+
+async def fetch_shfe_report(client, day: date, deadline: float) -> bytes:
+    return await _fetch_raw(client, report_url(day), day, deadline)
 
 
 def parse_report(raw: bytes, symbol: str, day: date):
@@ -82,30 +138,81 @@ def parse_report(raw: bytes, symbol: str, day: date):
     }
 
 
+def parse_gfex_report(raw: bytes, day: date) -> list[dict]:
+    document = json.loads(raw.decode("utf-8"))
+    if not isinstance(document, dict) or document.get("code") != "0":
+        raise ValueError("GFEX report status")
+    param = document.get("param")
+    if not isinstance(param, dict) or param.get("gen_date") != [f"{day:%Y%m%d}"]:
+        raise ValueError("GFEX report date mismatch")
+    rows = document.get("data")
+    if not isinstance(rows, list) or len(rows) > 20000 or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("GFEX report rows")
+    return rows
+
+
+async def load_gfex(client, day: date, deadline: float) -> list[dict]:
+    raw = await _fetch_raw(
+        client,
+        GFEX_URL,
+        day,
+        deadline,
+        method="POST",
+        content=f"gen_date={day:%Y%m%d}".encode("ascii"),
+        headers=_GFEX_HEADERS,
+    )
+    return await asyncio.to_thread(parse_gfex_report, raw, day)
+
+
+def gfex_observation(rows: list[dict], symbol: str, day: date) -> dict:
+    code, subtotal = GFEX_SEGMENTS[symbol]
+    totals = [
+        row
+        for row in rows
+        if str(row.get("varietyOrder") or "").strip().lower() == code
+        and str(row.get("variety") or "").strip() == subtotal
+        and not str(row.get("whAbbr") or "").strip()
+    ]
+    if len(totals) != 1:
+        raise ValueError("missing or ambiguous GFEX subtotal")
+    quantity = str(totals[0].get("wbillQty")).strip()
+    change = str(totals[0].get("diff")).strip()
+    if not re.fullmatch(r"[0-9]{1,15}", quantity) or not re.fullmatch(r"[+-]?[0-9]{1,15}", change):
+        raise ValueError("invalid GFEX warrant quantity or change")
+    return {
+        "status": "collected",
+        "data_as_of": day.isoformat(),
+        "date_provenance": "request_parameter",
+        "source_name": GFEX_SOURCE_NAME,
+        "source_url": GFEX_SOURCE_URL,
+        "table": subtotal.removesuffix("小计"),
+        "row": subtotal,
+        "segment": subtotal.removesuffix("小计"),
+        "basis": subtotal,
+        "unit": "手",
+        "quantity": int(quantity),
+        "change": int(change),
+    }
+
+
 async def read_report(client, symbol, day, deadline):
     if symbol in dce_alt.PRODUCTS:
         return await dce_alt.read_report(client, symbol, day, deadline)
-    if symbol not in TABLES:
+    is_gfex = symbol in GFEX_SEGMENTS
+    if not is_gfex and symbol not in TABLES:
         return {"status": "not_covered"}
+    url = GFEX_SOURCE_URL if is_gfex else report_url(day)
+    unavailable = {"status": "unavailable", "requested_date": day.isoformat(), "source_url": url}
     try:
         async with asyncio.timeout_at(deadline):
-            raw = bytearray()
-            client.cookies.clear()
-            async with client.stream(
-                "GET", report_url(day), headers={"Accept-Encoding": "identity"}
-            ) as response:
-                response.raise_for_status()
-                if response.headers.get("content-encoding", "identity").lower() != "identity":
-                    raise ValueError("unexpected encoding")
-                async for chunk in response.aiter_bytes():
-                    if len(raw) + len(chunk) > 512 * 1024:
-                        raise ValueError("report size")
-                    raw.extend(chunk)
-            return await asyncio.to_thread(parse_report, bytes(raw), symbol, day)
+            if is_gfex:
+                rows = await load_gfex(client, day, deadline)
+                if not rows:
+                    return {**unavailable, "error_code": "report_not_found"}
+                return gfex_observation(rows, symbol, day)
+            raw = await fetch_shfe_report(client, day, deadline)
+            if len(raw) > 512 * 1024:
+                raise ValueError("report size")
+            return await asyncio.to_thread(parse_report, raw, symbol, day)
     except (ValueError, httpx.HTTPError, TimeoutError, RecursionError) as error:
-        return {
-            "status": "unavailable",
-            "requested_date": day.isoformat(),
-            "source_url": report_url(day),
-            **source_failure(error),
-        }
+        return {**unavailable, **source_failure(error)}

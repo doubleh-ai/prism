@@ -90,6 +90,7 @@ _SKIP_PATHS = {
     "/api/admin/stats",
     "/api/admin/health",
     "/api/admin/futures-ops",
+    "/api/admin/mcp-ops",
 }
 
 
@@ -480,6 +481,37 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             asset_ver = client_asset_version()
             if asset_ver:
                 response.headers["X-Prism-Asset-Version"] = asset_ver
+        if request.url.path.startswith("/api/internal/mcp/") and getattr(
+            request.state, "mcp_authenticated", False
+        ):
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            method = request.method.upper()
+            status_code = response.status_code
+            if method == "GET" and request.url.path == "/api/internal/mcp/rpc" and status_code == 405:
+                return response
+            mcp_error = str(getattr(request.state, "mcp_error_code", "") or "")
+            mcp_tool = str(getattr(request.state, "mcp_tool_name", "") or "")
+            if (status_code >= 400 and status_code != 405) or mcp_error or duration_ms >= 3000:
+                try:
+                    record_activity(
+                        username="mcp",
+                        feature="mcp",
+                        action=_part(request.url.path, 3) or "request",
+                        target_type="mcp_tool" if mcp_tool else "",
+                        target_id=mcp_tool,
+                        status="failed" if status_code >= 400 or mcp_error else "slow",
+                        duration_ms=duration_ms,
+                        meta={
+                            "method": method,
+                            "status_code": status_code,
+                            "app_version": APP_VERSION,
+                            **({"error_code": mcp_error} if mcp_error else {}),
+                            **({"diagnostic_recorded": True} if diagnostic_recorded else {}),
+                        },
+                        request=request,
+                    )
+                except Exception:
+                    log.debug("activity record failed for %s", request.url.path, exc_info=True)
         if not spec:
             return response
         try:

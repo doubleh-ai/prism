@@ -219,7 +219,7 @@ async def _recent_for_index(client, index, today):
     try:
         links = _links(await _get(client, index), index, today)
     except ERRORS:
-        return []
+        return None
 
     async def get_one(kind, day, url):
         try:
@@ -284,11 +284,12 @@ async def _live():
                 async with asyncio.timeout(7), public_network.async_client(timeout=4) as client:
                     return await _recent_for_index(client, index, datetime.now(SHANGHAI).date())
             except ERRORS:
-                return []
+                return None
 
         pages = await asyncio.gather(*(read(idx) for idx in (DAILY, COAL, COKE)))
-        _store_editions(row for group in pages for row in group)
+        _store_editions(row for group in pages if group is not None for row in group)
         _refresh_after = time.monotonic() + 300
+        return all(group is not None for group in pages)
 
 
 async def capture_for_saved_judgments():
@@ -302,7 +303,7 @@ async def capture_for_saved_judgments():
             ((now - timedelta(days=28)).isoformat(),),
         ).fetchone()
     if active:
-        await _live()
+        return await _live()
 
 
 async def editions(cutoff, *, target=None, series=None):

@@ -10,10 +10,14 @@ Object.assign(App, {
   _indicatorEditId: null,
 
   _loadIndicators: async function() {
+    var list = document.getElementById('indicatorList');
+    list?.setAttribute('aria-busy', 'true');
     try {
       var r = await this.api("/api/indicators");
       if (r.ok) this._indicators = (await r.json()).indicators || [];
-    } catch (e) {}
+    } catch (e) {} finally {
+      list?.setAttribute('aria-busy', 'false');
+    }
     this._renderIndicatorList();
     if (this._syncScannerIndicators && this._mode === "market") this._syncScannerIndicators();
     if (this._renderIndicatorDock) this._renderIndicatorDock();

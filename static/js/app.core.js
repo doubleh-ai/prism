@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '235',
+  _clientAssetVersion: '236',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -219,6 +219,7 @@ var App = {
     opts.signal = controller.signal;
     deadline = setTimeout(function() { expired = true; controller.abort(); }, 30000);
     try {
+      opts.__prismApiManaged = true;
       r = await fetch(url, opts);
     } catch (error) {
       if (expired) error = new Error('请求超时，执行结果尚未确认。请刷新相关历史后再决定是否重试。');

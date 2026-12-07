@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """创建用户账号"""
-import sys, os
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from server.database import create_user, init_db
 from server.auth import hash_password
+from server.database import create_user, init_db
 
 if __name__ == "__main__":
     import argparse

@@ -862,6 +862,14 @@
       });
     },
 
+    _captureSseDisconnect: function (err, route, signal) {
+      if (err && err.name !== 'AbortError' && !signal?.aborted && window.PrismDiagnostics) {
+        window.PrismDiagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
+          severity:'warning', component:'sse', context:{route:route}
+        });
+      }
+    },
+
     intervene: async function (promptText, preferredSkill, responseMode) {
       if (!promptText) return;
       this.openCopilot('docked', true);

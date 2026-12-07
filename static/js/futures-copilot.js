@@ -947,6 +947,14 @@
     prose.innerHTML += '<p class="research-status-notice">' + esc(message) + '</p>';
   }
 
+  function captureSseDisconnect(err, route, signal) {
+    if (err && err.name !== 'AbortError' && !signal?.aborted && window.PrismDiagnostics) {
+      window.PrismDiagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
+        severity:'warning', component:'sse', context:{route:route}
+      });
+    }
+  }
+
   function setFuturesStreaming(streaming) {
     state.streaming = streaming;
     var sendBtn = document.getElementById('futuresCopilotSend');
@@ -964,11 +972,15 @@
     setFuturesStreaming(true);
     var prose = run.row.querySelector('.fcp-prose-slot');
     if (!run.snapshot) prose.textContent = '正在同步本轮推演…';
+    var route = '/api/agent/runs/' + encodeURIComponent(run.id) + '/stream';
+    var readingBody = false;
     try {
-      var res = await api('/api/agent/runs/' + encodeURIComponent(run.id) + '/stream');
+      var res = await api(route);
       if (!res.ok || !res.body) throw new Error('无法继续读取当前研究');
+      readingBody = true;
       await readFuturesResponse(res, run.row, run.snapshot);
-    } catch (e) {
+    } catch (err) {
+      if (readingBody && !run.cancelPending) captureSseDisconnect(err, route);
       appendRunNotice(prose, '研究进度暂时无法同步，已保留已读取的内容。');
     } finally {
       state.replayingRun = null;
@@ -1021,6 +1033,8 @@
     var cardRow = appendAssistantCard(question);
     var proseSlot = cardRow.querySelector('.fcp-prose-slot');
     setFuturesStreaming(true);
+    var route = '/api/agent/chat/stream';
+    var readingBody = false;
 
     try {
       var cid = await ensureConv();
@@ -1036,7 +1050,7 @@
         page_context: Object.assign({}, state.pageContext, { response_mode: responseMode || state.responseMode })
       };
       if (attachedImg) fcpReqBody.image_data_url = attachedImg;
-      var res = await api('/api/agent/chat/stream', {
+      var res = await api(route, {
         method: 'POST',
         signal: state.abortCtrl.signal,
         headers: { 'Content-Type': 'application/json' },
@@ -1047,9 +1061,12 @@
         proseSlot.textContent = errBody.error || errBody.detail || ('请求未完成 (' + res.status + ')');
         return;
       }
+      readingBody = true;
       await readFuturesResponse(res, cardRow);
+      readingBody = false;
       await loadPersona();
     } catch (err) {
+      if (readingBody) captureSseDisconnect(err, route, state.abortCtrl?.signal);
       if (err && err.name === 'AbortError') {
         proseSlot.innerHTML += '<p class="muted">[已停止本轮推演]</p>';
       } else {

@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
+
+from fastapi import HTTPException
 
 from . import futures_margins, futures_ontology, futures_signals, model_routes
 from .database import get_db
@@ -50,8 +53,10 @@ def store_cached_interpretation(symbol: str, evidence_id: str, result: dict, now
         )
 
 
-async def reconcile_pending_judgments(manager, *, now: datetime | None = None, limit: int = 24) -> int:
-    """Automatically evaluate and settle due saved judgments (`review_json IS NULL`) in the background."""
+async def reconcile_pending_judgments(
+    manager, *, now: datetime | None = None, limit: int = 24, report_failures: bool = False
+) -> int | Literal[False]:
+    """Settle eligible judgments and optionally surface any failed attempt to the caller."""
     from . import futures_journal
 
     try:
@@ -61,6 +66,7 @@ async def reconcile_pending_judgments(manager, *, now: datetime | None = None, l
 
     current_time = (now or datetime.now(SHANGHAI)).astimezone(SHANGHAI)
     settled_count = 0
+    failed = False
     with lease:
         candidates: list[tuple[str, str, dict]] = []
         with get_db() as db:
@@ -126,8 +132,9 @@ async def reconcile_pending_judgments(manager, *, now: datetime | None = None, l
                             )
                             settled_count += 1
             except Exception as exc:
+                failed = True
                 _LOG.warning("Auto-reconcile skipped %s/%s (%s)", symbol, row.get("id"), type(exc).__name__)
-    return settled_count
+    return False if report_failures and failed else settled_count
 
 
 def is_material_event(card: dict) -> bool:
@@ -147,16 +154,21 @@ def is_material_event(card: dict) -> bool:
     return False
 
 
-async def preinterpret_due_cards(manager, cards: list[dict], *, max_calls: int = 3) -> int:
+async def preinterpret_due_cards(
+    manager, cards: list[dict], *, max_calls: int = 3, report_failures: bool = False
+) -> int | Literal[False]:
     """Event-gated background pre-interpretation using the verified c321f1b4 attribution guard."""
     from . import futures_interpretation
 
     try:
         model_id, model, route = model_routes.resolve("research")
+    except HTTPException as exc:
+        return False if report_failures and exc.status_code != 503 else 0
     except Exception:
-        return 0
+        return False if report_failures else 0
 
     generated = 0
+    failed = False
     for raw_card in cards:
         if generated >= max_calls:
             break
@@ -215,8 +227,12 @@ async def preinterpret_due_cards(manager, cards: list[dict], *, max_calls: int =
                     _RUNNING_PREINTERPRET = max(0, _RUNNING_PREINTERPRET - 1)
                     model_routes.finish(rid, **usage)
         except Exception as exc:
+            expected_skip = isinstance(exc, LifecycleError) or (
+                isinstance(exc, HTTPException) and exc.status_code in {409, 429}
+            )
+            failed |= not expected_skip
             _LOG.debug("Auto pre-interpret skipped %s: %s", enriched["symbol"], type(exc).__name__)
-    return generated
+    return False if report_failures and failed else generated
 
 
 def build_market_radar(
