@@ -1,5 +1,6 @@
 """Indicator API: translate, per-user library CRUD, evaluate, scan."""
 
+import asyncio
 import json
 import logging
 import math
@@ -936,6 +937,13 @@ async def indicator_scan_job(job_id: str, request: Request):
 async def delete_indicator_scan_job(job_id: str, request: Request):
     u = require_auth(request)
     require_user_feature(u, "quant_screener")
+    if not scanner.cancel_job(job_id, u):
+        raise HTTPException(404, "扫描任务不存在")
+    for _ in range(30):
+        task = scanner._TASKS.get(job_id)
+        if task is None or task.done():
+            break
+        await asyncio.sleep(0.05)
     if not scanner.delete_job(job_id, u):
         raise HTTPException(404, "扫描任务不存在")
     return {"ok": True}

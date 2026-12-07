@@ -167,14 +167,19 @@ class ProviderChain:
                 return val, True
         raise NoProviderAvailable(f"all providers failed: {[p.name for p in self.providers]}") from last_err
 
-    @async_work("market")
-    async def get_quote(self, ticker: str) -> tuple[Quote, bool]:
-        # Fresh cache check before trying providers
+    def _fresh_quote(self, ticker: str) -> Quote | None:
         for p in self.providers:
             key = self._cache_key("quote", p.name, ticker)
             val, _ = self.cache.get(key)
             if val is not None:
-                return Quote(**{**val, "stale": False}), False
+                return Quote(**{**val, "stale": False})
+        return None
+
+    @async_work("market")
+    async def get_quote(self, ticker: str) -> tuple[Quote, bool]:
+        quote = self._fresh_quote(ticker)
+        if quote is not None:
+            return quote, False
         # Coalesce concurrent identical requests through one upstream call.
         co_key = f"quote:{ticker}"
         try:
@@ -195,6 +200,56 @@ class ProviderChain:
                 if val is not None:
                     return Quote(**{**val, "stale": True}), True
             raise
+
+    @async_work("market")
+    async def get_quotes_batch(self, tickers: list[str]) -> dict[str, dict]:
+        symbols = list(dict.fromkeys(tickers))
+        results = {}
+        for symbol in symbols:
+            try:
+                quote = self._fresh_quote(symbol)
+            except (ValueError, TypeError, sqlite3.Error):
+                continue
+            if quote is not None:
+                results[symbol] = quote.model_dump()
+
+        remaining = [symbol for symbol in symbols if symbol not in results]
+        ttl = self.ttls.get("quote", 60)
+        for p in self.providers:
+            if not remaining:
+                break
+            fetch_batch = getattr(p, "get_quotes_batch", None)
+            if not callable(fetch_batch):
+                continue
+            try:
+                quotes = await fetch_batch(remaining)
+            except Exception as e:
+                log.warning("market provider %s batch failed: %s: %s", p.name, type(e).__name__, e)
+                continue
+            if not isinstance(quotes, dict):
+                continue
+            for symbol in remaining:
+                quote = quotes.get(symbol)
+                if not isinstance(quote, Quote):
+                    continue
+                payload = quote.model_copy(update={"stale": False, "source": p.name}).model_dump()
+                key = self._cache_key("quote", p.name, symbol)
+                try:
+                    self.cache.set(key, payload, ttl=ttl)
+                except (ValueError, TypeError, sqlite3.Error) as e:
+                    log.warning("market quote cache write failed for %s: %s", symbol, e)
+                results[symbol] = payload
+            remaining = [symbol for symbol in remaining if symbol not in results]
+
+        async def _one(symbol: str) -> tuple[str, dict]:
+            try:
+                quote, _ = await self.get_quote(symbol)
+                return symbol, quote.model_dump()
+            except Exception:
+                return symbol, {"error": "unavailable"}
+
+        results.update(await asyncio.gather(*(_one(symbol) for symbol in remaining)))
+        return {symbol: results[symbol] for symbol in symbols}
 
     async def get_kline(
         self,

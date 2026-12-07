@@ -154,6 +154,10 @@ def check_asset_coherence(errors: list[str]) -> None:
         found = set(re.findall(r"\?v=(\d+)", txt))
         if found != {expected}:
             errors.append(f"{rel}: expected ?v={expected}, found {sorted(found)}")
+    for partial in sorted((ROOT / "templates/partials").rglob("*.html")):
+        found = set(re.findall(r"\?v=(\d+)", partial.read_text(encoding="utf-8")))
+        if found and found != {expected}:
+            errors.append(f"{partial.relative_to(ROOT)}: expected ?v={expected}, found {sorted(found)}")
 
 
 def main() -> int:

@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .agent.provider import _ERROR_CODES as _PROVIDER_ERROR_CODES
 from .auth import require_admin, require_auth
 from .database import check_rate_limit, get_db
+from .iteration_digest import acked_activity_id
 from .iteration_digest import build_iteration_digest as _build_iteration_digest
 from .models import DiagnosticEventRequest, validation_error_message
 from .release import APP_VERSION, _read_deployed_revision, release_payload
@@ -362,6 +363,11 @@ class _ResolveBatchRequest(ClosedModel):
     ids: list[Annotated[int, Field(gt=0, le=2**63 - 1)]] = Field(min_length=1, max_length=500)
 
 
+class _AcknowledgeRequest(ClosedModel):
+    include_historical: bool = True
+    advance_activity_watermark: bool = True
+
+
 @router.post("/api/diagnostics/client")
 async def capture_client_diagnostic(request: Request):
     username = require_auth(request)
@@ -442,6 +448,33 @@ async def resolve_diagnostics_batch(request: Request):
             [int(time.time()), *payload.ids],
         )
     return {"ok": True, "resolved": cur.rowcount}
+
+
+@router.post("/api/admin/diagnostics/acknowledge")
+async def acknowledge_diagnostics(request: Request):
+    username = require_admin(request)
+    actor = getattr(request.state, "ops_principal", username)
+    payload = await read_model_body(request, _AcknowledgeRequest, allow_empty=True)
+    now = int(time.time())
+    with get_db() as db:
+        db.execute("BEGIN IMMEDIATE")
+        with db:
+            resolved = db.execute(
+                """UPDATE diagnostic_events SET resolved_at=?
+                   WHERE resolved_at IS NULL AND (? OR version=?)""",
+                [now, payload.include_historical, APP_VERSION],
+            ).rowcount
+            if payload.advance_activity_watermark:
+                db.execute(
+                    """INSERT INTO diagnostics_digest_state (scope, acked_activity_id, acked_at, acked_by)
+                       VALUES ('global', (SELECT COALESCE(MAX(id), 0) FROM activity_events), ?, ?)
+                       ON CONFLICT(scope) DO UPDATE SET acked_activity_id=excluded.acked_activity_id,
+                           acked_at=excluded.acked_at, acked_by=excluded.acked_by""",
+                    [now, actor],
+                )
+            watermark = acked_activity_id(db)
+            digest = _build_iteration_digest(connection=db, include_historical=payload.include_historical)
+    return {"ok": True, "resolved": resolved, "acked_activity_id": watermark, "iteration_digest": digest}
 
 
 @router.get("/api/admin/diagnostics/bundle")

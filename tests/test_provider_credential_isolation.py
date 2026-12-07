@@ -1,10 +1,48 @@
 """Load the real startup configuration with synthetic per-provider credentials."""
 
 import runpy
+from pathlib import Path
 
 import pytest
 
 from scripts.check_provider_key_isolation import CASES, CONFIG, check_case
+
+
+def test_startup_config_import_on_read_only_release(monkeypatch):
+    data_dir = CONFIG.parent.parent / "data"
+    key_file = data_dir / "secret_key"
+    orig_exists = Path.exists
+    orig_mkdir = Path.mkdir
+    orig_write_text = Path.write_text
+    monkeypatch.delenv("STOCK_DATA_DIR", raising=False)
+
+    def mkdir(path, *args, **kwargs):
+        if path == data_dir:
+            raise PermissionError("read-only data directory")
+        return orig_mkdir(path, *args, **kwargs)
+
+    def write_text(path, *args, **kwargs):
+        if path == key_file:
+            raise PermissionError("read-only secret file")
+        return orig_write_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(Path, "exists", lambda path: False if path == key_file else orig_exists(path))
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+    cfg = runpy.run_path(str(CONFIG))
+    assert cfg["DATA_DIR"] == data_dir
+    assert len(bytes.fromhex(cfg["SECRET_KEY"])) == 32
+
+
+def test_ops_default_model_requires_a_configured_provider(monkeypatch):
+    from server import billing_ops, config
+
+    monkeypatch.setenv("PRISM_DEFAULT_MODEL", "minimax-m3")
+    config.MODELS["minimax-m3"]["protocol"] = "unsupported_protocol"
+    billing_ops.save_ops_provider_credential("deepseek", api_key="synthetic-deepseek-key")
+
+    assert config.DEFAULT_MODEL == "deepseek-v4"
 
 
 @pytest.mark.parametrize(

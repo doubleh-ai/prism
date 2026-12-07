@@ -83,6 +83,66 @@ async def test_quote_endpoint_requires_auth(client):
     factory.assert_not_called()
 
 
+async def test_quotes_batch_fetches_twenty_tickers_upstream_once(market_client, monkeypatch):
+    from server.market import router, tencent_provider
+    from server.market.cache import MarketCache
+    from server.market.chain import ProviderChain
+
+    tickers = [str(code) for code in range(600001, 600021)]
+    calls = []
+
+    def fetch(request, timeout):
+        calls.append(request.full_url)
+        return "\n".join(f'v_sh{ticker}="1~样本~{ticker}~2~1~1.5~100";' for ticker in tickers).encode("gbk")
+
+    monkeypatch.setattr(tencent_provider, "_fetch_public", fetch)
+    chain = ProviderChain([tencent_provider.TencentProvider()], cache=MarketCache())
+    monkeypatch.setattr(router, "get_chain", lambda: chain)
+
+    response = await market_client.get("/api/quotes", params={"tickers": ",".join(tickers)})
+
+    assert response.status_code == 200
+    quotes = response.json()["quotes"]
+    assert list(quotes) == tickers
+    assert all(quote["price"] == 2 and quote["volume"] == 10000 for quote in quotes.values())
+    cached = await market_client.get(f"/api/quote/{tickers[0]}")
+    assert cached.json() == quotes[tickers[0]]
+    assert calls == ["https://qt.gtimg.cn/q=" + ",".join(f"sh{ticker}" for ticker in tickers)]
+
+
+async def test_quotes_batch_uses_wrapped_batch_method(market_client, monkeypatch):
+    from server.market import router
+
+    batch = AsyncMock(return_value={"600519": {"ticker": "600519", "price": 1}})
+
+    class WrappedChain:
+        def get_quotes_batch(self, tickers):
+            return batch(tickers)
+
+    monkeypatch.setattr(router, "get_chain", WrappedChain)
+    response = await market_client.get("/api/quotes?tickers=600519")
+
+    assert response.status_code == 200
+    assert response.json() == {"quotes": {"600519": {"ticker": "600519", "price": 1}}}
+    batch.assert_awaited_once_with(["600519"])
+
+
+async def test_quotes_batch_uses_single_quote_on_chains_without_batch_support(market_client):
+    fake_quote = Quote(ticker="600519", price=1, timestamp=1, source="fixture")
+    with patch("server.market.router.get_chain") as factory:
+        chain = factory.return_value
+        chain.get_quote = AsyncMock(return_value=(fake_quote, False))
+        response = await market_client.get("/api/quotes", params={"tickers": "600519,invalid&param"})
+
+    assert response.status_code == 200
+    assert response.json()["quotes"] == {
+        "600519": fake_quote.model_dump(),
+        "invalid&param": {"error": "unavailable"},
+    }
+    chain.get_quote.assert_awaited_once_with("600519")
+    chain.get_quotes_batch.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_search_exact_code_has_direct_fallback(market_client):
     with patch("server.market.router.get_chain") as gc:

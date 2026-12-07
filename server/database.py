@@ -274,6 +274,12 @@ def init_db():
                 ON diagnostic_events(resolved_at, last_seen DESC);
             CREATE INDEX IF NOT EXISTS idx_diagnostic_fingerprint
                 ON diagnostic_events(fingerprint, version, username);
+            CREATE TABLE IF NOT EXISTS diagnostics_digest_state (
+                scope TEXT PRIMARY KEY,
+                acked_activity_id INTEGER NOT NULL DEFAULT 0,
+                acked_at INTEGER NOT NULL DEFAULT 0,
+                acked_by TEXT NOT NULL DEFAULT ''
+            );
         """)
         # Migrations
         diagnostic_columns = {row[1] for row in conn.execute("PRAGMA table_info(diagnostic_events)")}

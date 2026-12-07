@@ -6,6 +6,7 @@ import re
 import sqlite3
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import suppress
 from typing import Any
 
 from .release import APP_VERSION, active_release_since
@@ -129,6 +130,16 @@ def _diagnostic_cluster(row: sqlite3.Row | dict[str, Any]) -> str:
     return _DIAGNOSTIC_CLUSTERS.get(kind, "diagnostics.other_anomaly")
 
 
+def acked_activity_id(connection: sqlite3.Connection) -> int:
+    with suppress(sqlite3.OperationalError):
+        row = connection.execute(
+            "SELECT acked_activity_id FROM diagnostics_digest_state WHERE scope='global'"
+        ).fetchone()
+        if row is not None:
+            return row[0]
+    return 0
+
+
 def _activity_rows(connection: sqlite3.Connection, include_historical: bool, limit: int) -> list[sqlite3.Row]:
     # The diagnostic record owns mirrored 5xx counts and resolution. Legacy
     # activity rows without a version use the deployment/start time as a hint.
@@ -137,7 +148,7 @@ def _activity_rows(connection: sqlite3.Connection, include_historical: bool, lim
                 SELECT id, created_at, status, username, feature,
                        CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
                 FROM activity_events
-                WHERE status IN ('failed', 'slow') OR duration_ms >= ?
+                WHERE id > ? AND (status IN ('failed', 'slow') OR duration_ms >= ?)
             ), classified AS (
                 SELECT id, created_at,
                        COALESCE(json_extract(meta, '$.app_version') = ?, created_at >= ?) AS is_current,
@@ -156,7 +167,14 @@ def _activity_rows(connection: sqlite3.Connection, include_historical: bool, lim
             SELECT created_at, is_current, cluster_id FROM classified
             WHERE cluster_id IS NOT NULL AND (? OR is_current)
             ORDER BY created_at DESC, id DESC LIMIT ?""",
-        [_SLOW_ACTIVITY_MS, APP_VERSION, active_release_since(), include_historical, limit],
+        [
+            acked_activity_id(connection),
+            _SLOW_ACTIVITY_MS,
+            APP_VERSION,
+            active_release_since(),
+            include_historical,
+            limit,
+        ],
     ).fetchall()
 
 

@@ -134,6 +134,28 @@ async function actualChartOrder() {
   assert(scripts.indexOf('app.indicator-chart.js')>scripts.indexOf('app.market.js'));
   assert(scripts.indexOf('app.copilot.js')>scripts.indexOf('app.chat.js'));
   for(const zone of ['UTC','America/Los_Angeles','Asia/Shanghai']){process.env.TZ=zone;const {app,charts}=env();app.renderKlineChart(element(),[bar(1)]);assert.equal(charts[0].option.xAxis[0].data[0],'2026-10-21');assert.match(app._quoteTimeLabel({data_kind:'daily_close',data_timestamp:bar(1).ts}),/2026.*10.*21/);assert(!app._quoteTimeLabel({data_kind:'daily_close',data_timestamp:bar(1).ts}).includes('00:00'));}
+
+  const handlers = {};
+  const {app, charts, doc} = env(ctx => {
+    const init = ctx.echarts.init;
+    ctx.echarts.init = () => Object.assign(init(), {
+      on(name, handler) { handlers[name] = handler; }
+    });
+  });
+  const first = {...bar(10), close: null};
+  const second = {...bar(20), open: 18, ts: first.ts + 86400};
+  app.renderKlineChart(element(), [first, second]);
+  const hud = doc.getElementById('marketKlineHud');
+  const tooltip = charts[0].option.tooltip.formatter;
+  for (const value of [0.8, 99, NaN, '2026-10-22']) {
+    handlers.updateAxisPointer({axesInfo: [{value}]});
+    assert.match(hud.innerHTML, /2026-10-22.*\+11\.11%/);
+  }
+  handlers.updateAxisPointer({axesInfo: [{value: -4}]});
+  assert.match(hud.innerHTML, /2026-10-21/);
+  for (const dataIndex of [0.8, 99, NaN]) {
+    assert.match(tooltip({dataIndex}), /2026-10-22.*涨跌 \+11\.11%/);
+  }
 }
 async function klineIdentityAndReverseResponses() {
   const {app}=env();app._currentTicker='AAA';app._lastKline=[bar(111)];app._klineIdentity={ticker:'AAA',period:'1d'};

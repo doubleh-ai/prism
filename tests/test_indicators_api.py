@@ -462,6 +462,37 @@ async def test_scan_job_api_persists_full_market_config(client, auth_cookies, mo
     assert scanner.get_job(job["id"], "testuser")["status"] == "interrupted"
 
 
+@pytest.mark.parametrize("stops", [True, False])
+async def test_delete_running_scan_waits_for_stop(client, auth_cookies, monkeypatch, stops):
+    from types import SimpleNamespace
+
+    from server.indicators import router as indicator_api
+    from server.indicators import scanner
+
+    job_id = scanner.create_job("testuser", {"id": "scan-signal"}, {})["id"]
+    path = f"/api/indicators/scan-jobs/{job_id}"
+    delays = []
+    monkeypatch.setattr(scanner, "_CANCEL_REQUESTED", set())
+    monkeypatch.setitem(scanner._TASKS, job_id, SimpleNamespace(done=lambda: stops and len(delays) >= 2))
+
+    async def wait(delay):
+        assert scanner.get_job(job_id, "testuser")["status"] == "cancelling"
+        assert job_id in scanner._CANCEL_REQUESTED
+        delays.append(delay)
+
+    monkeypatch.setattr(indicator_api, "asyncio", SimpleNamespace(sleep=wait))
+    response = await client.delete(path, cookies=auth_cookies)
+    if stops:
+        assert response.status_code == 200
+        assert delays == [0.05, 0.05]
+        assert scanner.get_job(job_id, "testuser") is None
+        assert (await client.delete(path, cookies=auth_cookies)).status_code == 404
+    else:
+        assert response.status_code == 409
+        assert delays == [0.05] * 30
+        assert scanner.get_job(job_id, "testuser")["status"] == "cancelling"
+
+
 @pytest.mark.asyncio
 async def test_background_scan_returns_partial_signal_results():
     import pandas as pd
