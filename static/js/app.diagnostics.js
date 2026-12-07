@@ -58,7 +58,7 @@
       var context = Object.assign({
         mode:this._mode || (window.App ? 'chat' : 'futures'),
         route:location.pathname,
-        client_asset_version:(window.App && window.App._clientAssetVersion) || '236',
+        client_asset_version:(window.App && window.App._clientAssetVersion) || '237',
         server_revision:(this._releaseData && this._releaseData.deployed_revision) || '',
         viewport:window.innerWidth + 'x' + window.innerHeight
       }, extraContext);

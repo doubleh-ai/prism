@@ -245,7 +245,7 @@ def _custom_definitions():
                     },
                 },
                 "additionalProperties": False,
-                "required": ["action_id", "params"],
+                "required": ["action_id"],
             },
         },
         {
@@ -788,11 +788,7 @@ class NativeTools:
             ):
                 raise NativeToolError("invalid_arguments")
         elif name == "workbench_action":
-            if (
-                set(arguments) != {"action_id", "params"}
-                or type(arguments["action_id"]) is not str
-                or type(arguments["params"]) is not dict
-            ):
+            if not set(arguments) <= {"action_id", "params"}:
                 raise NativeToolError("invalid_arguments")
         elif name in ("portfolio_risk", "market_thermometer", "etf_opportunity_pool"):
             if arguments:
@@ -1421,9 +1417,18 @@ class NativeTools:
         if name == "workbench_action":
             from ..workbench_actions import WorkbenchActionError, execute_workbench_action
 
+            action_id = arguments.get("action_id")
+            params = arguments.get("params")
+            if not isinstance(action_id, str) or not action_id.strip():
+                raise NativeToolError("invalid_arguments")
+            if params is None:
+                params = {}
+            if not isinstance(params, dict):
+                raise NativeToolError("invalid_arguments")
+            action_id = action_id.strip()
             try:
                 data = await execute_workbench_action(
-                    self.context, arguments["action_id"], arguments["params"], emit_intent=self.emit_intent
+                    self.context, action_id, params, emit_intent=self.emit_intent
                 )
             except WorkbenchActionError as error:
                 details = _field_errors(error.details, prefix="params")
@@ -1432,7 +1437,9 @@ class NativeTools:
                     details=details,
                     kind="pydantic" if details else "other",
                 ) from None
-            return await self._custom_market_output(name, arguments, call_id, data)
+            return await self._custom_market_output(
+                name, {"action_id": action_id, "params": params}, call_id, data
+            )
         if name == "portfolio_risk":
             from ..portfolio_valuation import agent_inputs, reprice
 

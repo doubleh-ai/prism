@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from server import model_network, public_network
-from server.agent import provider
+from server.agent import provider, vision
 
 
 @pytest.fixture(autouse=True)
@@ -208,3 +208,179 @@ def test_public_data_attachment_does_not_enable_model_network():
 
     public_network.install(DataOnly())
     assert public_network.delegated() and not model_network.delegated()
+
+
+class SyncAdapter(Adapter):
+    def __init__(self, handler):
+        super().__init__()
+        self.handler = handler
+
+    def sync_transport(self, **route):
+        self.routes.append(route)
+
+        def handle(request):
+            self.requests.append(request)
+            return self.handler(request)
+
+        transport = httpx.MockTransport(handle)
+        self.transports.append(transport)
+        return transport
+
+
+def test_install_rejects_noncallable_sync_factory():
+    adapter = Adapter()
+    adapter.sync_transport = False
+    with pytest.raises(model_network.ModelNetworkError, match="^model_network_configuration_invalid$"):
+        model_network.install(adapter)
+    assert not model_network.delegated()
+
+
+def test_sync_client_delegates_with_fresh_transport_and_preserves_http_settings(monkeypatch):
+    monkeypatch.setattr(public_network, "sync_client", lambda **kw: pytest.fail("public fallback"))
+    adapter = SyncAdapter(lambda _: httpx.Response(302, headers={"Location": "https://redirect.invalid"}))
+    model_network.install(adapter)
+    endpoint = "https://api.openai.com/v1"
+    route = {"purpose": "auxiliary", "endpoint": endpoint, "model": "probe"}
+    assert model_network.sync_transport(**route) is adapter.transports[0]
+    with model_network.sync_client(endpoint=endpoint, timeout=3, headers={"X-Test": "synthetic"}) as client:
+        assert not client.trust_env
+        response = client.get(f"{endpoint}/models")
+        assert response.status_code == 302
+        assert response.history == []
+        assert response.request.headers["X-Test"] == "synthetic"
+        assert response.request.extensions["timeout"]["read"] == 3
+    assert adapter.routes == [route, route]
+    assert len(adapter.requests) == 1
+    assert adapter.transports[0] is not adapter.transports[1]
+
+
+@pytest.mark.parametrize(
+    "adapter", [None, Adapter(), type("AsyncOnly", (Adapter,), {"sync_transport": None})()]
+)
+def test_sync_client_preserves_public_fallback_without_sync_factory(adapter, monkeypatch):
+    if adapter is not None:
+        model_network.install(adapter)
+    public_client = object()
+    calls = []
+
+    def public_sync_client(**options):
+        calls.append(options)
+        return public_client
+
+    monkeypatch.setattr(public_network, "sync_client", public_sync_client)
+    headers = {"Accept": "application/json"}
+    limits = httpx.Limits(max_connections=2)
+    endpoint = "https://unlisted.invalid/v1"
+    assert model_network.sync_transport(purpose=None, endpoint=endpoint, model="probe") is None
+    assert (
+        model_network.sync_client(endpoint=endpoint, timeout=2, headers=headers, limits=limits)
+        is public_client
+    )
+    assert calls == [{"timeout": 2, "headers": headers, "limits": limits}]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"purpose": None},
+        {"purpose": "other"},
+        {"endpoint": "https://unlisted.invalid/v1"},
+        {"endpoint": 5},
+        {"model": ""},
+        {"model": "x" * 129},
+        {"model": "nonascii-模型"},
+        {"model": "with\ncontrol"},
+    ],
+)
+def test_sync_transport_rejects_invalid_routes_before_delegating(change):
+    adapter = SyncAdapter(lambda _: pytest.fail("unexpected model request"))
+    model_network.install(adapter)
+    route = {"purpose": "auxiliary", "endpoint": "https://api.deepseek.com", "model": "probe"}
+    with pytest.raises(model_network.ModelNetworkError, match="^model_network_route_invalid$"):
+        model_network.sync_transport(**(route | change))
+    assert adapter.routes == []
+
+
+def test_sync_transport_accepts_existing_async_endpoint():
+    adapter = SyncAdapter(lambda _: pytest.fail("unexpected model request"))
+    model_network.install(adapter)
+    transport = model_network.sync_transport(
+        purpose="research", endpoint="https://api.openai.com/v1/responses", model="x" * 128
+    )
+    assert transport is adapter.transports[0]
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_sync_factory_failure_is_sanitized_without_public_fallback(raises, monkeypatch):
+    class Broken(Adapter):
+        def sync_transport(self, **route):
+            if raises:
+                raise ValueError("synthetic-private-diagnostic-and-key")
+            return None
+
+    model_network.install(Broken())
+    monkeypatch.setattr(public_network, "sync_client", lambda **kw: pytest.fail("public fallback"))
+    expected = "model_network_unavailable" if raises else "model_network_transport_invalid"
+    with pytest.raises(model_network.ModelNetworkError, match=f"^{expected}$") as caught:
+        model_network.sync_client(endpoint="https://api.deepseek.com")
+    assert caught.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    "base, endpoint",
+    [
+        ("https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1"),
+        ("https://open.bigmodel.cn/api/paas/v4", "https://open.bigmodel.cn/api"),
+        ("https://open.bigmodel.cn/apix", None),
+        ("https://gateway.invalid/v1", None),
+    ],
+)
+def test_vision_routes_known_endpoints_and_preserves_custom_fallback(base, endpoint, monkeypatch):
+    def respond(request):
+        assert request.headers["Authorization"] == "Bearer synthetic-key"
+        return httpx.Response(200, json={"choices": [{"message": {"content": "synthetic digest"}}]})
+
+    public_calls = []
+
+    def public_client(**options):
+        public_calls.append(options)
+        return httpx.Client(transport=httpx.MockTransport(respond), **options)
+
+    monkeypatch.setattr(vision, "_resolve_gemini_key", lambda: "")
+    monkeypatch.setattr(vision, "_resolve_openai_vision", lambda: ("synthetic-key", base))
+    monkeypatch.setattr(vision.config, "OPENAI_MODEL_ID", "synthetic-model", raising=False)
+    monkeypatch.setattr(public_network, "sync_client", public_client)
+    adapter = SyncAdapter(respond)
+    model_network.install(adapter)
+    assert vision.extract_ephemeral_image_digest("data:image/png;base64,YWFhYWFhYWFhYWFhYWFhYQ==") == (
+        "synthetic digest"
+    )
+    if endpoint:
+        assert adapter.routes == [{"purpose": "auxiliary", "endpoint": endpoint, "model": "synthetic-model"}]
+        assert public_calls == []
+    else:
+        assert adapter.routes == []
+        assert len(public_calls) == 1
+
+
+def test_vision_vertex_retry_delegates_its_own_endpoint(monkeypatch):
+    def respond(request):
+        if request.url.host == "generativelanguage.googleapis.com":
+            return httpx.Response(403)
+        return httpx.Response(
+            200, json={"candidates": [{"content": {"parts": [{"text": "synthetic digest"}]}}]}
+        )
+
+    monkeypatch.setattr(vision, "_resolve_gemini_key", lambda: "AQ.synthetic-key")
+    monkeypatch.setattr(vision, "_resolve_openai_vision", lambda: pytest.fail("unexpected OpenAI fallback"))
+    monkeypatch.setattr(public_network, "sync_client", lambda **kw: pytest.fail("public fallback"))
+    adapter = SyncAdapter(respond)
+    model_network.install(adapter)
+    assert vision.extract_ephemeral_image_digest("data:image/png;base64,YWFhYWFhYWFhYWFhYWFhYQ==") == (
+        "synthetic digest"
+    )
+    assert [route["endpoint"] for route in adapter.routes] == [
+        "https://generativelanguage.googleapis.com/v1beta",
+        "https://aiplatform.googleapis.com/v1",
+    ]
+    assert all(route["model"] == "gemini-2.5-flash" for route in adapter.routes)

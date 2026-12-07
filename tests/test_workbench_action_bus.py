@@ -6,7 +6,7 @@ from html import escape
 
 import pandas as pd
 import pytest
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from server import capabilities
 from server.agent import runtime, store
@@ -23,6 +23,9 @@ from server.watchlist import get_watchlist
 from server.work_lifecycle import Manager
 from server.workbench_actions import (
     WORKBENCH_ACTIONS,
+    AddWatchlistParams,
+    FocusTickerParams,
+    ScanParams,
     WorkbenchActionError,
     WorkbenchActionSpec,
     execute_workbench_action,
@@ -40,7 +43,7 @@ def _manual_actions(topic, query=""):
 async def test_manual_and_universal_tool_discover_new_registration(monkeypatch, test_user):
     class Params(BaseModel):
         model_config = ConfigDict(extra="forbid")
-        symbol: str = Field(pattern=r"^[0-9]{6}$")
+        symbol: str = Field(default="000001", pattern=r"^[0-9]{6}$")
 
     action_id = "fixture.inspect"
     username = test_user["username"]
@@ -89,6 +92,7 @@ async def test_manual_and_universal_tool_discover_new_registration(monkeypatch, 
             tools = NativeTools(context, lease, EvidenceTracker(run_id), emit_intent=events.append)
             definition = next(tool for tool in tools.definitions() if tool["name"] == "workbench_action")
             assert action_id in definition["input_schema"]["properties"]["action_id"]["description"]
+            assert definition["input_schema"]["required"] == ["action_id"]
             manual = await tools.execute("platform_guide", {"topic": "copilot_actions"}, "manual")
             chapter = manual["data"]["chapters"][0]
             assert any("慢速演示" in detail and "极速直达" in detail for detail in chapter["details"])
@@ -99,15 +103,70 @@ async def test_manual_and_universal_tool_discover_new_registration(monkeypatch, 
             bad = await tools.execute("workbench_action", invalid, "invalid")
             assert bad["error"]["kind"] == "pydantic"
             assert bad["error"]["details"][0]["type"] == "extra_forbidden"
+            for index, invalid in enumerate(
+                ({}, {"action_id": "  "}, {"action_id": action_id, "params": []})
+            ):
+                bad = await tools.execute("workbench_action", invalid, f"invalid-{index}")
+                assert bad["error"]["code"] == "invalid_arguments"
             assert not calls and not events
-            args = {"action_id": action_id, "params": spec.example_params}
+            args = {"action_id": f" {action_id} ", "params": spec.example_params}
             result = await tools.execute("workbench_action", args, "valid")
             assert result["ok"] and events == [result["data"]["ui_intent"]]
             assert await tools.execute("workbench_action", args, "valid") == result
             assert calls == [(username, "000001")] and len(events) == 1
+            for index, optional in enumerate(({}, {"params": None})):
+                args = {"action_id": action_id, **optional}
+                result = await tools.execute("workbench_action", args, f"optional-{index}")
+                assert result["ok"] and events[-1] == result["data"]["ui_intent"]
+            assert calls == [(username, "000001")] * 3 and len(events) == 3
     finally:
         lease.release()
         manager._pool.shutdown(wait=True, cancel_futures=False)
+
+
+def test_scan_params_accept_named_tickers_and_explicit_scope():
+    args = {
+        "indicator_id": "sample",
+        "universe": "custom",
+        "tickers": ["600895(张江高科)"],
+        "boards": ["main"],
+        "markets": ["SH"],
+        "min_turnover": 100000,
+        "wait_seconds": 2,
+    }
+    params = ScanParams.model_validate(args, strict=True)
+    assert params.indicator_ids == ["sample"]
+    assert params.tickers == ["600895"]
+    assert params.boards == ["main"]
+    assert params.markets == ["SH"]
+    assert type(params.min_turnover) is float and params.min_turnover == 100000
+    assert type(params.wait_seconds) is float and params.wait_seconds == 2
+    assert args["indicator_id"] == "sample" and args["tickers"] == ["600895(张江高科)"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"min_turnover": True},
+        {"wait_seconds": True},
+        {"min_turnover": 10**500},
+        {"boards": ["unknown"]},
+        {"markets": ["sh"]},
+        {"tickers": [600895]},
+    ],
+)
+def test_scan_params_preserve_strict_validation(invalid):
+    with pytest.raises(ValidationError):
+        ScanParams.model_validate({"indicator_id": "sample", **invalid}, strict=True)
+
+
+def test_focus_and_watchlist_params_normalize_ticker_tokens():
+    focus = FocusTickerParams.model_validate({"ticker": " sh_600895（张江高科） "}, strict=True)
+    assert focus.ticker == "600895"
+    single = AddWatchlistParams.model_validate({"ticker": "BJ-830799（合成证券）"}, strict=True)
+    assert single.tickers == ["830799"]
+    multiple = AddWatchlistParams.model_validate({"tickers": ["sh.600895", "SZ000001"]}, strict=True)
+    assert multiple.tickers == ["600895", "000001"]
 
 
 async def test_actions_respect_indicator_ownership_and_add_watchlist_idempotently(test_user, monkeypatch):
@@ -128,7 +187,7 @@ async def test_actions_respect_indicator_ownership_and_add_watchlist_idempotentl
 
     monkeypatch.setattr(scanner, "reference_names", lambda tickers: {"000001": "合成证券"})
     args = {"tickers": ["000001", "000001"]}
-    result = await execute_workbench_action(context, "watchlist.add", args)
+    result = await execute_workbench_action(context, "watchlist.add", {"ticker": "SZ000001(合成证券)"})
     assert result["added"] == [{"ticker": "000001", "name": "合成证券"}]
     assert result["ui_intent"]["params"]["reload_watchlist"] is True
     assert result["ui_intent"]["change_kind"] == "write"
@@ -344,16 +403,23 @@ async def test_create_scan_focus_stream_delivers_live_owned_intents(
                 observed["indicator_id"] = result["data"]["indicator_id"]
                 action_id = "screener.scan"
                 params = {
-                    "indicator_ids": [observed["indicator_id"]],
+                    "indicator_id": observed["indicator_id"],
                     "universe": "custom",
-                    "tickers": ["000001", "600000"],
+                    "tickers": ["SZ000001(平安银行)", "600000"],
                     "candidate_label": "合成候选池",
+                    "boards": ["main"],
+                    "markets": ["SH", "SZ"],
+                    "min_turnover": 0,
                     "wait_seconds": wait_seconds,
                 }
             elif current == 3:
                 observed["scan"] = result
                 action_id = "market.focus_ticker"
-                params = {"ticker": "000001", "period": "1w", "indicator_id": observed["indicator_id"]}
+                params = {
+                    "ticker": "SZ.000001（平安银行）",
+                    "period": "1w",
+                    "indicator_id": observed["indicator_id"],
+                }
             else:
                 yield {"type": "text_delta", "text": "已创建指标，扫描指定股票池并打开个股图表。"}
                 yield {"type": "done", "stop_reason": "end_turn", "content": []}
@@ -391,6 +457,9 @@ async def test_create_scan_focus_stream_delivers_live_owned_intents(
         early = [event["ui"]["ui_intent"] for event in events if event["type"] == "ui_intent"]
         assert [intent["action_id"] for intent in early[:2]] == ["indicator.create", "screener.scan"]
         job_id = early[1]["focus_id"]
+        scan_config = scanner.get_job(job_id, username)["config"]
+        assert scan_config["boards"] == ["main"]
+        assert scan_config["markets"] == ["SH", "SZ"]
         if wait_seconds:
             assert len(early) == 2 and not pending.done() and turn == 3
         else:

@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import background_monitor, config, public_network
+from . import background_monitor, config, model_network, public_network
 from .database import get_db
 from .work_lifecycle import LifecycleError, Manager
 
@@ -1796,7 +1796,12 @@ def discover_gemini_models(username: str = SYSTEM_OWNER) -> list[dict[str, objec
 
     headers = {"x-goog-api-key": eff_key, "Accept": "application/json"}
     try:
-        with public_network.sync_client(timeout=10.0) as client:
+        with model_network.sync_client(
+            purpose="auxiliary",
+            endpoint="https://generativelanguage.googleapis.com/v1beta",
+            model="models-list",
+            timeout=10.0,
+        ) as client:
             resp = client.get(
                 "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
                 headers=headers,
@@ -2204,7 +2209,12 @@ def call_gemini_grounded(
         return httpx.Timeout(rem, connect=min(5.0, rem))
 
     try:
-        with public_network.sync_client(timeout=_remaining_timeout()) as client:
+        with model_network.sync_client(
+            purpose="auxiliary",
+            endpoint="https://generativelanguage.googleapis.com/v1beta",
+            model=clean_model,
+            timeout=_remaining_timeout(),
+        ) as client:
             resp = client.post(
                 ai_studio_ep,
                 json=_build_body(use_google_search, fast_no_think=use_fast_probe),
@@ -2233,12 +2243,18 @@ def call_gemini_grounded(
                 and api_key.startswith("AQ.")
                 and (deadline - time.monotonic()) > 2.5
             ):
-                alt_vx = client.post(
-                    vertex_express_ep,
-                    json=_build_body(use_google_search, fast_no_think=use_fast_probe),
-                    headers=headers,
+                with model_network.sync_client(
+                    purpose="auxiliary",
+                    endpoint="https://aiplatform.googleapis.com/v1",
+                    model=clean_model,
                     timeout=_remaining_timeout(),
-                )
+                ) as vertex_client:
+                    alt_vx = vertex_client.post(
+                        vertex_express_ep,
+                        json=_build_body(use_google_search, fast_no_think=use_fast_probe),
+                        headers=headers,
+                        timeout=_remaining_timeout(),
+                    )
                 if alt_vx.status_code == 200:
                     resp = alt_vx
             if resp.status_code != 200:

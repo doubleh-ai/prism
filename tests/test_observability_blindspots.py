@@ -45,7 +45,7 @@ async def test_futures_page_supplies_account_for_standalone_diagnostics(client, 
     response = await client.get(f"/futures{query}", cookies=auth_cookies)
     assert response.status_code == 200
     assert 'id="futures-content" data-account="testuser"' in response.text
-    assert 'src="/static/js/app.diagnostics.js?v=236" defer' in response.text
+    assert 'src="/static/js/app.diagnostics.js?v=237" defer' in response.text
     assert response.headers["Cache-Control"] == "no-store"
 
 

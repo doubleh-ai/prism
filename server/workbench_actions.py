@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -85,6 +87,18 @@ class _Params(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
+def _clean_ticker_token(val):
+    if isinstance(val, str):
+        match = re.fullmatch(
+            r"^\s*(?:(?:SH|SZ|BJ)[._-]?)?(\d{6})(?:\s*[\(（][^\)）]*[\)）])?\s*$",
+            val,
+            flags=re.IGNORECASE,
+        )
+        if match:
+            return match[1]
+    return val
+
+
 class CreateIndicatorParams(_Params):
     input_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=4000)]
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=64)] | None = None
@@ -98,9 +112,31 @@ class ScanParams(_Params):
     candidate_label: CandidateLabel = ""
     period: Period = "1d"
     trigger_window: int = Field(default=3, ge=1, le=30)
+    boards: list[Literal["main", "gem", "star", "bse"]] | None = Field(default=None, max_length=4)
+    markets: list[Literal["SH", "SZ", "BJ"]] | None = Field(default=None, max_length=3)
     exclude_st: bool = True
     min_turnover: float = Field(default=0, ge=0, le=100000000000)
     wait_seconds: float = Field(default=8.0, ge=0, le=15)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_arguments(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = data.copy()
+        if "indicator_id" in data and "indicator_ids" not in data:
+            value = data.pop("indicator_id")
+            if isinstance(value, str):
+                data["indicator_ids"] = [value]
+        if isinstance(data.get("tickers"), list):
+            data["tickers"] = [_clean_ticker_token(value) for value in data["tickers"]]
+        for field in ("min_turnover", "wait_seconds"):
+            value = data.get(field)
+            if type(value) is int:
+                # Let the field validator report numbers outside its range.
+                with suppress(OverflowError):
+                    data[field] = float(value)
+        return data
 
     @model_validator(mode="after")
     def _custom_pool_required(self):
@@ -114,9 +150,30 @@ class FocusTickerParams(_Params):
     period: Period = "1d"
     indicator_id: IndicatorId | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_ticker(cls, data):
+        if isinstance(data, dict) and "ticker" in data:
+            return {**data, "ticker": _clean_ticker_token(data["ticker"])}
+        return data
+
 
 class AddWatchlistParams(_Params):
     tickers: list[TickerCode] = Field(min_length=1, max_length=20)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_tickers(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = data.copy()
+        if "ticker" in data and "tickers" not in data:
+            value = data.pop("ticker")
+            if isinstance(value, str):
+                data["tickers"] = [value]
+        if isinstance(data.get("tickers"), list):
+            data["tickers"] = [_clean_ticker_token(value) for value in data["tickers"]]
+        return data
 
 
 class NavigateParams(_Params):
@@ -272,8 +329,12 @@ async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
         period=params.period,
         lookback=max(120, *(n if type(n) is int and 30 <= n <= 500 else 120 for n in lookbacks)),
         trigger_window=params.trigger_window,
-        boards=_scan_plan_scope(selected, "boards", SCAN_BOARDS),
-        markets=_scan_plan_scope(selected, "markets", SCAN_MARKETS),
+        boards=params.boards
+        if params.boards is not None
+        else _scan_plan_scope(selected, "boards", SCAN_BOARDS),
+        markets=params.markets
+        if params.markets is not None
+        else _scan_plan_scope(selected, "markets", SCAN_MARKETS),
         exclude_st=params.exclude_st,
         min_turnover=params.min_turnover,
         sort="recent_signal" if any(item["kind"] == "signal" for item in selected) else "latest_value",

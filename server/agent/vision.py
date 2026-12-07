@@ -14,7 +14,7 @@ import re
 import httpx
 from fastapi import HTTPException
 
-from .. import config, public_network
+from .. import config, model_network, public_network
 from ..billing_ops import sync_ops_provider_credentials
 from ..database import get_db
 from ..source_urls import redact_source_text
@@ -92,6 +92,7 @@ def extract_ephemeral_image_digest(image_data_url: str, user_question: str = "")
 
     gemini_key = _resolve_gemini_key()
     last_err = "unconfigured"
+    timeout = httpx.Timeout(20.0, connect=6.0)
     if gemini_key:
         body = {
             "contents": [
@@ -106,31 +107,37 @@ def extract_ephemeral_image_digest(image_data_url: str, user_question: str = "")
             "generationConfig": {"temperature": 0.1, "maxOutputTokens": 900},
         }
         headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key}
-        with public_network.sync_client(timeout=httpx.Timeout(20.0, connect=6.0)) as client:
-            for mdl in ("gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.0-flash"):
-                ai_ep = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent"
-                vx_ep = f"https://aiplatform.googleapis.com/v1/publishers/google/models/{mdl}:generateContent"
-                try:
+        ai_endpoint = "https://generativelanguage.googleapis.com/v1beta"
+        vertex_endpoint = "https://aiplatform.googleapis.com/v1"
+        for mdl in ("gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-2.0-flash"):
+            ai_ep = f"{ai_endpoint}/models/{mdl}:generateContent"
+            vx_ep = f"{vertex_endpoint}/publishers/google/models/{mdl}:generateContent"
+            try:
+                with model_network.sync_client(endpoint=ai_endpoint, model=mdl, timeout=timeout) as client:
                     resp = client.post(ai_ep, json=body, headers=headers)
-                    if resp.status_code in {400, 401, 403} and gemini_key.startswith("AQ."):
+                if resp.status_code in {400, 401, 403} and gemini_key.startswith("AQ."):
+                    with model_network.sync_client(
+                        endpoint=vertex_endpoint, model=mdl, timeout=timeout
+                    ) as client:
                         resp = client.post(vx_ep, json=body, headers=headers)
-                    if resp.status_code != 200:
-                        last_err = f"gemini_http_{resp.status_code}"
-                        continue
-                    cands = (resp.json() or {}).get("candidates") or []
-                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
-                    txt = "".join(str(p.get("text") or "") for p in parts).strip()
-                    if txt:
-                        del b64_clean
-                        return redact_source_text(txt)[:1600]
-                except Exception as exc:
-                    last_err = type(exc).__name__
+                if resp.status_code != 200:
+                    last_err = f"gemini_http_{resp.status_code}"
                     continue
+                cands = (resp.json() or {}).get("candidates") or []
+                parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                txt = "".join(str(p.get("text") or "") for p in parts).strip()
+                if txt:
+                    del b64_clean
+                    return redact_source_text(txt)[:1600]
+            except Exception as exc:
+                last_err = type(exc).__name__
+                continue
 
     oai_key, oai_base = _resolve_openai_vision()
     if oai_key:
+        oai_model = str(getattr(config, "OPENAI_MODEL_ID", "") or "gpt-4o-mini")
         oai_body = {
-            "model": str(getattr(config, "OPENAI_MODEL_ID", "") or "gpt-4o-mini"),
+            "model": oai_model,
             "messages": [
                 {
                     "role": "user",
@@ -144,24 +151,26 @@ def extract_ephemeral_image_digest(image_data_url: str, user_question: str = "")
             "temperature": 0.1,
         }
         oai_headers = {"Content-Type": "application/json", "Authorization": f"Bearer {oai_key}"}
-        with public_network.sync_client(timeout=httpx.Timeout(20.0, connect=6.0)) as client:
-            try:
-                ep = oai_base if oai_base.endswith("/chat/completions") else f"{oai_base}/chat/completions"
+        ep = oai_base if oai_base.endswith("/chat/completions") else f"{oai_base}/chat/completions"
+        endpoint = next((base for base in model_network.SYNC_ENDPOINTS if ep.startswith(f"{base}/")), None)
+        try:
+            client = (
+                model_network.sync_client(endpoint=endpoint, model=oai_model, timeout=timeout)
+                if endpoint is not None
+                else public_network.sync_client(timeout=timeout)
+            )
+            with client:
                 resp = client.post(ep, json=oai_body, headers=oai_headers)
-                if resp.status_code == 200:
-                    choices = (resp.json() or {}).get("choices") or []
-                    txt = (
-                        str(((choices[0].get("message") or {}).get("content")) or "").strip()
-                        if choices
-                        else ""
-                    )
-                    if txt:
-                        del b64_clean
-                        return redact_source_text(txt)[:1600]
-                else:
-                    last_err = f"openai_http_{resp.status_code}"
-            except Exception as exc:
-                last_err = type(exc).__name__
+            if resp.status_code == 200:
+                choices = (resp.json() or {}).get("choices") or []
+                txt = str(((choices[0].get("message") or {}).get("content")) or "").strip() if choices else ""
+                if txt:
+                    del b64_clean
+                    return redact_source_text(txt)[:1600]
+            else:
+                last_err = f"openai_http_{resp.status_code}"
+        except Exception as exc:
+            last_err = type(exc).__name__
 
     del b64_clean
     if last_err == "unconfigured":
