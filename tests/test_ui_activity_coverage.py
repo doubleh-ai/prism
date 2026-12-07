@@ -92,6 +92,13 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     )
     assert classify_activity(_req("PUT", "/api/admin/wecom-callback")).action == "save_wecom_callback"
     assert classify_activity(_req("POST", "/api/admin/radar-ops/ai/test")).action == "test_radar_ai"
+    assert classify_activity(_req("POST", "/api/wechat/mp/bind-session")).action == "wechat_mp_bind"
+    assert classify_activity(_req("POST", "/api/wechat/mp/unbind")).feature == "private_agent"
+    assert classify_activity(_req("PUT", "/api/admin/wechat-mp")).action == "wechat_mp_config"
+    assert classify_activity(_req("GET", "/api/admin/wechat-mp")) is None
+    assert classify_activity(_req("GET", "/api/admin/wechat-mp/bind-ops-qr/pbind_synthetic")) is None
+    assert classify_activity(_req("GET", "/api/wechat/mp/bind-session/pbind_synthetic")) is None
+    assert classify_activity(_req("POST", "/api/wechat/mp/callback")) is None
     assert classify_activity(_req("GET", "/api/admin/radar-ops")) is None
     assert classify_activity(_req("GET", "/api/admin/billing-ops/summary")) is None
     assert classify_activity(_req("GET", "/api/admin/users")) is None

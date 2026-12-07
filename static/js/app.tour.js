@@ -15,7 +15,7 @@ Object.assign(App, {
       {sel:"#marketIndicatorDock",title:"量价体检与胜率回测",text:"自动解算趋势均线、MACD/RSI 动能、筹码峰分位与 5 日均量特征，支持一句话快测历史 T+5 / T+10 胜率。",proTitle:"换手×量比四象限体检与胜率回测",proText:"自动结合实时换手率、量比、5日均量线站稳态与 60 日高低分位给出四象限与实战口诀诊断，支持一句话快测 T+5 / T+10 胜率并一键跳转全市场选股。"},
       {sel:".icon-rail-btn[data-workbench-view='screener']",gate:"quant_screener",title:"全市场量价换手选股舱",text:"支持「成交量在5日线之上 + 换手率>6% + 量比2.8~3.8」等实战战法一键配参，叠加真阳线防长上影、站上 MA20 与流通市值过滤，秒级扫描沪深京 A 股。"},
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
-      {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并，支持右下角新风向淡入提示与 T0 浏览器桌面通知。"},
+      {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"90 秒轮询财联社、新浪、东财及美联储/SEC 8-K 全球一手源，多源近似快讯自动去重合并。可开启 T0 浏览器通知，或从『微信提醒』绑定个人微信。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
       {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。Agent 设置中可切换入口并选择慢速演示或极速直达。手机可从操作回执打开现场。"},
     ],
@@ -35,6 +35,7 @@ Object.assign(App, {
     radar: [
       {sel:"#radarTopbarPill",title:"顶栏实时风向哨兵",text:"无论在哪个模块看盘，一旦出现 T0 顶层重磅或 T1 产业强催化，顶栏胶囊会第一时间变色提醒。"},
       {sel:".radar-mobile-filters, #radarSidebarInner",title:"重要性分级与全球一手源筛选",text:"按 T0 顶层重磅、T1 强催化、GLOBAL 全球一手源或命中自选池一键过滤噪音。"},
+      {sel:".radar-wechat-btn",title:"微信官方直推",text:"点击『微信提醒』打开私人助理的『个人专属通知』。管理员配置公众号后，可用微信扫码或向公众号发送绑定码，再发一条测试消息确认。"},
       {sel:".radar-warroom__top",title:"24h 外盘资金锚与全球作战简报",text:"顶部实时展示离岸人民币、沪深300、恒科、纳指及 24h WTI油/布油/美黄金/伦铜涨跌（点击直跳外盘详情），每个交易日自动汇总早/午/晚作战简报。"},
       {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"一键交由随行 Agent 推演",text:"在事件剧本底部点击「交给随行 Agent 结合画像推演」，可结合当前真实仓位整理应对纪律。切换工作区后可从底部浮岛或按 ⌘K 继续同一会话，入口可在 Agent 设置中切换。"},
     ],
@@ -88,10 +89,16 @@ Object.assign(App, {
 
   _findVisibleTourTarget: function(sel) {
     if (!sel) return null;
+    var rendered = null;
     for (var el of document.querySelectorAll(sel)) {
-      if (!el.hidden && (typeof el.getClientRects !== 'function' || el.getClientRects().length > 0)) return el;
+      if (el.hidden) continue;
+      if (typeof el.getClientRects !== 'function') return el;
+      var rect = el.getClientRects()[0];
+      if (!rect) continue;
+      if (!rendered) rendered = el;
+      if (rect.right > 0 && rect.bottom > 0 && rect.left < window.innerWidth && rect.top < window.innerHeight) return el;
     }
-    return document.querySelector(sel);
+    return rendered || document.querySelector(sel);
   },
 
   _renderTourStep: function() {

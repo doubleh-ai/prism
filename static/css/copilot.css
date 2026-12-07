@@ -2385,6 +2385,15 @@ details.ref-fold[open] .ref-fold__hint {
   height: 30px;
   font-size: 12px;
 }
+.radar-side-card__notifications {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: 6px;
+}
+.radar-side-card__notifications button {
+  width: auto;
+  padding-inline: 7px;
+}
 .radar-side-section-lbl {
   font-size: 10.5px;
   letter-spacing: 0.8px;
@@ -3704,6 +3713,80 @@ html.dark .intel-reconcile-bar.bad { color: #fca5a5; }
   font-size: 12.5px;
   line-height: 1.55;
   margin-bottom: 14px;
+}
+.pa-wechat-card,
+.pa-advanced-push {
+  padding: 14px;
+  border: 1px solid var(--border, #dfe5da);
+  border-radius: 10px;
+  background: var(--surface, #fff);
+}
+.pa-wechat-card {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.pa-wechat-card h3 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+}
+.pa-wechat-note {
+  margin: 0;
+  color: var(--text2, #53665b);
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.pa-wechat-feedback:empty { display: none; }
+.pa-wechat-bound {
+  margin: 0;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #1f6f54);
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.pa-push-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.pa-advanced-push summary {
+  color: var(--text2, #53665b);
+  font-size: 13px;
+  line-height: 1.55;
+  cursor: pointer;
+}
+.pa-advanced-push .pa-form { margin-top: 12px; }
+.pa-wechat-bind { text-align: center; }
+.pa-wechat-bind__instructions {
+  display: grid;
+  justify-items: center;
+  gap: 9px;
+  margin-bottom: 10px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.pa-wechat-bind__instructions:empty { display: none; }
+.pa-wechat-bind__instructions p { margin: 0; }
+.pa-wechat-bind__qr {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--border, #dfe5da);
+  border-radius: 10px;
+  background: #fff;
+}
+.pa-wechat-bind__code {
+  display: inline-block;
+  font: 700 19px/1.35 var(--mono, monospace);
+  letter-spacing: .15em;
+  color: var(--accent, #1f6f54);
 }
 .pa-form {
   display: flex;

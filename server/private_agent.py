@@ -46,6 +46,7 @@ from starlette.concurrency import run_in_threadpool
 from . import background_monitor, database, event_radar, public_network
 from .auth import is_admin_user, require_account_context, require_admin, require_auth, verify_csrf
 from .database import check_rate_limit, get_db
+from .event_radar import PushProviderLiteral
 from .work_lifecycle import LifecycleError, Manager
 
 log = logging.getLogger("stock-app")
@@ -1421,8 +1422,10 @@ _WECOM_SEEN_MSG_IDS: deque[str] = deque(maxlen=256)
 
 
 def is_wechat_ingest_path(path: str) -> bool:
-    """Exempt signed WeCom callbacks and URL-key webhooks from browser cookie CSRF."""
-    return path == "/api/intel/ingest/wecom" or bool(_INGEST_KEY_PATH_RE.fullmatch(path or ""))
+    """Exempt signed WeChat callbacks and URL-key webhooks from browser cookie CSRF."""
+    return path in {"/api/intel/ingest/wecom", "/api/wechat/mp/callback"} or bool(
+        _INGEST_KEY_PATH_RE.fullmatch(path or "")
+    )
 
 
 def _build_aes_tables() -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
@@ -2166,7 +2169,7 @@ class WatchmanCreateRequest(BaseModel):
 
 class UserPrivatePushRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    provider: str = Field(min_length=2, max_length=32)
+    provider: PushProviderLiteral
     secret: str | None = Field(default=None, max_length=512)
     enabled: bool = True
     bark_level: str = Field(default="timeSensitive", max_length=32)
@@ -2231,6 +2234,8 @@ async def api_delete_watchman(rule_id: str, owner: Owner, request: Request):
 @private_router.put("/push")
 async def api_save_private_push(body: UserPrivatePushRequest, owner: Owner, request: Request):
     verify_csrf(request)
+    if body.provider == "wechat_mp" and body.secret:
+        raise HTTPException(422, "请通过微信扫码或发送绑定码来绑定个人微信")
     try:
         cfg = await run_in_threadpool(
             event_radar.save_user_push_config,

@@ -79,6 +79,8 @@ _SKIP_PREFIXES = (
     "/api/admin/diagnostics",
     "/api/diagnostics/",
     "/api/internal/",
+    "/api/wechat/mp/bind-session/",
+    "/api/admin/wechat-mp/bind-ops-qr/",
 )
 
 _SKIP_PATHS = {
@@ -91,6 +93,8 @@ _SKIP_PATHS = {
     "/api/admin/health",
     "/api/admin/futures-ops",
     "/api/admin/mcp-ops",
+    "/api/wechat/mp/callback",
+    "/api/wechat/mp/status",
 }
 
 
@@ -120,6 +124,17 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return None  # logout is recorded inside auth.logout() before the session is deleted
     if path == "/api/releases":
         return ActivityEventSpec("release", "open_changelog")
+
+    if path == "/api/admin/wechat-mp":
+        return ActivityEventSpec("admin", "wechat_mp_config") if method == "PUT" else None
+    if path == "/api/admin/wechat-mp/test-token":
+        return ActivityEventSpec("admin", "wechat_mp_test_token")
+    if path == "/api/admin/wechat-mp/bind-ops-qr":
+        return ActivityEventSpec("admin", "wechat_mp_bind_ops")
+    if path == "/api/wechat/mp/bind-session":
+        return ActivityEventSpec("private_agent", "wechat_mp_bind")
+    if path == "/api/wechat/mp/unbind":
+        return ActivityEventSpec("private_agent", "wechat_mp_unbind")
 
     if path == "/api/admin/users-batch/quota" and method == "PUT":
         return ActivityEventSpec("admin", "batch_user_quota")
