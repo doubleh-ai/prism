@@ -2,11 +2,12 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from html import escape
 
 import pandas as pd
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
 from server import capabilities
 from server.agent import runtime, store
@@ -145,19 +146,91 @@ def test_scan_params_accept_named_tickers_and_explicit_scope():
 
 
 @pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        (
+            {
+                "trigger_window": None,
+                "min_turnover": None,
+                "wait_seconds": None,
+                "exclude_st": None,
+                "universe": None,
+                "candidate_label": None,
+                "period": None,
+            },
+            (3, 0, 8.0, True),
+        ),
+        (
+            {
+                "trigger_window": "5",
+                "min_turnover": "10000000",
+                "wait_seconds": "6.5",
+                "exclude_st": " FALSE ",
+            },
+            (5, 10000000.0, 6.5, False),
+        ),
+        ({"trigger_window": 3.0, "exclude_st": "TrUe"}, (3, 0, 8.0, True)),
+    ],
+)
+async def test_scan_action_accepts_null_defaults_and_numeric_strings(
+    monkeypatch, test_user, arguments, expected
+):
+    action_id = "screener.scan"
+    spec = WORKBENCH_ACTIONS[action_id]
+
+    async def capture(_context, params, *, emit_intent=None):
+        assert (
+            params.trigger_window,
+            params.min_turnover,
+            params.wait_seconds,
+            params.exclude_st,
+        ) == expected
+        assert type(params.trigger_window) is int
+        assert type(params.exclude_st) is bool
+        assert type(params.wait_seconds) is float
+        if isinstance(arguments.get("min_turnover"), str):
+            assert type(params.min_turnover) is float
+        assert (params.universe, params.candidate_label, params.period) == ("market", "", "1d")
+        return params.model_dump(exclude_unset=True)
+
+    monkeypatch.setitem(WORKBENCH_ACTIONS, action_id, replace(spec, handler=capture))
+    nullable = {"tickers": None, "boards": None, "markets": None}
+    request = {"indicator_ids": ["sample"], **nullable, **arguments}
+    result = await execute_workbench_action({"username": test_user["username"]}, action_id, request)
+    assert result["indicator_ids"] == ["sample"]
+    assert {field: result[field] for field in nullable} == nullable
+    assert request == {"indicator_ids": ["sample"], **nullable, **arguments}
+
+
+@pytest.mark.parametrize(
     "invalid",
     [
+        {"indicator_ids": None},
+        {"unknown": None},
+        {"trigger_window": 3.5},
+        {"trigger_window": True},
+        {"trigger_window": "3.0"},
+        {"trigger_window": "9" * 5000},
         {"min_turnover": True},
         {"wait_seconds": True},
+        {"wait_seconds": "abc"},
+        {"wait_seconds": "1e1"},
+        {"wait_seconds": "9" * 500},
         {"min_turnover": 10**500},
+        {"exclude_st": "1"},
         {"boards": ["unknown"]},
         {"markets": ["sh"]},
         {"tickers": [600895]},
     ],
+    ids=lambda invalid: next(iter(invalid)),
 )
-def test_scan_params_preserve_strict_validation(invalid):
-    with pytest.raises(ValidationError):
-        ScanParams.model_validate({"indicator_id": "sample", **invalid}, strict=True)
+async def test_scan_action_preserves_strict_validation(invalid):
+    with pytest.raises(WorkbenchActionError) as error:
+        await execute_workbench_action(
+            {"username": "fixture"}, "screener.scan", {"indicator_ids": ["sample"], **invalid}
+        )
+    assert error.value.code == "invalid_arguments"
+    assert error.value.details[0]["loc"][0] == next(iter(invalid))
 
 
 def test_focus_and_watchlist_params_normalize_ticker_tokens():
@@ -208,6 +281,12 @@ async def test_navigation_intent_describes_destination(test_user):
     )
     assert result["ui_intent"]["change_kind"] == "navigate"
     assert result["ui_intent"]["summary"] == "切换工作区：期货工作区 · 子面板：global · 标的：HF_CL"
+    defaulted = await execute_workbench_action(
+        {"username": test_user["username"]},
+        "workspace.navigate",
+        {"view": "futures", "tab": None, "symbol": None},
+    )
+    assert defaulted["ui_intent"]["params"] == {"tab": "", "symbol": ""}
 
 
 async def test_watchlist_receipt_keeps_sample_codes_with_long_names(test_user, monkeypatch):

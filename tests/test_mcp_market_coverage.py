@@ -13,6 +13,7 @@ from server.agent.tools import PLATFORM_TOOLS
 from server.database import get_db
 from server.market.clock import MARKET_TZ
 from server.market.models import Fundamentals
+from server.market.provider import ProviderNotFound
 from server.work_lifecycle import Manager
 
 
@@ -358,7 +359,7 @@ async def test_spot_history_publishes_verified_glass_basis_and_missing_dates(mon
 async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_unit_mismatch(
     client, mcp_headers, monkeypatch
 ):
-    from server.market.provider import ProviderNotFound
+    expired_period = (datetime.now(MARKET_TZ).date() - timedelta(days=211)).isoformat()
 
     # 1. Partial missing stocks in ashare_fundamentals
     async def fundamentals_read(code):
@@ -371,8 +372,9 @@ async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_un
                 timestamp=1_800_000_000,
                 pe_ttm=12.5,
                 pb=2.1,
-                roe=15.0,
-                reporting_period="2026-09-30",
+                roe_ttm=0.0,
+                net_profit=0.0,
+                reporting_period=expired_period,
             ),
             False,
         )
@@ -382,8 +384,13 @@ async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_un
     )
     fund_res = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": ["600519", "600999"]})
     assert fund_res["ok"]
-    assert [item["symbol"] for item in fund_res["data"]["items"]] == ["600519"]
-    assert fund_res["data"]["items"][0]["reporting_period"] == "2026-09-30"
+    (fund,) = fund_res["data"]["items"]
+    assert fund["symbol"] == "600519"
+    assert fund["reporting_period"] == expired_period
+    assert fund["reporting_period_expired"] is fund["stale"] is True
+    assert fund["roe"] is None and "roe" in fund["unavailable_fields"]
+    assert fund["roe_ttm"] == fund["net_profit"] == 0.0
+    assert {"roe_ttm", "net_profit"}.isdisjoint(fund["unavailable_fields"])
     assert fund_res["data"]["unavailable_symbols"] == ["600999"]
 
     # 2. Zero warehouse receipt preserved as numeric 0 with unit and report date
@@ -454,6 +461,99 @@ async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_un
     assert bad_unit["data"]["error_code"] == "unit_unverified"
     assert bad_unit["data"]["items"] == []
     assert bad_unit["data"]["aligned_basis"] == []
+
+
+@pytest.mark.parametrize(
+    ("symbol", "overview_has_receipt", "inventory_status", "date_provenance"),
+    [
+        ("TA", True, None, None),
+        ("JM", False, "collected", "reported_date"),
+        ("SI", False, "collected", "request_parameter"),
+        ("SN", False, "inventory_unavailable", None),
+        ("CU", False, "timeout", None),
+        ("AP", True, None, None),
+    ],
+)
+async def test_mcp_futures_snapshot_falls_back_to_collected_warehouse_receipt(
+    client, mcp_headers, monkeypatch, symbol, overview_has_receipt, inventory_status, date_provenance
+):
+    market_date, warehouse_date = "2026-11-30", "2026-11-23"
+    snapshot = {
+        "symbol": symbol,
+        "status": "partial",
+        "warehouse_receipt": {"status": "not_covered"},
+        "coverage": {"continuous_series": "collected", "warehouse_receipt": "not_covered"},
+        "observation_dates": [market_date],
+        "observation_date_gaps": [],
+        "date_alignment": "not_compared",
+        "cached": True,
+    }
+    unit = "手" if symbol in {"JM", "SI"} else "吨"
+    receipt = {
+        "status": "collected",
+        "quantity": 0,
+        "change": -12,
+        "unit": unit,
+        "data_as_of": warehouse_date,
+    }
+    source = {"name": "Fixture", "url": "https://example.com/warehouse"}
+    overview_receipt = {**receipt, "source_url": source["url"]}
+    monkeypatch.setattr(mcp_provider.futures, "snapshot", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(
+        mcp_provider.futures_workspace,
+        "peek_cached_universe",
+        lambda: (
+            {"products": [{"symbol": symbol, "warehouse_receipt": overview_receipt}]}
+            if overview_has_receipt
+            else None
+        ),
+    )
+    inventory = AsyncMock(
+        side_effect=TimeoutError if inventory_status == "timeout" else None,
+        return_value={
+            **receipt,
+            "status": inventory_status,
+            "source": source,
+            "date_provenance": date_provenance,
+            "change_basis": "delta_vs_previous_disclosed_row",
+            "cached": False,
+        },
+    )
+    monkeypatch.setattr(mcp_provider.futures_inventory, "snapshot", inventory)
+
+    response = await _mcp(client, mcp_headers, "futures_snapshot", {"symbol": symbol})
+
+    assert response["ok"]
+    if inventory_status is None:
+        inventory.assert_not_awaited()
+    else:
+        inventory.assert_awaited_once_with(symbol)
+    if inventory_status in {"inventory_unavailable", "timeout"} or symbol == "AP":
+        assert response["data"] == snapshot
+        return
+    data = response["data"]
+    assert data["warehouse_receipt"] == {
+        **overview_receipt,
+        "report_date": warehouse_date,
+        **(
+            {
+                "source_name": source["name"],
+                "date_provenance": date_provenance,
+                "change_basis": "delta_vs_previous_disclosed_row",
+            }
+            if not overview_has_receipt
+            else {}
+        ),
+    }
+    assert data["coverage"]["warehouse_receipt"] == data["status"] == "collected"
+    assert data["cached"] is overview_has_receipt
+    if date_provenance == "request_parameter":
+        assert data["observation_dates"] == [market_date]
+        assert data["observation_date_gaps"] == ["warehouse_receipt"]
+        assert data["date_alignment"] == "unverified"
+    else:
+        assert data["observation_dates"] == [warehouse_date, market_date]
+        assert data["date_alignment"] == "mixed"
 
 
 async def test_mcp_spot_history_items_use_series_unit_and_source_defaults(client, mcp_headers, monkeypatch):

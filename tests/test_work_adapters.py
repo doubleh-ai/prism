@@ -4,7 +4,9 @@ import asyncio
 import threading
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 from server.work_adapters import WorkAdmissionMiddleware, produces_work
 from server.work_lifecycle import KINDS, LifecycleError, Manager, bind_manager, get_manager
@@ -32,6 +34,10 @@ async def receive():
     [
         ("GET", "/api/indicators/universe/summary", True),
         ("GET", "/api/quote/600519", True),
+        ("GET", "/api/market/thermometer", True),
+        ("GET", "/api/market/etf-flows", True),
+        ("GET", "/api/valuation-percentiles", True),
+        ("GET", "/api/valuation-percentiles/600519", True),
         ("GET", "/api/admin/diagnostics", False),
         ("GET", "/api/conversations", False),
         ("POST", "/api/chat/stream", True),
@@ -45,6 +51,91 @@ async def receive():
 )
 def test_finite_work_routes(method, path, expected):
     assert produces_work(method, path) is expected
+
+
+def assert_maintenance_hold(response):
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "maintenance_hold",
+        "detail": "服务维护中，请稍后重试；已有任务仍保留",
+    }
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Retry-After"] == "60"
+
+
+async def test_draining_market_requests_are_held_without_diagnostics(client, auth_cookies, monkeypatch):
+    from server import etf_flows, market_breadth
+    from server.database import get_db
+    from server.main import app
+    from server.market import valuation_percentiles
+
+    async def unexpected_reader(*args, **kwargs):
+        pytest.fail("Market data reader called during drain")
+
+    monkeypatch.setattr(etf_flows, "fetch_etf_share_flows", unexpected_reader)
+    monkeypatch.setattr(market_breadth, "fetch_breadth_summary", unexpected_reader)
+    monkeypatch.setattr(valuation_percentiles, "fetch_equity_valuation_percentiles", unexpected_reader)
+    _, manager = application_manager()
+    monkeypatch.setattr(app.state, "work_manager", manager, raising=False)
+    manager.begin_drain(manager.ticket())
+    client.cookies.update(auth_cookies)
+    try:
+        for path in (
+            "/api/market/thermometer",
+            "/api/market/etf-flows",
+            "/api/valuation-percentiles?symbols=600519",
+            "/api/valuation-percentiles/600519",
+        ):
+            assert_maintenance_hold(await client.get(path))
+        with get_db() as db:
+            assert db.execute("SELECT COUNT(*) FROM diagnostic_events").fetchone()[0] == 0
+    finally:
+        manager.close_development()
+
+
+async def test_activity_returns_maintenance_hold_for_uncaught_lifecycle_error():
+    from server.activity import ActivityMiddleware
+    from server.database import get_db
+
+    app = FastAPI()
+    app.add_middleware(ActivityMiddleware)
+    app.add_middleware(WorkAdmissionMiddleware)
+    _, manager = application_manager()
+    bind_manager(app, manager)
+
+    @app.get("/api/history")
+    async def history():
+        with get_manager().admit("market"):
+            return {"ok": True}
+
+    manager.begin_drain(manager.ticket())
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
+            assert_maintenance_hold(await client.get("/api/history"))
+        with get_db() as db:
+            assert db.execute("SELECT COUNT(*) FROM diagnostic_events").fetchone()[0] == 0
+    finally:
+        manager.close_development()
+
+
+async def test_market_routes_translate_lifecycle_rejection(client, auth_cookies, monkeypatch):
+    from server import etf_flows, market_breadth
+    from server.database import get_db
+
+    async def rejected_reader(*args, **kwargs):
+        raise LifecycleError("work_lifecycle_admission_closed")
+
+    monkeypatch.setattr(etf_flows, "fetch_etf_share_flows", rejected_reader)
+    monkeypatch.setattr(market_breadth, "fetch_breadth_summary", rejected_reader)
+    client.cookies.update(auth_cookies)
+    for path in ("/api/market/thermometer", "/api/market/etf-flows"):
+        response = await client.get(path)
+        assert response.status_code == 503
+        assert response.json() == {"detail": "服务维护中，请稍后重试；已有任务仍保留"}
+    with get_db() as db:
+        assert (
+            db.execute("SELECT 1 FROM diagnostic_events WHERE kind = 'server_exception'").fetchone() is None
+        )
 
 
 @pytest.mark.asyncio

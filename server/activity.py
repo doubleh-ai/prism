@@ -19,6 +19,8 @@ from starlette.requests import ClientDisconnect
 from . import config
 from .database import get_db, record_activity, username_from_request_token
 from .release import APP_VERSION, client_asset_version
+from .work_adapters import maintenance_hold_response
+from .work_lifecycle import LifecycleError
 
 log = logging.getLogger("prism.activity")
 
@@ -443,6 +445,8 @@ class ActivityMiddleware(BaseHTTPMiddleware):
         started = time.perf_counter()
         try:
             response = await call_next(request)
+        except LifecycleError:
+            return maintenance_hold_response()
         except Exception as exc:
             if isinstance(exc, ClientDisconnect) or type(exc).__name__ in {"ClientDisconnect", "EndOfStream"}:
                 raise

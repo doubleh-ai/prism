@@ -838,7 +838,7 @@ async def history(
         },
         "access_method": ACCESS_METHOD,
         "collected_at": max(row["retrieved_at"] for row in rows),
-        "notice": NOTICE,
+        "notice": NOTICE + (futures_basis.COKE_SPECIFICATION_NOTICE if variety == "J" else ""),
         "gaps": _gap_notes(coverage),
         "cache_ttl_seconds": _CACHE_TTL,
         "cached": cache_hit,

@@ -215,6 +215,18 @@ def test_unit_plan_covers_every_mapped_product():
     assert spot.unit_plan("SC") is None
 
 
+async def test_coke_history_replays_the_dated_pair_in_yuan_per_tonne(monkeypatch):
+    _use(monkeypatch, {"2026-11-19": "empty"})
+    history = await spot.history("J0", "2026-11-19", "2026-11-20")
+    assert history["status"] == "collected" and history["unit_conversion"] is None
+    assert [(item["date"], item["price"], item["unit"]) for item in history["observations"]] == [
+        ("2026-11-20", 2070.0, "元/吨")
+    ]
+    assert [(item["date"], item["basis"]) for item in history["aligned_basis"]] == [("2026-11-20", 119.5)]
+    assert [item["date"] for item in history["missing_dates"]] == ["2026-11-19"]
+    assert basis.COKE_SPECIFICATION_NOTICE in history["notice"]
+
+
 async def test_unit_incompatible_product_is_not_converted(monkeypatch):
     _use(monkeypatch)
     monkeypatch.delitem(spot._UNIT_CONVERSIONS, ("元/平方米", "元/吨"))

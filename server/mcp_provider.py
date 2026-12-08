@@ -29,6 +29,7 @@ from . import (
     futures,
     futures_equity_bridge,
     futures_global,
+    futures_inventory,
     futures_spot_history,
     futures_term_structure,
     futures_workspace,
@@ -38,7 +39,7 @@ from . import (
 )
 from .capabilities import FuturesSymbol, FuturesTermStructureArgs, safe_result
 from .database import get_db
-from .event_radar import extract_macro_transmission_tags
+from .event_radar import extract_macro_transmission_tags, extract_policy_authority_tags
 from .internal_tokens import load_tokens
 from .market.clock import MARKET_TZ, in_market_hours
 from .market.factory import get_chain
@@ -390,11 +391,84 @@ async def global_macro_parity(symbol: str | None) -> dict:
 
 
 async def _read_futures_snapshot(symbol: str) -> dict:
+    deadline = asyncio.get_running_loop().time() + _CALL_TIMEOUT - 1
     snapshot = await futures.snapshot(symbol)
     receipt = snapshot.get("warehouse_receipt")
     if isinstance(receipt, dict) and receipt.get("status") == "collected":
         return {**snapshot, "warehouse_receipt": {**receipt, "report_date": receipt.get("data_as_of")}}
-    return snapshot
+
+    # The overview also contains apple warrant forecasts, which are a separate measure.
+    if symbol not in futures_inventory.COVERED:
+        return snapshot
+    overview = futures_workspace.peek_cached_universe() or {}
+    receipt = next(
+        (row.get("warehouse_receipt") for row in overview.get("products", []) if row["symbol"] == symbol),
+        None,
+    )
+    if not _is_collected_receipt(receipt):
+        try:
+            # Preserve the primary snapshot if the supplementary read exhausts the remaining time.
+            async with asyncio.timeout_at(deadline):
+                inventory = await futures_inventory.snapshot(symbol)
+        except TimeoutError:
+            return snapshot
+        if not _is_collected_receipt(inventory):
+            return snapshot
+        if snapshot.get("cached") and not inventory.get("cached"):
+            snapshot = {**snapshot, "cached": False}
+        source = inventory["source"]
+        receipt = {
+            **{
+                key: inventory[key]
+                for key in (
+                    "status",
+                    "quantity",
+                    "change",
+                    "unit",
+                    "data_as_of",
+                    "change_basis",
+                    "date_provenance",
+                )
+                if key in inventory
+            },
+            "source_url": source["url"],
+            "source_name": source.get("name"),
+        }
+
+    report_date = receipt["data_as_of"]
+    receipt = {**receipt, "report_date": report_date}
+    if symbol in futures_inventory.GFEX_SEGMENTS:
+        receipt.setdefault("date_provenance", "request_parameter")
+    result = {**snapshot, "warehouse_receipt": receipt}
+    if coverage := snapshot.get("coverage"):
+        result["coverage"] = {**coverage, "warehouse_receipt": "collected"}
+        if snapshot.get("status") == "partial" and all(
+            status == "collected" for status in result["coverage"].values()
+        ):
+            result["status"] = "collected"
+    if "observation_dates" in snapshot:
+        dates = snapshot["observation_dates"]
+        gaps = snapshot.get("observation_date_gaps", [])
+        if receipt.get("date_provenance") == "request_parameter":
+            result["observation_date_gaps"] = gaps = [*gaps, "warehouse_receipt"]
+        else:
+            result["observation_dates"] = sorted({*dates, report_date})
+        if len(result["observation_dates"]) > 1:
+            result["date_alignment"] = "mixed"
+        elif gaps:
+            result["date_alignment"] = "unverified"
+        elif dates:
+            result["date_alignment"] = "same_day"
+    return result
+
+
+def _is_collected_receipt(receipt) -> bool:
+    return (
+        isinstance(receipt, dict)
+        and receipt.get("status") == "collected"
+        and receipt.get("quantity") is not None
+        and bool(receipt.get("data_as_of"))
+    )
 
 
 async def futures_snapshot_read(symbol: str) -> dict:
@@ -463,10 +537,10 @@ async def _warm_sensor(manager, read):
         return None
 
 
-async def _warm_sensor_stage(manager, *readers):
+async def _warm_sensor_stage(manager, *readers, timeout=12):
     tasks = []
     try:
-        async with asyncio.timeout(12), asyncio.TaskGroup() as group:
+        async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
             for read in readers:
                 if manager.observe()["state"] != "running":
                     break
@@ -502,14 +576,14 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
             partial(global_macro_parity, symbol=None),
         )
         bridge = core[2] if len(core) > 2 else None
-        stocks = list(
-            dict.fromkeys(
-                equity["symbol"]
-                for chain in (bridge or {}).get("chains", [])
-                for equity in chain["equities"]
-                if equity["symbol"] not in etfs
-            )
-        )[: 25 - len(etfs)]
+        probe_stock = "600000"
+        bridge_symbols = (
+            equity["symbol"]
+            for chain in (bridge or {}).get("chains", [])
+            for equity in chain["equities"]
+            if equity["symbol"] not in etfs
+        )
+        stocks = list(dict.fromkeys((probe_stock, *bridge_symbols)))[: 25 - len(etfs)]
         symbols = stocks + etfs
         await _warm_sensor_stage(
             manager,
@@ -517,14 +591,26 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
             partial(ashare_fundamentals, symbols=symbols[:20]),
             partial(ashare_calendar_read, symbols=symbols),
             partial(equity_valuation_percentiles_read, symbols=symbols),
+            # Margin results are also cached by the entire requested symbol tuple.
+            partial(fetch_margin_and_capital_flows, symbols=[probe_stock]),
             partial(etf_share_flows_read, symbols=etfs),
             partial(fetch_margin_and_capital_flows, symbols=symbols[:12]),
         )
-        futures_reads = [partial(futures_term_structure.snapshot, [symbol]) for symbol in ("CU", "RB", "AU")]
+        futures_reads = [
+            partial(futures_snapshot_read, "CU"),
+            partial(
+                ashare_kline_batch,
+                symbols=[probe_stock, "sh000300"],
+                period="daily",
+                limit=30,
+                adjustment="qfq",
+            ),
+            *(partial(futures_term_structure.snapshot, [symbol]) for symbol in ("CU", "RB", "AU")),
+        ]
         if manager.observe()["state"] == "running" and cycle_start - last_spot >= 3600:
             futures_reads.append(partial(futures_spot_history.history, "CU"))
             last_spot = cycle_start
-        await _warm_sensor_stage(manager, *futures_reads)
+        await _warm_sensor_stage(manager, *futures_reads, timeout=_CALL_TIMEOUT)
         cadence = 75 if in_market_hours(datetime.now(MARKET_TZ)) else 900
         await asyncio.sleep(max(0, cadence - (time.monotonic() - cycle_start)))
 
@@ -562,12 +648,20 @@ def radar_recent_events(limit: int, min_tier: str | None = None) -> list[dict]:
         if isinstance(tape_verdict, str) and not _SURROGATE.search(tape_verdict):
             event["tape_verdict"] = tape_verdict
         raw_direction = playbook.get("direction")
+        title = event["title"] or ""
+        body = event.pop("body", None) or ""
+        theme = event.get("theme") or ""
         event.update(
             extract_macro_transmission_tags(
-                event["title"] or "",
-                event.pop("body", None) or "",
-                theme=event.get("theme") or "",
+                title,
+                body,
+                theme=theme,
                 raw_direction=raw_direction if isinstance(raw_direction, str) else "",
+            )
+        )
+        event.update(
+            extract_policy_authority_tags(
+                title, body, source=event["source"] or "", url=event["url"] or "", theme=theme
             )
         )
         events.append(event)
@@ -695,6 +789,58 @@ def reset_tool_telemetry_for_tests() -> None:
     futures_workspace.reset_universe_cache_for_tests()
 
 
+def _has_partial_payload(data: dict) -> bool:
+    for field in (
+        "items",
+        "bars",
+        "observations",
+        "quotes",
+        "equities",
+        "chains",
+        "securities",
+        "futures_wind_vane",
+        "cross_spreads",
+        "leading_sectors",
+        "lagging_sectors",
+    ):
+        value = data.get(field)
+        if isinstance(value, (list, dict)) and value:
+            return True
+
+    latest = data.get("latest")
+    # Futures snapshots can carry an all-null quote object when the series fails.
+    if isinstance(latest, dict) and any(value is not None for value in latest.values()):
+        return True
+
+    for field in (
+        "warehouse_receipt",
+        "exchange_daily",
+        "contract_dates",
+        "exchange_parameters",
+        "fundamental_supply",
+    ):
+        report = data.get(field)
+        if isinstance(report, dict) and report.get("status") == "collected":
+            return True
+
+    margin = data.get("market_margin")
+    if isinstance(margin, dict) and margin and margin.get("status") != "unavailable":
+        return True
+    return any(
+        data.get(field) is not None
+        for field in (
+            "advance_count",
+            "advancers",
+            "decliners",
+            "up_count",
+            "down_count",
+            "sentiment_score",
+            "total_turnover_cny",
+            "turnover_yi",
+        )
+    )
+
+
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
     if isinstance(data, list) and not data:
         return "no_data", "no_data"
@@ -710,8 +856,7 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
         if status == "partial":
             if cache_hit:
                 return "cache_hit", None
-            items = data.get("items")
-            if isinstance(items, list) and items:
+            if _has_partial_payload(data):
                 return "healthy", None
             return "no_data", "partial_unavailable"
         if status in ("unavailable", "spot_history_unavailable", "not_found") or (

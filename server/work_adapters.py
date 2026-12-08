@@ -9,6 +9,21 @@ from starlette.responses import JSONResponse
 
 from .work_lifecycle import LifecycleError, bind_context, get_manager
 
+MAINTENANCE_HOLD_DETAIL = "服务维护中，请稍后重试；已有任务仍保留"
+
+
+def maintenance_hold_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "maintenance_hold", "detail": MAINTENANCE_HOLD_DETAIL},
+        status_code=503,
+        headers={
+            "Cache-Control": "no-store",
+            "Retry-After": "60",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+        },
+    )
+
 
 def async_work(kind, *, block_on_error=False):
     """Keep resource ownership through the original await, including callers outside HTTP."""
@@ -20,7 +35,7 @@ def async_work(kind, *, block_on_error=False):
             try:
                 lease = manager.admit(kind, persist_required=False)
             except LifecycleError:
-                raise HTTPException(503, "服务维护中，请稍后重试；已有任务仍保留") from None
+                raise HTTPException(503, MAINTENANCE_HOLD_DETAIL) from None
             error, result = None, None
             with lease:
                 try:
@@ -54,7 +69,14 @@ def produces_work(method, path):
             "/api/agent/chat/cancel",
         }
     return path.startswith(
-        ("/api/quote/", "/api/fundamentals/", "/api/indicators/universe/", "/api/futures/")
+        (
+            "/api/quote/",
+            "/api/fundamentals/",
+            "/api/indicators/universe/",
+            "/api/futures/",
+            "/api/market/",
+            "/api/valuation-percentiles",
+        )
     ) or path in {
         "/api/quotes",
         "/api/search",
@@ -94,14 +116,5 @@ class WorkAdmissionMiddleware:
     async def held(scope, receive, send):
         # Stay outside Activity/auth/readiness code once sealed: even a nominal
         # read can otherwise write an activity event or open a SQLite connection.
-        response = JSONResponse(
-            {"error": "maintenance_hold", "detail": "服务维护中，请稍后重试；已有任务仍保留"},
-            503,
-            headers={
-                "Cache-Control": "no-store",
-                "Retry-After": "60",
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-            },
-        )
+        response = maintenance_hold_response()
         return await response(scope, receive, send)

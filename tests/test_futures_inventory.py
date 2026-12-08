@@ -633,6 +633,42 @@ async def test_dce_products_read_public_series_with_lot_unit(monkeypatch, symbol
     assert sum(request.url.path == "/app/common/v.js" for request in seen) == 1
 
 
+async def test_dce_latest_warehouse_reads_keep_disclosed_zero_within_thirty_days(monkeypatch):
+    from server import dce_alt
+
+    today = date(2026, 12, 8)
+    monkeypatch.setattr(inventory, "_today", lambda: today)
+    monkeypatch.setattr(dce_alt, "_TOKEN", {"value": "", "expires": 0.0})
+    series = {"60": "2026-11-08", "66": "2026-11-07"}
+
+    def serve(request):
+        if request.url.path == "/app/common/v.js":
+            return httpx.Response(200, headers={"_pcc": "_pcc_" + "a" * 170})
+        assert request.url.params["endDate"] == today.isoformat()
+        reported = series[request.url.params["productId"]]
+        rows = [["2026-12-09", None, 999], [reported, None, 0], ["2026-11-06", None, 4]]
+        return httpx.Response(200, json={"code": 0, "data": {"total": len(rows), "list": rows}})
+
+    monkeypatch.setattr(
+        public_network,
+        "async_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(serve)),
+    )
+    overview = await inventory.latest_exchange_tables(["CS", "FB"], today)
+    assert set(overview) == {"CS"}
+    latest = await inventory.snapshot("CS")
+    assert (latest["quantity"], latest["change"], latest["unit"]) == (0, -4, "手")
+    assert latest["data_as_of"] == overview["CS"]["data_as_of"] == "2026-11-08"
+    assert latest["date_provenance"] == "reported_date"
+    assert latest["source"]["url"] == overview["CS"]["source_url"]
+    assert (await inventory.snapshot("FB"))["error_code"] == "report_not_found"
+    dated = await inventory.snapshot("CS", today.isoformat())
+    assert dated["error_code"] == "report_not_found"
+    async with public_network.async_client() as client:
+        report = await dce_alt.read_report(client, "CS", today, _deadline())
+    assert report["error_code"] == "report_not_found"
+
+
 def test_current_czce_xlsx_covers_added_oilseed_and_petrochemical_sections():
     parsed = parse_czce_xlsx(_fixture("czce_whsheet_20261120.xlsx"), CZCE_DAY)
     segments = parsed["segments"]

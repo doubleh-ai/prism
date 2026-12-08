@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -86,6 +87,23 @@ class WorkbenchActionError(Exception):
 class _Params(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_defaults_to_null_fields(cls, data):
+        if not isinstance(data, dict):
+            return data
+        return {
+            key: value
+            for key, value in data.items()
+            if not (
+                value is None
+                and (field := cls.model_fields.get(key)) is not None
+                and not field.is_required()
+                and field.default_factory is None
+                and field.default is not None
+            )
+        }
+
 
 def _clean_ticker_token(val):
     if isinstance(val, str):
@@ -130,12 +148,28 @@ class ScanParams(_Params):
                 data["indicator_ids"] = [value]
         if isinstance(data.get("tickers"), list):
             data["tickers"] = [_clean_ticker_token(value) for value in data["tickers"]]
+        window = data.get("trigger_window")
+        if type(window) is float and math.isfinite(window) and window.is_integer():
+            data["trigger_window"] = int(window)
+        elif isinstance(window, str) and re.fullmatch(r"[+-]?\d+", window.strip()):
+            # Keep oversized digit strings for strict field validation.
+            with suppress(ValueError):
+                data["trigger_window"] = int(window)
         for field in ("min_turnover", "wait_seconds"):
             value = data.get(field)
             if type(value) is int:
                 # Let the field validator report numbers outside its range.
                 with suppress(OverflowError):
                     data[field] = float(value)
+            elif isinstance(value, str) and re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)", value.strip()):
+                number = float(value)
+                if math.isfinite(number):
+                    data[field] = number
+        exclude_st = data.get("exclude_st")
+        if isinstance(exclude_st, str):
+            value = exclude_st.strip().lower()
+            if value in {"true", "false"}:
+                data["exclude_st"] = value == "true"
         return data
 
     @model_validator(mode="after")

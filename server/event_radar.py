@@ -23,6 +23,7 @@ import logging
 import re
 import sqlite3
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -60,6 +61,10 @@ _SINA_FUTURES_TAPE_URL = "https://hq.sinajs.cn/list=fx_susdcnh,hf_CL,hf_OIL,hf_G
 _MAX_INDEX_BYTES = 2 * 1024 * 1024
 _MAX_STORED_EVENTS = 450
 _CLUSTER_WINDOW_SECONDS = 6 * 3600
+_DOMESTIC_WIRE_TIMEOUT = 4.5
+_OVERSEAS_WIRE_TIMEOUT = 8.5
+_DOMESTIC_FUTURE_TIMEOUT = 6.0
+_OVERSEAS_FUTURE_TIMEOUT = 10.0
 
 # ── Bilingual deterministic anti-noise & tier classification dictionaries ──
 _NOISE_RE = re.compile(
@@ -247,6 +252,96 @@ _MACRO_TRANSMISSION = tuple(
     (name, re.compile(pattern, re.IGNORECASE), assets) for name, pattern, assets in _MACRO_TRANSMISSION_RULES
 )
 _MACRO_THEME_ALIASES = {"rates": "汇率与全球流动性", "AI算力与科技硬件": "AI算力与芯片产业政策"}
+_POLICY_RUMOR_RE = re.compile(
+    r"网传|传闻|市场传言|据传|小作文|未经证实|待核实|真假难辨|(?:尚)?未获官方证实|"
+    r"外媒援引未具名消息人士称[^。!?;\n]*拟"
+)
+_POLICY_GOV_DOMAINS = (
+    "gov.cn",
+    "federalreserve.gov",
+    "sec.gov",
+    "treasury.gov",
+    "ustr.gov",
+    "whitehouse.gov",
+)
+_POLICY_TOP_RE = re.compile(
+    r"政治局(?:会议|常委会|集体学习)|中央经济工作会议|中央金融工作会议|中央财经委员会|"
+    r"中共中央(?:、国务院)?(?:联合)?(?:印发|发布|召开|提出|决定)|国务院常务会议|国常会|"
+    r"国务院全体会议|全国两会|政府工作报告|二十届[一二三四五六七]中全会|"
+    r"全国人大常委会[^。!?;\n]*(?:批准|表决通过|决定)|白宫(?:宣布|发布|签署|声明)|"
+    r"总统(?:签署|宣布)[^。!?;\n]*(?:行政令|关税)|\b(?:White House|Executive Order)\b",
+    re.IGNORECASE,
+)
+_POLICY_MINISTRY_RE = re.compile(
+    r"中国人民银行|央行|财政部|发改委|证监会|金融监管总局|国家金融监督管理总局|国资委|商务部|"
+    r"工信部|工业和信息化部|住建部|住房城乡建设部|医保局|税务总局|海关总署|自然资源部|"
+    r"生态环境部|国家能源局|外汇局|国家外汇管理局|国务院办公厅|国办|国务院关税税则委员会|"
+    r"美联储|美国贸易代表办公室|欧盟委员会|(?<![a-z])"
+    r"(?:FOMC|Federal Reserve|U\.S\. Treasury|OFAC|USTR|SEC)(?![a-z])",
+    re.IGNORECASE,
+)
+_POLICY_DOCUMENT = r"通知|公告|意见|办法|方案|条例|决定|规定|细则|指引|清单|声明|决议|白皮书|政策文件"
+_POLICY_FORMAL_ACTION_RE = re.compile(
+    rf"印发|发布[^。!?;\n]{{0,60}}(?:{_POLICY_DOCUMENT})|正式(?:出台|实施|施行|公布|落地)|"
+    r"宣布\s*(?:降准|降息|加息|下调|上调|加征|减征|取消|豁免|暂停|设立|启动|投放|安排)|"
+    rf"《[^》]{{2,60}}(?:{_POLICY_DOCUMENT}|措施|纲要)》|"
+    r"\b(?:announces?|issues?|publishes?)\b[^.!?;\n]{0,60}\b(?:statement|rule|decision|tariffs?)\b",
+    re.IGNORECASE,
+)
+_POLICY_CONTEXT_RE = re.compile(
+    r"货币政策|财政政策|产业政策|产业扶持|补贴|以旧换新|市值管理|关税|进出口管制|出口管制|"
+    r"集采|反内卷|化债|降准|降息|加息|政策利率|存款准备金率|逆回购利率|流动性合理充裕|"
+    r"特别国债|专项债|债务置换|再贷款|互换便利|政策(?:解读|措施|落实)|"
+    r"\b(?:monetary policy|fiscal policy|tariffs?|export controls?|reserve requirement|rate (?:cuts?|hikes?))\b",
+    re.IGNORECASE,
+)
+_POLICY_THEME_RE = re.compile(
+    r"(?:货币政策|财政政策|产业政策|产业扶持|补贴|以旧换新|市值管理|关税(?:政策)?|出口管制|集采|反内卷|化债)"
+)
+_POLICY_RESTATEMENT_RE = re.compile(r"继续实施|抓好落实|重申|坚持|持续推进|(?:保持|维持).*流动性")
+_POLICY_LOCAL_GOV_RE = re.compile(r"地方政府|[省市区县](?:人民)?政府|行业协会")
+_POLICY_RATE_TERM_RE = re.compile(
+    r"降准|存款准备金率|降息|加息|政策利率|LPR|MLF|逆回购利率|房贷利率|联邦基金利率|首付比例|杠杆比例|"
+    r"关税|税率|印花税|增值税|所得税|赤字率|补贴|报销比例|压减|上调|下调|调降|调升|"
+    r"提高到|降至|加征|减按|\b(?:tariffs?|dut(?:y|ies)|rates?|FOMC\s+(?:cuts?|hikes?))\b",
+    re.IGNORECASE,
+)
+_POLICY_FUND_TERM_RE = re.compile(
+    r"特别国债|专项债|化债|债务置换|地方政府债券|互换便利|SFISF|再贷款|买断式逆回购|"
+    r"逆回购操作|MLF|释放[^。!?;\n]{0,20}资金|投放|统筹安排|中央财政|补贴|额度|配额|"
+    r"规模|大基金|引导基金",
+    re.IGNORECASE,
+)
+_POLICY_DECIMAL = r"\d+(?:,\d{3})*(?:\.\d+)?"
+_POLICY_NUMBER = rf"(?:{_POLICY_DECIMAL}|[零〇一二两三四五六七八九十百千]+)"
+_POLICY_AMOUNT_UNIT = r"万亿元?|亿元?|万元|(?:万亿|亿)?美元|元"
+_POLICY_RATE_RE = re.compile(
+    rf"{_POLICY_NUMBER}\s*(?:%|个百分点|(?:个)?基点|bps?\b|basis points?\b|成(?!交))", re.IGNORECASE
+)
+_POLICY_AMOUNT_RE = re.compile(rf"{_POLICY_NUMBER}\s*(?:{_POLICY_AMOUNT_UNIT})")
+_POLICY_MARKET_NUMBERS_RE = re.compile(
+    r"(?:(?:沪指|深成指|创业板指|上证指数|沪深300|股价|指数|[A-Z]{1,3}\d{3,4}|\d{6})\s*"
+    r"(?:盘中|盘末|收盘)?(?:上涨|下跌|涨|跌|报)|涨停|跌停|收涨|收跌|报)"
+    rf"(?:幅度(?:为)?|幅|逾|达)?\s*{_POLICY_DECIMAL}\s*(?:%|点)|"
+    r"(?:成交额|(?:主力)?(?:资金)?净流[入出]|营收(?:规模)?|净利润|目标价)\s*"
+    r"(?:为|达|至|同比(?:增长|下降))?\s*"
+    rf"{_POLICY_DECIMAL}\s*(?:%|{_POLICY_AMOUNT_UNIT})",
+    re.IGNORECASE,
+)
+_POLICY_OTHER_NUMBERS_RE = re.compile(
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,4}\s*[年月日]|\d{1,2}:\d{2}(?::\d{2})?|"
+    r"[一二三四1-4]季度|\bQ[1-4]\b|(?:近|过去|未来)\s*\d+\s*[年月]|"
+    r"第\s*[一二三四五六七八九十\d]+\s*(?:批|阶段)|十四五|十五五|二十届[一二三四五六七]中全会|"
+    r"新?国九条|(?:301|232)调查|\bSection\s+301\b|\b8-K\b|T\+[01]|7[×x]24|"
+    rf"(?<![A-Za-z\d])[A-Z]{{1,3}}\d{{3,4}}(?![A-Za-z\d])|"
+    rf"(?<!\d)\d{{6}}(?!\d|\.\d|\s*(?:%|{_POLICY_AMOUNT_UNIT}))",
+    re.IGNORECASE,
+)
+_POLICY_CLAUSE_BREAK_RE = re.compile(r"[。!?;\n]+|\.(?=\s|$)")
+_POLICY_COMMA_BREAK_RE = re.compile(r"(?<!\d),|,(?!\d{3}(?!\d))")
+_POLICY_REFUTED_RE = re.compile(r"不属实|消息不实|辟谣|否认")
+_POLICY_NUMBER_CONTEXT_CHARS = 32
+
 _MACRO_RATES_RE = re.compile(r"利率决议|降息|加息|\b(interest rates?|rate (?:cuts?|hikes?))\b", re.IGNORECASE)
 _MACRO_NEGATED_ACTION_RE = re.compile(
     r"(?:不(?:会|再|考虑|排除)?|未(?:能)?|否认|排除)(?:立即|进一步|今年)?(?:降息|加息|减产|增产|加征关税)|"
@@ -1306,6 +1401,83 @@ def extract_macro_transmission_tags(
             }
             for symbol, name, asset_kind in assets
         ],
+    }
+
+
+def _is_official_policy_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+        hostname = (parts.hostname or "").rstrip(".")
+        if parts.scheme not in {"http", "https"} or parts.username is not None:
+            return False
+    except ValueError:
+        return False
+    return any(hostname == domain or hostname.endswith(f".{domain}") for domain in _POLICY_GOV_DOMAINS)
+
+
+def _has_hard_policy_numbers(text: str) -> bool:
+    # Discard quote figures before stripping their identifying tickers.
+    text = _POLICY_MARKET_NUMBERS_RE.sub("。", text)
+    text = _POLICY_OTHER_NUMBERS_RE.sub(" ", text)
+    clauses = []
+    for sentence in _POLICY_CLAUSE_BREAK_RE.split(text):
+        if _POLICY_RUMOR_RE.search(sentence) or _POLICY_REFUTED_RE.search(sentence):
+            clauses.extend(
+                clause
+                for clause in _POLICY_COMMA_BREAK_RE.split(sentence)
+                if not (_POLICY_RUMOR_RE.search(clause) or _POLICY_REFUTED_RE.search(clause))
+            )
+        else:
+            clauses.append(sentence)
+    for clause in clauses:
+        for quantity, term in (
+            (_POLICY_RATE_RE, _POLICY_RATE_TERM_RE),
+            (_POLICY_AMOUNT_RE, _POLICY_FUND_TERM_RE),
+        ):
+            for match in quantity.finditer(clause):
+                start = max(0, match.start() - _POLICY_NUMBER_CONTEXT_CHARS)
+                end = match.end() + _POLICY_NUMBER_CONTEXT_CHARS
+                if term.search(clause[start:end]):
+                    return True
+    return False
+
+
+def extract_policy_authority_tags(
+    title: str, body: str = "", *, source: str = "", url: str = "", theme: str = ""
+) -> dict:
+    """Identify public policy release authority and stated quantitative terms."""
+    title, body, source, theme = (
+        unicodedata.normalize("NFKC", value) for value in (title, body, source, theme)
+    )
+    text = f"{title}\n{body}"
+    official_url = _is_official_policy_url(url)
+    if not official_url and _POLICY_RUMOR_RE.search(text):
+        return {"policy_authority_tier": None, "has_hard_numbers": False}
+
+    policy_context = _POLICY_CONTEXT_RE.search(text) or _POLICY_THEME_RE.fullmatch(theme.strip())
+    formal_action = _POLICY_FORMAL_ACTION_RE.search(text)
+    # SEC's EDGAR feed carries company disclosures as well as public regulatory sources.
+    source_is_ministry = _POLICY_MINISTRY_RE.search(source) and not re.search(
+        r"\b8-K\b", source, re.IGNORECASE
+    )
+    ministry_in_text = _POLICY_MINISTRY_RE.search(text)
+    named_ministry = ministry_in_text or source_is_ministry
+    if _POLICY_TOP_RE.search(text) or (policy_context and _POLICY_TOP_RE.search(source)):
+        tier = "top_leadership"
+    elif named_ministry and (formal_action or (official_url and (policy_context or ministry_in_text))):
+        tier = "ministry_official"
+    elif (
+        policy_context
+        or (named_ministry and _POLICY_RESTATEMENT_RE.search(text))
+        or (formal_action and _POLICY_LOCAL_GOV_RE.search(f"{text}\n{source}"))
+    ):
+        tier = "other_public"
+    else:
+        tier = None
+
+    return {
+        "policy_authority_tier": tier,
+        "has_hard_numbers": tier is not None and _has_hard_policy_numbers(text),
     }
 
 
@@ -3663,19 +3835,19 @@ def poll_once() -> dict[str, object]:
     sources_failed: list[str] = []
 
     def _job_cls():
-        j = _fetch_json_public(_CLS_URL, timeout=4.5)
+        j = _fetch_json_public(_CLS_URL, timeout=_DOMESTIC_WIRE_TIMEOUT)
         return "cls", j is not None, _parse_wire_payload(j, _parse_cls_rows)
 
     def _job_sina():
-        j = _fetch_json_public(_SINA_URL, timeout=4.5)
+        j = _fetch_json_public(_SINA_URL, timeout=_DOMESTIC_WIRE_TIMEOUT)
         return "sina", j is not None, _parse_wire_payload(j, _parse_sina_rows)
 
     def _job_em():
-        j = _fetch_json_public(_EASTMONEY_URL, timeout=4.5)
+        j = _fetch_json_public(_EASTMONEY_URL, timeout=_DOMESTIC_WIRE_TIMEOUT)
         return "eastmoney", j is not None, _parse_wire_payload(j, _parse_eastmoney_rows)
 
     def _job_fed():
-        b = _fetch_bytes_public(_FED_RSS_URL, timeout=4.5)
+        b = _fetch_bytes_public(_FED_RSS_URL, timeout=_OVERSEAS_WIRE_TIMEOUT)
         return (
             "fed",
             b is not None,
@@ -3683,8 +3855,11 @@ def poll_once() -> dict[str, object]:
         )
 
     def _job_cnbc():
-        b1 = _fetch_bytes_public(_CNBC_WORLD_RSS_URL, timeout=4.5)
-        b2 = _fetch_bytes_public(_CNBC_TECH_RSS_URL, timeout=4.5)
+        # Run both requests concurrently within the shared CNBC wait budget.
+        with ThreadPoolExecutor(max_workers=2) as cnbc_pool:
+            world = cnbc_pool.submit(_fetch_bytes_public, _CNBC_WORLD_RSS_URL, timeout=_OVERSEAS_WIRE_TIMEOUT)
+            tech = cnbc_pool.submit(_fetch_bytes_public, _CNBC_TECH_RSS_URL, timeout=_OVERSEAS_WIRE_TIMEOUT)
+            b1, b2 = world.result(), tech.result()
         rows = _parse_wire_payload(
             b1, _parse_rss_feed, source_label="CNBC 全球宏观", prefix="cnbcw", limit=12
         )
@@ -3696,7 +3871,7 @@ def poll_once() -> dict[str, object]:
     def _job_sec():
         b = _fetch_bytes_public(
             _SEC_8K_ATOM_URL,
-            timeout=4.5,
+            timeout=_OVERSEAS_WIRE_TIMEOUT,
             headers={
                 "User-Agent": "PrismResearch/1.0 (contact@prism-research.org)",
                 "Accept": "application/atom+xml,application/xml,*/*",
@@ -3718,8 +3893,11 @@ def poll_once() -> dict[str, object]:
         }
         tape_fut = pool.submit(fetch_cross_market_tape, force=True)
         for f, name in futs.items():
+            timeout = (
+                _OVERSEAS_FUTURE_TIMEOUT if name in {"fed", "cnbc", "sec8k"} else _DOMESTIC_FUTURE_TIMEOUT
+            )
             try:
-                name, fetch_ok, rows = f.result(timeout=6.0)
+                name, fetch_ok, rows = f.result(timeout=timeout)
             except Exception:
                 fetch_ok, rows = False, []
             if fetch_ok:

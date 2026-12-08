@@ -49,6 +49,7 @@ NOTICE = (
     "交割价；基差为同日现货均价减主力期货价，来源披露的现期差仅用于核对。"
     "未做估算、单位换算或用其他日期替代。"
 )
+COKE_SPECIFICATION_NOTICE = "生意社披露的焦炭现货为一级冶金焦，期货规格介于一、二级之间，现期差仅供参考。"
 
 # Mapped table rows, keyed by our futures symbol. The value is the exchange
 # group title and the product name as printed by the source, after stripping a
@@ -85,6 +86,7 @@ BASIS_PRODUCTS = {
     "UR": ("郑州商品交易所", "尿素"),
     "SA": ("郑州商品交易所", "纯碱"),
     "JM": ("大连商品交易所", "焦煤"),
+    "J": ("大连商品交易所", "焦炭"),
     "PP": ("大连商品交易所", "聚丙烯"),
     "V": ("大连商品交易所", "聚氯乙烯"),
     "A": ("大连商品交易所", "豆一"),
@@ -122,7 +124,6 @@ UNCOVERED_REASONS = {
     "FU": "高硫燃料油保税船燃现货与内盘现期报价映射尚未接入核验",
     "BR": "丁二烯橡胶同日同规格现期报价映射尚未接入核验",
     "AD": "铸造铝合金同日同规格现期报价映射尚未接入核验",
-    "J": "焦炭港口准一级冶金焦同规格现期报价映射尚未接入核验",
     "RR": "粳米同日同规格现期报价映射尚未接入核验",
     "L": "聚乙烯LLDPE同日同规格现期报价映射尚未接入核验",
     "EG": "乙二醇同日同规格现期报价映射尚未接入核验",
@@ -604,6 +605,8 @@ async def snapshot(symbol: str, observed: str | None = None) -> dict:
         "cache_ttl_seconds": _CACHE_TTL,
         "cached": False,
     }
+    if symbol == "J":
+        value["notice"] = COKE_SPECIFICATION_NOTICE
     _remember(key, _CACHE_TTL, value)
     return value
 
@@ -625,6 +628,7 @@ def _basis_section(observation: dict, quote: str):
     basis = futures._evidence_number(observation["basis"])
     published = futures._evidence_number(observation["source_published_basis"])
     direction = _DIRECTIONS[observation["basis_direction"]]
+    specification = [COKE_SPECIFICATION_NOTICE] if observation["symbol"] == "J" else []
     return futures._evidence_page(
         "spot_futures_basis",
         "现货价、主力期货价与基差",
@@ -638,6 +642,7 @@ def _basis_section(observation: dict, quote: str):
             f"基差方向 {direction}",
             f"来源披露的主力合约现期差 {published} {quote}（与现货减主力期货核对一致）",
             "现货口径 生意社现货均价，不是交易所结算价或交割价",
+            *specification,
         ],
     )
 

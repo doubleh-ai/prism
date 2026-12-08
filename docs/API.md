@@ -109,14 +109,14 @@ advertises every tool as read-only and non-destructive.
 | `market_breadth_sentiment` | Optional `include_sectors` (default `true`). | Shanghai, Shenzhen and Beijing A-share advance/decline breadth, regular price-limit statistics, turnover and 20-session baseline, intraday volume pace (`intraday_vol_pace_ratio`), volume-price divergence (`volume_price_divergence`), weighted sentiment score, and optional industry leaders and laggards. The Sina industry fallback requires matching Sina index dates. Includes methodology, date, provenance, and unavailable fields. |
 | `margin_and_capital_flows` | Optional `symbols` (1–30 six-digit stock or ETF codes) and `days` (5–60, default 20 disclosure observations). | `market_margin` gives Shanghai and Shenzhen financing balance and its 5- and 20-session changes. Optional per-security rows give financing balance, 5- and 20-session net financing buys, same-day `margin_buy_turnover_pct`, provider-reported main net inflow when available, and a crowding tag. |
 | `futures_term_structure` | Optional `symbols` (1–20 domestic futures varieties). Omission selects 16 core varieties. | Near, dominant and deferred contract prices, spread percentage, linear annualized long roll yield, and warehouse receipt coverage. Restricted or uncovered exchange reports can fall back to same-session Sina settlement or closing quotes. Convertible receipts must match the official settlement date. Sina curves can use receipts up to three calendar days older, with both dates reported. |
-| `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. |
+| `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. Recent events also include `policy_authority_tier` and `has_hard_numbers` as described below. |
 | `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
 | `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
 | `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, and optional `as_of`. | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
 | `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and `symbol` (uppercase futures code or six-digit A-share stock code, optionally prefixed with `sh`, `sz`, or `bj`). Omit both for all chains. | Chain metadata and source, `linked_futures`, upstream and downstream futures, margin observations or previews, and deduplicated linked equities. Every equity includes its role, stage, chain identity, primary `linked_future`, all `linked_futures` and quote availability. Queries with no matching chain return `not_found`. |
 | `futures_wind_vane` | Optional `limit` (1–96, default 12). | Representative futures quotes and spot basis previews. When a warehouse receipt is collected, `warehouse_receipt` includes its quantity, change, unit, observation date, and source URL. |
-| `futures_snapshot` | Futures `symbol`. | Research snapshot for a single variety. A collected `warehouse_receipt` preserves numeric `quantity`, including zero, `unit`, and `data_as_of`, and uses the same observation date in `report_date`. |
+| `futures_snapshot` | Futures `symbol`. | Research snapshot for a single variety. If the direct warehouse report is unavailable for a covered product, Prism uses a collected report from the cached overview or the inventory reader. `warehouse_receipt` preserves numeric `quantity`, including zero, `change`, `unit`, `source_url`, and `data_as_of`, and uses the same date in `report_date`. |
 | `dragon_tiger_overview` | `kind` (`ashare`, `futures`, `both`, default `both`), optional A-share `date` (`YYYY-MM-DD`), and `limit` (1–40 per list, default 15). | The requested `ashare` and/or `futures` sections include observation dates and public sources. `ashare` preserves disclosure summaries and flags for institutional buying and retail concentration. `futures` preserves member positioning changes. |
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
 | `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices in `items` and `observations`, plus `aligned_basis` and `missing_dates`. Each `items` row includes `date`, `price`, `unit`, and `source`. Basis uses observations aligned by date and unit. Unverified units yield `unit_unverified`. Each array is bounded by `limit`. |
@@ -130,6 +130,14 @@ more than 210 days before the current Shanghai date sets both
 `reporting_period_expired` and `stale` to `true`. A valid date within the limit
 sets `reporting_period_expired` to `false`. A missing or unparseable date leaves
 `reporting_period_expired` null.
+
+Radar events include `policy_authority_tier` with values `top_leadership`
+(top-level meetings and directives), `ministry_official` (formal ministry,
+central bank or regulator releases), `other_public` (other public policy news
+and commentary), or `null`. The boolean `has_hard_numbers` marks explicit rates,
+ratios, or funding amounts tied to a public policy measure. Dates, policy and
+security identifiers, and market figures are excluded. Unverified reports from
+non-official domains have a null tier and `has_hard_numbers: false`.
 
 Supply chains report `source` as `Prism 跨市场产业链图谱` and
 `midcap_price_band_cny` as `[5.0, 80.0]`. The equity field
@@ -939,8 +947,8 @@ The research workspace and Native `futures_snapshot`, `futures_inventory`,
 Use `GET /api/futures/products` for the catalog and
 `GET /api/futures/panel/catalog` for supported dimensions. DCE continuous
 series come from the existing Sina daily K-line path because the DCE site
-rejects automated requests; M/C/I/P warehouse inventory comes from a public
-99期货 series (see `futures_inventory`). Its public cache retains
+rejects automated requests. Mapped DCE varieties use the public 99期货 warehouse
+series (see `futures_inventory`). The public cache retains
 collection time. Continuous series are not executable contracts; missing
 fundamentals and capital flow are explicit. The research Agent has no trading tools. Feedback accepts `futures` and
 `preferences` among its registered feature names.
@@ -948,11 +956,14 @@ fundamentals and capital flow are explicit. The research Agent has no trading to
 The read-only `futures_inventory` tool accepts all registered
 products plus an optional `date` (`YYYY-MM-DD`). It returns the product's
 warrant quantity, daily change, source URL and data date from the official
-exchange warrant report (SHFE/INE 2016 onwards, CZCE 2017 onwards). DCE
-M/C/I/P instead read the public 99期货 warrant series, which is labelled as a
+exchange warrant report (SHFE/INE 2016 onwards, CZCE 2017 onwards). Mapped DCE
+varieties read the public 99期货 warrant series, which is labelled as a
 secondary source, keeps the disclosed lot unit (`unit: "手"`) without tonne
 conversion, and publishes no same-day change, so `change` is the difference to
 the previous disclosed row (`change_basis: delta_vs_previous_disclosed_row`).
+For the latest DCE observation, the reader looks back up to 30 calendar days
+and preserves the actual disclosure date and reported zero quantities. A
+request with a specific `date` reads that date only.
 Products without a mapped physical warrant series return an explicit
 `inventory_unavailable` with a reason; quantities are never estimated,
 aggregated or filled with zero. Collected
@@ -987,7 +998,9 @@ its spot is quoted per square metre while its futures price is per tonne. Produc
 unavailable result carries no prices, is never estimated, unit-converted or
 substituted from another date. Collected observations become original
 market-data documents through the existing evidence ledger with access method
-`futures_basis`, keyed by product and data date.
+`futures_basis`, keyed by product and data date. For coke (`J`), the source
+quotes both prices in CNY per tonne and discloses the difference in spot and
+futures grades. The basis and historical replay include that source note.
 
 The read-only `futures_spot_history` tool takes a product code or continuous
 contract plus required `start_date`/`end_date` (`YYYY-MM-DD`) and returns the

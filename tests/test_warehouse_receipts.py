@@ -12,7 +12,7 @@ from server import warehouse_receipts as receipts
 DAY = date(2026, 10, 30)
 
 
-def sample():
+def sample(title="铜", quantity=17):
     def table(title, number):
         return f"""
             <table class="el-table_table">
@@ -24,7 +24,7 @@ def sample():
     return (
         '<div id="stock"><table class="content_intro"><tr><td>2026-10-30 2026年 第198期</td></tr></table>'
         + table("铜(BC)", 123)
-        + table("铜", 17)
+        + table(title, quantity)
         + "</div>"
     )
 
@@ -43,6 +43,27 @@ async def test_exact_exchange_total_uses_bar_date_and_separates_bonded_copper():
         "吨",
     )
     assert result["data_as_of"] == DAY.isoformat() and result["source_url"].endswith("20261030/ZH/all.html")
+
+
+@pytest.mark.parametrize(
+    "symbol,title",
+    [
+        ("SN", "锡"),
+        ("AO", "氧化铝(仓库)"),
+        ("HC", "热轧卷板(仓库)"),
+        ("SS", "不锈钢(仓库)"),
+        ("SP", "纸浆(仓库)"),
+    ],
+)
+async def test_added_shfe_products_read_the_dated_warehouse_total(symbol, title):
+    def serve(request):
+        assert str(request.url) == receipts.report_url(DAY)
+        return httpx.Response(200, text=sample(title, 0))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
+        result = await receipts.read_report(client, symbol, DAY, asyncio.get_running_loop().time() + 3)
+    assert result["status"] == "collected" and result["data_as_of"] == DAY.isoformat()
+    assert (result["table"], result["row"], result["quantity"], result["unit"]) == (title, "总计", 0, "吨")
 
 
 @pytest.mark.parametrize(
