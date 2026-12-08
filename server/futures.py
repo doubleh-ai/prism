@@ -411,7 +411,7 @@ PRODUCTS = {
 }
 _cache = {}
 _SERIES_HISTORY: dict[str, tuple[float, list[dict]]] = {}
-_slots = asyncio.Semaphore(2)
+_slots = asyncio.Semaphore(10)
 
 
 def series_history(symbol: str, *, max_age: float = 3600.0) -> list[dict] | None:

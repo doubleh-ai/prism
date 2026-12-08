@@ -1,8 +1,7 @@
-"""Tencent + Sina direct-HTTP market data provider (from TradingAgents-astock).
+"""Tencent quote and public financial data provider.
 
-Uses Tencent qt.gtimg.cn for real-time quotes and Sina for daily K-line and
-disclosed financial indicators. Release acceptance checks their actual
-reachability separately from this provider implementation.
+Uses Tencent for real-time quotes, Sina for daily K-line and financial
+indicators, and Eastmoney for quarterly financial reports.
 """
 
 import asyncio
@@ -15,6 +14,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections import OrderedDict
 from datetime import date, datetime
 
 from .. import public_network
@@ -29,6 +29,17 @@ log = logging.getLogger("stock-app")
 _TENCENT_URL = "https://qt.gtimg.cn/q="
 _SINA_INDICATORS_URL = "https://hq.sinajs.cn/list="
 _SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"([^"\r\n]*)"')
+_EASTMONEY_FINANCIALS_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+_EASTMONEY_FINANCIALS_COLUMNS = (
+    "SECURITY_CODE,REPORT_DATE,REPORT_YEAR,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
+    "DJD_DEDUCTDPNP_YOY,PARENTNETPROFIT,ROEJQ,TOTAL_EQUITY_PK"
+)
+_QUARTER_BY_END = {(3, 31): 1, (6, 30): 2, (9, 30): 3, (12, 31): 4}
+_FINANCIALS_TIMEOUT = 2.5
+_FINANCIALS_TTL = 600.0
+_FINANCIALS_CACHE_LIMIT = 4096
+_FINANCIALS_CACHE: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+_FINANCIALS_LOCK = threading.Lock()
 _SINA_KLINE_URL = (
     "https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData"
 )
@@ -46,6 +57,9 @@ _FACTOR_TTL = 600.0
 # Continuous futures codes (product letters + "0") are not A-share tickers.
 _FUTURES_CONTINUOUS_RE = re.compile(r"^[A-Za-z]{1,2}0$")
 _EXCHANGE_TRADED_FUND_RE = re.compile(r"(?:5[01268][0-9]{4}|159[0-9]{3}|16[0-9]{4})")
+_ASHARE_EQUITY_RE = re.compile(
+    r"(?:00[0-9]{4}|30[01][0-9]{3}|60[0-9]{4}|68[89][0-9]{3}|[48][0-9]{5}|92[0-9]{4})"
+)
 MAX_BODY_BYTES = 2 * 1024 * 1024
 MAX_FUTURES_BODY_BYTES = 4 * 1024 * 1024
 
@@ -146,21 +160,49 @@ def _fetch_tencent_quotes(codes: list[str], timeout: float = 8) -> dict:
     return result
 
 
-def _finite_float(raw: str) -> float | None:
+def _finite_float(raw: str | int | float | None) -> float | None:
+    if isinstance(raw, bool):
+        return None
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return value if math.isfinite(value) else None
 
 
-def _fetch_sina_financial_indicators(tickers: list[str], timeout: int = 4) -> dict[str, dict]:
+def _cached_financials(source: str, tickers: list[str]) -> dict[str, dict]:
+    now = time.monotonic()
+    result = {}
+    with _FINANCIALS_LOCK:
+        for ticker in tickers:
+            key = (source, ticker)
+            cached = _FINANCIALS_CACHE.get(key)
+            if cached is not None and now - cached[0] < _FINANCIALS_TTL:
+                _FINANCIALS_CACHE.move_to_end(key)
+                result[ticker] = cached[1].copy()
+    return result
+
+
+def _store_financials(source: str, rows: dict[str, dict]) -> None:
+    now = time.monotonic()
+    with _FINANCIALS_LOCK:
+        for ticker, row in rows.items():
+            key = (source, ticker)
+            _FINANCIALS_CACHE[key] = (now, row.copy())
+            _FINANCIALS_CACHE.move_to_end(key)
+        while len(_FINANCIALS_CACHE) > _FINANCIALS_CACHE_LIMIT:
+            _FINANCIALS_CACHE.popitem(last=False)
+
+
+def _fetch_sina_financial_indicators(tickers: list[str], timeout: float = 2.5) -> dict[str, dict]:
     """Read disclosed equity financials in batches, and keep valuation reads usable offline."""
-    symbols = [
-        _sina_symbol(ticker)
+    codes = [
+        ticker
         for ticker in dict.fromkeys(tickers)
         if re.fullmatch(r"[0-9]{6}", ticker) and not _EXCHANGE_TRADED_FUND_RE.fullmatch(ticker)
     ]
+    cached = _cached_financials("sina", codes)
+    symbols = [_sina_symbol(ticker) for ticker in codes if ticker not in cached]
     result = {}
     for offset in range(0, len(symbols), 50):
         batch = symbols[offset : offset + 50]
@@ -182,7 +224,7 @@ def _fetch_sina_financial_indicators(tickers: list[str], timeout: int = 4) -> di
                 continue
             report = parts[39].split("|")
             period = report[0]
-            if len(report) < 4 or not re.fullmatch(r"20\d{6}", period):
+            if len(report) < 2 or not re.fullmatch(r"20\d{6}", period):
                 continue
             try:
                 reporting_period = date.fromisoformat(period).isoformat()
@@ -193,14 +235,140 @@ def _fetch_sina_financial_indicators(tickers: list[str], timeout: int = 4) -> di
             result[ticker] = {
                 "reporting_period": reporting_period,
                 "net_profit": _finite_float(report[1]),
-                "revenue": _finite_float(report[3]),
+                "revenue": _finite_float(report[3]) if len(report) > 3 else None,
                 "roe": roe if roe is not None else _finite_float(parts[16]),
                 "original_source_url": (
                     "https://vip.stock.finance.sina.com.cn/corp/go.php/"
                     f"vFD_FinancialGuideLine/stockid/{ticker}/displaytype/4.phtml"
                 ),
             }
-    return result
+    _store_financials("sina", result)
+    return {**cached, **result}
+
+
+def _compute_quarterly_inflection(rows: list[dict]) -> dict:
+    """Calculate quarterly profit comparisons and trailing ROE from cumulative disclosures."""
+    quarters = {}
+    for row in rows:
+        try:
+            period = datetime.fromisoformat(str(row.get("REPORT_DATE", ""))).date()
+        except ValueError:
+            continue
+        quarter = _QUARTER_BY_END.get((period.month, period.day))
+        if quarter is not None:
+            quarters.setdefault((period.year, quarter), (period.isoformat(), row))
+    if not quarters:
+        return {}
+
+    def amount(year: int, quarter: int, field: str) -> float | None:
+        return _finite_float(quarters.get((year, quarter), (None, {}))[1].get(field))
+
+    def single_quarter(year: int, quarter: int) -> float | None:
+        current = amount(year, quarter, "KCFJCXSYJLR")
+        if current is None or quarter == 1:
+            return current
+        previous = amount(year, quarter - 1, "KCFJCXSYJLR")
+        return _finite_float(current - previous) if previous is not None else None
+
+    year, quarter = max(quarters)
+    period, latest = quarters[year, quarter]
+    current = single_quarter(year, quarter)
+    previous = single_quarter(year, quarter - 1) if quarter > 1 else single_quarter(year - 1, 4)
+    prior_year = single_quarter(year - 1, quarter)
+    yoy = _finite_float(latest.get("DJD_DEDUCTDPNP_YOY"))
+    if yoy is None and current is not None and prior_year is not None and prior_year != 0:
+        yoy = _finite_float((current - prior_year) / abs(prior_year) * 100.0)
+    turnaround = None
+    if current is not None and (previous is not None or prior_year is not None):
+        turnaround = current > 0 and any(value is not None and value < 0 for value in (previous, prior_year))
+
+    net_profit = _finite_float(latest.get("PARENTNETPROFIT"))
+    roe = _finite_float(latest.get("ROEJQ"))
+    ttm_profit = net_profit if quarter == 4 else None
+    if quarter != 4 and net_profit is not None:
+        prior_annual_profit = amount(year - 1, 4, "PARENTNETPROFIT")
+        prior_ytd_profit = amount(year - 1, quarter, "PARENTNETPROFIT")
+        if prior_annual_profit is not None and prior_ytd_profit is not None:
+            ttm_profit = _finite_float(net_profit + prior_annual_profit - prior_ytd_profit)
+
+    equity = _finite_float(latest.get("TOTAL_EQUITY_PK"))
+    if (equity is None or equity <= 0) and net_profit is not None and roe is not None:
+        roe_fraction = roe / 100.0
+        equity = _finite_float(net_profit / roe_fraction) if roe_fraction else None
+    roe_ttm = (
+        _finite_float(ttm_profit / equity * 100.0)
+        if ttm_profit is not None and equity is not None and equity > 0
+        else None
+    )
+    if roe_ttm is None and quarter == 4:
+        roe_ttm = roe
+    return {
+        "latest_quarter": f"{year}Q{quarter}",
+        "report_period": period,
+        "deducted_net_profit_yoy_pct": round(yoy, 4) if yoy is not None else None,
+        "profit_turnaround": turnaround,
+        "roe_ttm": round(roe_ttm, 4) if roe_ttm is not None else None,
+        "reporting_period": period,
+        "net_profit": net_profit,
+        "roe": roe,
+    }
+
+
+def _fetch_eastmoney_quarterly_batch(batch: list[str], timeout: float) -> dict[str, dict]:
+    quoted = ",".join(f'"{ticker}"' for ticker in batch)
+    params = {
+        "reportName": "RPT_F10_FINANCE_MAINFINADATA",
+        "columns": _EASTMONEY_FINANCIALS_COLUMNS,
+        "filter": f"(SECURITY_CODE in ({quoted}))",
+        "pageNumber": "1",
+        "pageSize": str(max(30, len(batch) * 6)),
+        "sortTypes": "-1",
+        "sortColumns": "REPORT_DATE",
+    }
+    req = urllib.request.Request(
+        f"{_EASTMONEY_FINANCIALS_URL}?{urllib.parse.urlencode(params)}",
+        headers={"Referer": "https://data.eastmoney.com", "User-Agent": "Mozilla/5.0"},
+    )
+    try:
+        payload = json.loads(_fetch_public(req, timeout))
+    except Exception:
+        return {}
+    report = (
+        payload.get("result") if isinstance(payload, dict) and payload.get("success", True) is True else None
+    )
+    rows = report.get("data") if isinstance(report, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    by_ticker = {ticker: [] for ticker in batch}
+    for row in rows:
+        ticker = row.get("SECURITY_CODE") if isinstance(row, dict) else None
+        if isinstance(ticker, str) and ticker in by_ticker:
+            by_ticker[ticker].append(row)
+    out = {}
+    for ticker, stock_rows in by_ticker.items():
+        computed = _compute_quarterly_inflection(stock_rows)
+        if computed:
+            out[ticker] = computed
+    return out
+
+
+def _fetch_eastmoney_quarterly_financials(tickers: list[str], timeout: float = 2.5) -> dict[str, dict]:
+    codes = [ticker for ticker in dict.fromkeys(tickers) if _ASHARE_EQUITY_RE.fullmatch(ticker)]
+    cached = _cached_financials("eastmoney", codes)
+    missing = [ticker for ticker in codes if ticker not in cached]
+    # Eastmoney datacenter rejects `in (...)` filters larger than 5 symbols with code 9701.
+    batches = [missing[offset : offset + 5] for offset in range(0, len(missing), 5)]
+    result = {}
+    if len(batches) == 1:
+        result.update(_fetch_eastmoney_quarterly_batch(batches[0], timeout))
+    elif batches:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+            for chunk in pool.map(lambda b: _fetch_eastmoney_quarterly_batch(b, timeout), batches):
+                result.update(chunk)
+    _store_financials("eastmoney", result)
+    return {**cached, **result}
 
 
 def _safe_nonneg_float(raw) -> float | None:
@@ -254,7 +422,7 @@ def parse_tencent_quote_metrics(fields: list[str]) -> dict[str, float | int | st
 
 
 class TencentProvider:
-    """Tencent + Sina direct-HTTP market data provider."""
+    """Direct-HTTP provider for Tencent quotes and public financial disclosures."""
 
     name = "tencent"
 
@@ -496,44 +664,74 @@ class TencentProvider:
     async def get_fundamentals(self, ticker: str) -> Fundamentals:
         if is_futures_continuous_ticker(ticker):
             raise ProviderUnavailable("tencent: fundamentals not applicable to futures")
-        quotes, financials = await self._fetch_fundamentals_sources([ticker])
+        quotes, financials, quarterly = await self._fetch_fundamentals_sources([ticker])
         if ticker not in quotes:
             raise ProviderNotFound(f"tencent: no fundamentals quote for {ticker}")
-        return self._parse_fundamentals(ticker, quotes[ticker], financials.get(ticker))
+        return self._parse_fundamentals(ticker, quotes[ticker], financials.get(ticker), quarterly.get(ticker))
 
     async def get_fundamentals_batch(self, tickers: list[str]) -> dict[str, Fundamentals]:
         symbols = [ticker for ticker in dict.fromkeys(tickers) if not is_futures_continuous_ticker(ticker)]
         if not symbols:
             return {}
-        quotes, financials = await self._fetch_fundamentals_sources(symbols)
+        quotes, financials, quarterly = await self._fetch_fundamentals_sources(symbols)
         result = {}
         for ticker in symbols:
             if ticker not in quotes:
                 continue
             try:
-                result[ticker] = self._parse_fundamentals(ticker, quotes[ticker], financials.get(ticker))
+                result[ticker] = self._parse_fundamentals(
+                    ticker, quotes[ticker], financials.get(ticker), quarterly.get(ticker)
+                )
             except (ProviderUnavailable, ValueError):
                 continue
         return result
 
     @staticmethod
-    async def _fetch_fundamentals_sources(tickers: list[str]) -> tuple[dict, dict[str, dict]]:
+    async def _fetch_fundamentals_sources(
+        tickers: list[str],
+    ) -> tuple[dict, dict[str, dict], dict[str, dict]]:
         manager = get_manager()
-        quote_fetch = manager.run_blocking("market", _fetch_tencent_quotes, tickers, 8)
+        quote_fetch = manager.run_blocking("market", _fetch_tencent_quotes, tickers, 3.0)
         if all(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) for ticker in tickers):
-            return await quote_fetch, {}
-        quotes, financials = await asyncio.gather(
+            return await quote_fetch, {}, {}
+
+        async def optional_fetch(fetch):
+            try:
+                async with asyncio.timeout(_FINANCIALS_TIMEOUT):
+                    return await manager.run_blocking("market", fetch, tickers, _FINANCIALS_TIMEOUT)
+            except Exception:
+                return {}
+
+        quotes, financials, quarterly = await asyncio.gather(
             quote_fetch,
-            manager.run_blocking("market", _fetch_sina_financial_indicators, tickers, 4),
+            optional_fetch(_fetch_sina_financial_indicators),
+            optional_fetch(_fetch_eastmoney_quarterly_financials),
         )
-        return quotes, financials
+        return quotes, financials, quarterly
 
     def _parse_fundamentals(
-        self, ticker: str, fields: list[str], fin_extra: dict | None = None
+        self,
+        ticker: str,
+        fields: list[str],
+        fin_extra: dict | None = None,
+        quarter_extra: dict | None = None,
     ) -> Fundamentals:
         name = fields[1] if len(fields) > 1 and fields[1] else ticker
         is_fund = bool(_EXCHANGE_TRADED_FUND_RE.fullmatch(ticker) or "ETF" in name.upper())
-        financials = {} if is_fund or fin_extra is None else fin_extra
+        financials = {}
+        accounting_scope = "腾讯实时行情估值快照"
+        if fin_extra and not is_fund:
+            financials.update({field: value for field, value in fin_extra.items() if value is not None})
+            accounting_scope += "及新浪财经披露财务指标"
+        if quarter_extra and not is_fund:
+            for field, value in quarter_extra.items():
+                financials.setdefault(field, value)
+            financials.setdefault(
+                "original_source_url",
+                "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/Index"
+                f"?type=web&code={_sina_symbol(ticker)}",
+            )
+            accounting_scope += "及东方财富季度财报指标"
 
         def _opt_float(idx: int) -> float | None:
             return _finite_float(fields[idx]) if len(fields) > idx else None
@@ -543,9 +741,6 @@ class TencentProvider:
         pb = _opt_float(46)
         market_cap_yi = _opt_float(45)
         market_cap = market_cap_yi * 1e8 if market_cap_yi is not None and market_cap_yi > 0 else None
-        accounting_scope = "腾讯实时行情估值快照"
-        if financials:
-            accounting_scope = "腾讯实时行情估值快照及新浪财经披露财务指标"
         if pe_ttm is None and pe_static is None and pb is None:
             if is_fund and (_opt_float(3) or 0) > 0:
                 if market_cap is None:

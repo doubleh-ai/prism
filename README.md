@@ -177,7 +177,7 @@ docker run -d --name prism \
 
 ### 启用只读 MCP
 
-自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 22 项只读工具。工具包括批量 K 线、市场情绪、融资与资金流、期货期限结构，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
+自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 22 项只读工具。工具包括批量 K 线、ETF 实时 IOPV 与折溢价率、盘中分时量能节奏与市场情绪、单季扣非与 ROE 拐点财务摘要、融资与资金流、期货期限结构与仓单/现货基差、事件雷达宏观主题资产映射，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
 
 日 K 线与已定稿的现货历史保存在 `STOCK_DATA_DIR` 对应数据目录的 SQLite 缓存，可跨进程重启复用。指数复权请求按原始点位读取，结果标明请求与实际使用的复权方式。
 

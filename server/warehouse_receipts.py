@@ -148,7 +148,8 @@ def parse_gfex_report(raw: bytes, day: date) -> list[dict]:
     rows = document.get("data")
     if not isinstance(rows, list) or len(rows) > 20000 or any(not isinstance(row, dict) for row in rows):
         raise ValueError("GFEX report rows")
-    return rows
+    # Unpublished dates can still contain a grand-total row without a variety code.
+    return rows if any(str(row.get("varietyOrder") or "").strip() for row in rows) else []
 
 
 async def load_gfex(client, day: date, deadline: float) -> list[dict]:

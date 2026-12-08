@@ -503,7 +503,23 @@ async def test_fundamentals_preserve_order_nulls_and_partial_availability(client
         "net_profit": None,
         "market_cap": 1_500_000,
         "reporting_period": "2026-09-30",
-        "unavailable_fields": ["pe_static", "ps_ttm", "roe", "net_profit"],
+        "latest_quarter": None,
+        "report_period": "2026-09-30",
+        "accounting_scope": None,
+        "deducted_net_profit_yoy_pct": None,
+        "profit_turnaround": None,
+        "roe_ttm": None,
+        "unavailable_fields": [
+            "pe_static",
+            "ps_ttm",
+            "roe",
+            "net_profit",
+            "latest_quarter",
+            "accounting_scope",
+            "deducted_net_profit_yoy_pct",
+            "profit_turnaround",
+            "roe_ttm",
+        ],
         "currency": "CNY",
         "source": "fixture",
         "source_url": source_url,
@@ -626,6 +642,7 @@ async def test_supply_chain_checks_observation_freshness_and_prior_close(client,
     assert result["lead_lag"]["status"] == "awaiting_quotes"
 
     cache_quote(fresh_symbol, current, 100)
+    mcp_provider.reset_supply_chain_cache_for_tests()
     data = await call_tool(client, mcp_headers, "supply_chain_bridge", arguments)
     lead_lag = data["chains"][0]["lead_lag"]
     assert lead_lag["status"] == "futures_leading"
@@ -716,7 +733,13 @@ async def test_radar_filters_event_tier_before_limit_and_projects_safe_verdict(c
             "theme": "rates",
             "echo_count": 3,
             "window_tag": "overnight",
-            "direction": "bullish",
+            "macro_theme": "汇率与全球流动性",
+            "direction": "tailwind",
+            "related_assets": [
+                {"symbol": "511010", "name": "国债ETF", "asset_kind": "etf", "impact": "tailwind"},
+                {"symbol": "513180", "name": "恒生科技ETF", "asset_kind": "etf", "impact": "tailwind"},
+                {"symbol": "AU", "name": "黄金", "asset_kind": "futures", "impact": "tailwind"},
+            ],
             "tape_verdict": "Cross-asset confirmation",
         }
     ]
@@ -747,6 +770,9 @@ async def test_radar_preserves_legacy_event_rows(client, mcp_headers):
             "url": "https://example.com/events/legacy",
             "source": "fixture",
             "created_at": 10,
+            "macro_theme": None,
+            "direction": "neutral",
+            "related_assets": [],
         }
     ]
 

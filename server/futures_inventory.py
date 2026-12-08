@@ -691,7 +691,7 @@ async def read_gfex(client, symbol: str, day: date, deadline: float) -> dict:
 
 
 async def latest_exchange_tables(symbols, today):
-    """Read each exchange's shared report for the latest published day."""
+    """Read the latest available warehouse observations for the requested products."""
     symbols = tuple(symbols)
 
     async def scan(covered, load, extract):
@@ -721,6 +721,26 @@ async def latest_exchange_tables(symbols, today):
             pass
         return {}
 
+    async def scan_dce():
+        requested = [symbol for symbol in dict.fromkeys(symbols) if symbol in dce_alt.PRODUCTS]
+        if not requested:
+            return {}
+        earliest = today - timedelta(days=_LOOKBACK_DAYS - 1)
+        try:
+            async with public_network.async_client(timeout=8) as client:
+                deadline = asyncio.get_running_loop().time() + 6
+                rows = await asyncio.gather(
+                    *(
+                        dce_alt.read_inventory(client, symbol, today, deadline, earliest=earliest)
+                        for symbol in requested
+                    )
+                )
+        except (TimeoutError, httpx.HTTPError):
+            return {}
+        return {
+            symbol: row for symbol, row in zip(requested, rows, strict=True) if row["status"] == "collected"
+        }
+
     async with asyncio.TaskGroup() as reports:
         shfe = reports.create_task(scan(SHFE_SEGMENTS, _shfe_report, _shfe_observation))
 
@@ -731,7 +751,8 @@ async def latest_exchange_tables(symbols, today):
         gfex = reports.create_task(
             scan(GFEX_SEGMENTS, warehouse_receipts.load_gfex, warehouse_receipts.gfex_observation)
         )
-    return {**shfe.result(), **czce.result(), **gfex.result()}
+        dce = reports.create_task(scan_dce())
+    return {**shfe.result(), **czce.result(), **gfex.result(), **dce.result()}
 
 
 async def read_inventory(client, symbol: str, day: date, deadline: float) -> dict:

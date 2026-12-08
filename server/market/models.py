@@ -114,6 +114,11 @@ class Fundamentals(BaseModel):
     # Providers often mix current valuation and financial-statement figures.
     # Absence remains unknown; retrieval time never becomes a reporting period.
     reporting_period: str | None = None
+    latest_quarter: str | None = None
+    report_period: str | None = None
+    deducted_net_profit_yoy_pct: float | None = None
+    profit_turnaround: bool | None = None
+    roe_ttm: float | None = None
     currency: str | None = None
     monetary_unit: str | None = None
     accounting_scope: str | None = None

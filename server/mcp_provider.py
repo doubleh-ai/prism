@@ -8,13 +8,14 @@ import json
 import re
 import sqlite3
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
 from threading import Lock
 from typing import Annotated, Literal, Self
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -33,6 +34,7 @@ from . import (
 )
 from .capabilities import FuturesSymbol, FuturesTermStructureArgs, safe_result
 from .database import get_db
+from .event_radar import extract_macro_transmission_tags
 from .internal_tokens import load_tokens
 from .market.clock import MARKET_TZ
 from .market.factory import get_chain
@@ -71,6 +73,11 @@ _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _recent_calls: deque[float] = deque()
 _rate_lock = Lock()
 _rate_limited_since_boot: int = 0
+_SUPPLY_CHAIN_CACHE_SECONDS = 30
+_SUPPLY_CHAIN_CACHE_SIZE = 256
+_supply_chain_cache: OrderedDict[tuple[str | None, str | None], tuple[float, dict]] = OrderedDict()
+_supply_chain_inflight: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+_supply_chain_cache_lock = Lock()
 
 
 def _authorize(request: Request) -> None:
@@ -220,6 +227,7 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             continue
         fund, chain_stale = funds[code]
         period = (fund.reporting_period or "").strip()
+        reporting_period = period if period and period != "实时滚动估值" else None
         fields = {
             "pe_ttm": fund.pe_ttm,
             "pe_static": fund.pe_static,
@@ -229,7 +237,13 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "revenue": fund.revenue,
             "net_profit": fund.net_profit,
             "market_cap": fund.market_cap,
-            "reporting_period": period if period and period != "实时滚动估值" else None,
+            "reporting_period": reporting_period,
+            "latest_quarter": fund.latest_quarter,
+            "report_period": fund.report_period or reporting_period,
+            "accounting_scope": fund.accounting_scope,
+            "deducted_net_profit_yoy_pct": fund.deducted_net_profit_yoy_pct,
+            "profit_turnaround": fund.profit_turnaround,
+            "roe_ttm": fund.roe_ttm,
         }
         row = {
             "symbol": code,
@@ -331,7 +345,9 @@ async def futures_spot_history_read(
 ) -> dict:
     series = await futures_spot_history.history(symbol, start_date, end_date)
     result = dict(series)
-    for key in ("observations", "points", "rows", "aligned_basis", "missing_dates"):
+    if "items" not in result and isinstance(result.get("observations"), list):
+        result["items"] = list(result["observations"])
+    for key in ("items", "observations", "points", "rows", "aligned_basis", "missing_dates"):
         if isinstance(result.get(key), list):
             result[key] = result[key][-limit:]
     source = series.get("source") or {}
@@ -521,7 +537,7 @@ def _supply_chain_summaries(chains, symbols: list[str], overview: dict, live: di
     return items
 
 
-async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
+async def _read_supply_chain_bridge(chain_id: str | None, symbol: str | None) -> dict:
     from . import futures_ontology
     from .futures_equity_bridge import SUPPLY_CHAINS
 
@@ -548,6 +564,33 @@ async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = 
     return {"status": "available", "chains": summaries}
 
 
+async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
+    key = (chain_id, symbol)
+    lock_key = (asyncio.get_running_loop(), *key)
+    with _supply_chain_cache_lock:
+        lock = _supply_chain_inflight.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        with _supply_chain_cache_lock:
+            cached = _supply_chain_cache.get(key)
+            if cached and time.monotonic() < cached[0]:
+                _supply_chain_cache.move_to_end(key)
+                return cached[1]
+        result = await _read_supply_chain_bridge(chain_id, symbol)
+        with _supply_chain_cache_lock:
+            if _supply_chain_inflight.get(lock_key) is lock:
+                _supply_chain_cache[key] = (time.monotonic() + _SUPPLY_CHAIN_CACHE_SECONDS, result)
+                _supply_chain_cache.move_to_end(key)
+                if len(_supply_chain_cache) > _SUPPLY_CHAIN_CACHE_SIZE:
+                    _supply_chain_cache.popitem(last=False)
+        return result
+
+
+def reset_supply_chain_cache_for_tests() -> None:
+    with _supply_chain_cache_lock:
+        _supply_chain_cache.clear()
+        _supply_chain_inflight.clear()
+
+
 def _stored_labels(raw: str) -> list[str]:
     return [value for value in _jload(raw, []) if isinstance(value, str) and not _SURROGATE.search(value)]
 
@@ -559,11 +602,11 @@ def radar_recent_events(limit: int, min_tier: str | None = None) -> list[dict]:
         columns = {row[1] for row in db.execute("PRAGMA table_info(radar_events)")}
         fields = ["title", "tickers_json", "futures_json", "url", "source", "created_at"]
         extra = [
-            field for field in ("tier", "score", "theme", "echo_count", "window_tag") if field in columns
+            field
+            for field in ("tier", "score", "theme", "echo_count", "window_tag", "body", "playbook_json")
+            if field in columns
         ]
         fields.extend(extra)
-        if "playbook_json" in columns:
-            fields.append("playbook_json")
         tiers = {"T0": ("T0",), "T1": ("T0", "T1")}.get(min_tier, ()) if "tier" in columns else ()
         where = f"WHERE tier IN ({', '.join('?' for _ in tiers)})" if tiers else ""
         rows = db.execute(
@@ -577,10 +620,18 @@ def radar_recent_events(limit: int, min_tier: str | None = None) -> list[dict]:
         event["futures"] = _stored_labels(event.pop("futures_json"))
         event["url"] = public_source_url(event["url"])
         playbook = _jload(event.pop("playbook_json", None), {})
-        for key in ("direction", "tape_verdict"):
-            value = playbook.get(key)
-            if isinstance(value, str) and not _SURROGATE.search(value):
-                event[key] = value
+        tape_verdict = playbook.get("tape_verdict")
+        if isinstance(tape_verdict, str) and not _SURROGATE.search(tape_verdict):
+            event["tape_verdict"] = tape_verdict
+        raw_direction = playbook.get("direction")
+        event.update(
+            extract_macro_transmission_tags(
+                event["title"] or "",
+                event.pop("body", None) or "",
+                theme=event.get("theme") or "",
+                raw_direction=raw_direction if isinstance(raw_direction, str) else "",
+            )
+        )
         events.append(event)
     return events
 
@@ -669,6 +720,7 @@ def reset_tool_telemetry_for_tests() -> None:
     with _rate_lock:
         _recent_calls.clear()
         _rate_limited_since_boot = 0
+    reset_supply_chain_cache_for_tests()
 
 
 def _observe_result(data) -> tuple[str, str | None]:

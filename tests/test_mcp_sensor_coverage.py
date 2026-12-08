@@ -1,7 +1,10 @@
 """Offline coverage of the supply-chain, fundamentals and warehouse sensors."""
 
+import asyncio
+from collections import OrderedDict
 from datetime import date, datetime
-from urllib.parse import parse_qs
+from threading import Barrier, Event
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
@@ -112,18 +115,23 @@ async def test_tencent_and_mcp_batch_fundamentals(client, headers, monkeypatch, 
         if request.host == "qt.gtimg.cn":
             symbols = request.full_url.split("/q=")[1].split(",")
             calls.append(("tencent", symbols))
-            assert timeout == 8
+            assert timeout == 3.0
             return "\n".join(map(_tencent_line, symbols)).encode("gbk")
+        if request.host == "datacenter-web.eastmoney.com":
+            calls.append(("eastmoney", parse_qs(urlsplit(request.full_url).query)["filter"]))
+            assert timeout == 2.5
+            raise TimeoutError
         assert request.host == "hq.sinajs.cn"
         symbols = [part.removesuffix("_i") for part in request.full_url.split("list=")[1].split(",")]
         calls.append(("sina", symbols))
         assert request.get_header("Referer") == "https://finance.sina.com.cn"
-        assert request.get_header("User-agent") == "Mozilla/5.0" and timeout == 4
+        assert request.get_header("User-agent") == "Mozilla/5.0" and timeout == 2.5
         if not sina_available:
             raise OSError("offline test")
         return "\n".join(map(_sina_line, symbols)).encode("gb18030")
 
     monkeypatch.setattr(tencent_provider, "_fetch_public", fetch)
+    monkeypatch.setattr(tencent_provider, "_FINANCIALS_CACHE", OrderedDict())
     provider = tencent_provider.TencentProvider()
     funds = await provider.get_fundamentals_batch(codes)
     assert list(funds) == codes
@@ -145,7 +153,84 @@ async def test_tencent_and_mcp_batch_fundamentals(client, headers, monkeypatch, 
     assert first["source_url"] == (source_url if sina_available else None)
     assert await _call(client, headers, "ashare_fundamentals", symbols=codes) == result
     batch = ["sh" + code for code in codes]
-    assert sorted(calls) == [("sina", batch)] * 2 + [("tencent", batch)] * 2
+    em_chunks = [
+        ("eastmoney", [f"(SECURITY_CODE in ({','.join(f'"{c}"' for c in codes[i : i + 5])}))"])
+        for i in range(0, len(codes), 5)
+    ]
+    assert sorted(calls) == sorted(
+        em_chunks * 2 + [("sina", batch)] * (1 if sina_available else 2) + [("tencent", batch)] * 2
+    )
+
+
+async def test_short_sina_report_and_quarterly_backfill_fetch_concurrently(monkeypatch):
+    ticker = "600030"
+    short_report = [""] * 40
+    short_report[16], short_report[30], short_report[39] = "9.5", "EQA", "20260930|"
+    calls = []
+    ready = Barrier(3, timeout=3)
+
+    def fetch(request, timeout):
+        host = request.host
+        calls.append(host)
+        if calls.count(host) == 1:
+            ready.wait()
+        if host == "qt.gtimg.cn":
+            return _tencent_line(f"sh{ticker}").encode("gbk")
+        if host == "hq.sinajs.cn":
+            return f'var hq_str_sh{ticker}_i="{",".join(short_report)}";'.encode("gb18030")
+        params = parse_qs(urlsplit(request.full_url).query)
+        assert params["reportName"] == ["RPT_F10_FINANCE_MAINFINADATA"]
+        assert params["pageSize"] == ["30"]
+        assert params["filter"] == [f'(SECURITY_CODE in ("{ticker}"))']
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "data": [
+                        {
+                            "SECURITY_CODE": ticker,
+                            "REPORT_DATE": "2026-09-30 00:00:00",
+                            "ROEJQ": 8,
+                            "PARENTNETPROFIT": 240,
+                        }
+                    ]
+                },
+            },
+        ).content
+
+    monkeypatch.setattr(tencent_provider, "_fetch_public", fetch)
+    monkeypatch.setattr(tencent_provider, "_FINANCIALS_CACHE", OrderedDict())
+    provider = tencent_provider.TencentProvider()
+    fund = await provider.get_fundamentals(ticker)
+    assert (fund.reporting_period, fund.roe, fund.revenue) == ("2026-09-30", 9.5, None)
+    assert (fund.latest_quarter, fund.report_period, fund.net_profit) == ("2026Q3", "2026-09-30", 240)
+    assert (await provider.get_fundamentals(ticker)).net_profit == 240
+    assert sorted(calls) == ["datacenter-web.eastmoney.com", "hq.sinajs.cn", "qt.gtimg.cn", "qt.gtimg.cn"]
+
+
+async def test_fundamentals_quote_survives_optional_wall_clock_timeout(monkeypatch):
+    release = Event()
+    started = []
+
+    def slow_feed(tickers, timeout):
+        started.append(timeout)
+        release.wait(2)
+        return {tickers[0]: {"reporting_period": "2026-09-30"}}
+
+    monkeypatch.setattr(tencent_provider, "_FINANCIALS_TIMEOUT", 0.2)
+    monkeypatch.setattr(tencent_provider, "_fetch_sina_financial_indicators", slow_feed)
+    monkeypatch.setattr(tencent_provider, "_fetch_eastmoney_quarterly_financials", slow_feed)
+    monkeypatch.setattr(
+        tencent_provider, "_fetch_tencent_quotes", lambda codes, timeout: {codes[0]: [""] * 39 + ["20"]}
+    )
+    try:
+        provider = tencent_provider.TencentProvider()
+        fund = await asyncio.wait_for(provider.get_fundamentals("600030"), timeout=1.0)
+        assert fund.pe_ttm == 20 and fund.reporting_period is None
+        assert started == [0.2, 0.2]
+    finally:
+        release.set()
 
 
 def _gfex_rows():
