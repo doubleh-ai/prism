@@ -45,7 +45,7 @@ async def test_futures_page_supplies_account_for_standalone_diagnostics(client, 
     response = await client.get(f"/futures{query}", cookies=auth_cookies)
     assert response.status_code == 200
     assert 'id="futures-content" data-account="testuser"' in response.text
-    assert 'src="/static/js/app.diagnostics.js?v=238" defer' in response.text
+    assert 'src="/static/js/app.diagnostics.js?v=239" defer' in response.text
     assert response.headers["Cache-Control"] == "no-store"
 
 
@@ -541,7 +541,9 @@ def test_admin_mcp_ops_rate_limit_preserves_rejections_after_recent_calls_expire
         "time",
         SimpleNamespace(monotonic=lambda: clock.monotonic, time=mcp_provider.time.time),
     )
-    for _ in range(120):
+    limit = mcp_provider._CALLS_PER_MINUTE
+    assert limit == 360
+    for _ in range(limit):
         assert mcp_provider._admit_call()
     assert not mcp_provider._admit_call()
 
@@ -549,8 +551,8 @@ def test_admin_mcp_ops_rate_limit_preserves_rejections_after_recent_calls_expire
     assert full["status"] == "degraded"
     assert full["rate_limit"] == {
         "window_seconds": 60,
-        "limit_per_minute": 120,
-        "recent_1m_calls": 120,
+        "limit_per_minute": limit,
+        "recent_1m_calls": limit,
         "utilization_pct": 100.0,
         "rate_limited_since_boot": 1,
     }

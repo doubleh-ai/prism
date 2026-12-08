@@ -1,10 +1,9 @@
 """Daily spot-price history from the dated 100ppi spot-versus-futures table.
 
 The series is the public table's own spot price on each date; these tests pin
-that missing dates are omitted rather than filled, that the one documented unit
-conversion (glass 元/平方米 -> 元/吨) is explicit and checked, that every
-unavailable path returns a stable reason code without a number, and that a
-collected series is registered as the run's original document.
+that missing dates are omitted, that unit conversions are explicit and checked,
+that unavailable paths carry a stable reason code, and that collected series
+are registered as the run's original document.
 """
 
 import asyncio
@@ -165,6 +164,64 @@ async def test_glass_converts_square_metre_prices_to_quote_unit(monkeypatch):
     assert value["unit_checks"]["tolerance"] == [0.5, 2.0]
 
 
+@pytest.mark.parametrize(
+    ("symbol", "price", "close", "spread", "quote_unit", "factor"),
+    [
+        ("LH", 9330.0, 9215.0, 115.0, "元/吨", 1000.0),
+        ("JD", 4250.0, 3186.0, 1064.0, "元/500千克", 500.0),
+        ("PX", 9500.0, 8172.0, 1328.0, "元/吨", None),
+    ],
+)
+async def test_expanded_products_replay_same_day_pairs(
+    monkeypatch, symbol, price, close, spread, quote_unit, factor
+):
+    _use(monkeypatch, {"2026-11-19": "empty"})
+    result = await spot.history(symbol, "2026-11-19", "2026-11-20")
+    assert result["status"] == "collected"
+    assert result["unit"] == quote_unit
+    assert result["source_unit"] == ("元/公斤" if factor is not None else quote_unit)
+    if factor is not None:
+        assert result["unit_conversion"]["factor"] == factor
+        assert result["unit_conversion"]["formula"] == f"元/公斤*{factor:g}={quote_unit}"
+    else:
+        assert result["unit_conversion"] is None
+    assert result["observations"] == [
+        {
+            "date": DAY.isoformat(),
+            "price": price,
+            "unit": quote_unit,
+            "source": basis.SOURCE_NAME,
+            "access_method": spot.ACCESS_METHOD,
+        }
+    ]
+    row = result["aligned_basis"][0]
+    assert (row["date"], row["spot_price"], row["futures_close"], row["basis"], row["unit"]) == (
+        DAY.isoformat(),
+        price,
+        close,
+        spread,
+        quote_unit,
+    )
+    assert [item["date"] for item in result["missing_dates"]] == ["2026-11-19"]
+
+
+async def test_history_refuses_a_converted_spread_that_disagrees_with_source(monkeypatch):
+    parse = basis.parse_basis_page
+
+    def malformed(raw, day):
+        parsed = parse(raw, day)
+        parsed["products"]["鸡蛋"]["published_basis"] = 3000.0
+        return parsed
+
+    _use(monkeypatch)
+    monkeypatch.setattr(basis, "parse_basis_page", malformed)
+    result = await spot.history("JD", DAY.isoformat(), DAY.isoformat())
+    assert result["status"] == "spot_history_unavailable"
+    assert result["error_code"] == "unit_unverified"
+    assert result["observations"] == result["aligned_basis"] == []
+    assert result["unverified_dates"] == [DAY.isoformat()]
+
+
 async def test_precious_metals_keep_their_own_source_unit(monkeypatch):
     _use(monkeypatch)
     gold = await spot.history("AU", "2026-11-20", "2026-11-20")
@@ -181,6 +238,7 @@ async def test_precious_metals_keep_their_own_source_unit(monkeypatch):
         (12.25, "元/平方米", "元/吨", 980.0),
         (2200.0, "元/吨", "元/公斤", 2.2),
         (8.5, "元/公斤", "元/吨", 8500.0),
+        (8.5, "元/公斤", "元/500千克", 4250.0),
         (101616.67, "元/吨", "元/吨", 101616.67),
     ],
 )

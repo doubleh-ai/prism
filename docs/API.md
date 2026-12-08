@@ -76,7 +76,8 @@ Missing or invalid credentials return HTTP 401. A supplied disallowed
 
 Tool calls time out after 30 seconds by default. `platform_health_probe` has a
 3-second timeout and `futures_spot_history` allows up to 50 seconds. The bearer
-identity shares a limit of 120 tool calls per minute per server process.
+identity shares a limit of 360 tool calls per minute per server process.
+`platform_health_probe` is exempt from this quota.
 
 Frequently read market results can be served from memory while a single
 background refresh runs. Cache hits preserve observation dates, units and
@@ -86,6 +87,10 @@ selected A-share, ETF and futures reads every 75 seconds on Shanghai weekdays
 from 09:15 to 15:15 and every 15 minutes otherwise. Set
 `PRISM_DISABLE_MCP_WARMER=1` to disable the pre-warmer. It pauses during drain.
 Rate limits and MCP tool telemetry count client calls only.
+Futures snapshots, global macro parity and market thermometer reads use
+session-aware SWR windows. For the first two tools, continuous trading uses
+a 45-second freshness limit and a 300-second reuse limit. The Shanghai call auction,
+midday break and post-close phases use phase-specific windows.
 
 For stdio clients, run `python -m server.capabilities_mcp` with
 `PRISM_CAPABILITY_URL` set to the loopback service URL, such as
@@ -110,10 +115,10 @@ advertises every tool as read-only and non-destructive.
 | `margin_and_capital_flows` | Optional `symbols` (1–30 six-digit stock or ETF codes) and `days` (5–60, default 20 disclosure observations). | `market_margin` gives Shanghai and Shenzhen financing balance and its 5- and 20-session changes. Optional per-security rows give financing balance, 5- and 20-session net financing buys, same-day `margin_buy_turnover_pct`, provider-reported main net inflow when available, and a crowding tag. |
 | `futures_term_structure` | Optional `symbols` (1–20 domestic futures varieties). Omission selects 16 core varieties. | Near, dominant and deferred contract prices, spread percentage, linear annualized long roll yield, and warehouse receipt coverage. Restricted or uncovered exchange reports can fall back to same-session Sina settlement or closing quotes. Convertible receipts must match the official settlement date. Sina curves can use receipts up to three calendar days older, with both dates reported. |
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. Recent events also include `policy_authority_tier` and `has_hard_numbers` as described below. |
-| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
+| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes, and optional `as_of` (`YYYY-MM-DD`). | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
 | `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
-| `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, and optional `as_of`. | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
+| `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, optional `as_of` (`YYYY-MM-DD`) and `history_days` (0–120, default 0). | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
 | `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and `symbol` (uppercase futures code or six-digit A-share stock code, optionally prefixed with `sh`, `sz`, or `bj`). Omit both for all chains. | Chain metadata and source, `linked_futures`, upstream and downstream futures, margin observations or previews, and deduplicated linked equities. Every equity includes its role, stage, chain identity, primary `linked_future`, all `linked_futures` and quote availability. Queries with no matching chain return `not_found`. |
 | `futures_wind_vane` | Optional `limit` (1–96, default 12). | Representative futures quotes and spot basis previews. When a warehouse receipt is collected, `warehouse_receipt` includes its quantity, change, unit, observation date, and source URL. |
 | `futures_snapshot` | Futures `symbol`. | Research snapshot for a single variety. If the direct warehouse report is unavailable for a covered product, Prism uses a collected report from the cached overview or the inventory reader. `warehouse_receipt` preserves numeric `quantity`, including zero, `change`, `unit`, `source_url`, and `data_as_of`, and uses the same date in `report_date`. |
@@ -130,6 +135,32 @@ more than 210 days before the current Shanghai date sets both
 `reporting_period_expired` and `stale` to `true`. A valid date within the limit
 sets `reporting_period_expired` to `false`. A missing or unparseable date leaves
 `reporting_period_expired` null.
+
+`ps_ttm` divides Tencent market capitalization by positive trailing
+twelve-month operating revenue from Eastmoney, with both values in CNY.
+For interim reports, trailing revenue uses current year-to-date revenue
+plus the prior full year minus the prior comparable year-to-date period.
+Eastmoney's reported cumulative revenue can also fill a missing Sina
+`revenue` field.
+
+At an explicit `as_of`, fundamentals check report visibility against the
+Shanghai cutoff using the announcement date or the statutory filing deadline
+when the announcement date is missing. A historical Eastmoney disclosure can
+supply the relevant financial summary.
+`pit_verified` marks a usable point-in-time row and `notice_date` gives
+the verified announcement date when available. A report filtered out with no
+usable replacement yields `pit_filtered_unavailable`, with null metrics and
+`pit_excluded_report_period` when known. Later market multiples are omitted.
+The 210-day reporting-period check uses the requested cutoff.
+`equity_valuation_percentiles` can attach a `pit_series` when `history_days`
+is positive. Each row recalculates percentiles using observations through that
+row's date within the available history.
+
+Adjusted `ashare_kline` and `ashare_kline_batch` bars can include
+`raw_open`, `raw_high`, `raw_low`, `raw_close` and `adj_factor` when
+the unadjusted bar is available for the same observation date. The factor is
+adjusted close divided by unadjusted close. Rows without a verified pair omit
+the additional fields.
 
 Radar events include `policy_authority_tier` with values `top_leadership`
 (top-level meetings and directives), `ministry_official` (formal ministry,
@@ -189,12 +220,16 @@ Health states are `idle`, `healthy`, `cache_hit`, `degraded`, `no_data`,
 `timeout`, `error` and `recovered`. Fresh partial batches with observations count
 as successful reads. Stale results are `degraded` with `stale_data`, and uncached
 partial batches with no observations are `no_data` with `partial_unavailable`.
-Empty results use `no_data` when no more specific status applies. A healthy read
-after a failure or degraded result is `recovered`.
+Empty results use `no_data` when no more specific status applies. An empty
+`circle_public_intel` result is `healthy`. Business tool calls rejected by the
+quota are `degraded` with `rate_limited`. A healthy read after a failure or
+degraded result is `recovered`.
 
 Per-tool telemetry reports `calls`, `last_success_at`, `latency_ms` (the same
 value as `last_latency_ms`), `avg_latency_ms`, `cold_latency_ms` (first non-cache
-call) and `warm_latency_ms` (latest cache hit or subsequent healthy read).
+read) and `warm_latency_ms` (latest cache hit or subsequent healthy or degraded
+read). Quota rejections leave the latest successful read and the cold and warm
+read latencies intact.
 `latency_warning` is true when the latest latency exceeds 800 ms. `error_code`
 is a bounded public code. `retryable` is null without an error, true for
 `timeout`, `unavailable`, `upstream_error`, `rate_limited`, `stale_data`,
@@ -791,6 +826,10 @@ Real-time quote.
 - 503: `{"error": "no_provider_available", "detail": "..."}` when
   all providers fail and no cached value is usable.
 
+Tick sanity checks quarantine anomalous quotes from the normal cache and
+prefer a valid provider result or a clean stale quote. If only an anomalous
+quote is available, it carries `suspect_tick: true` and `anomaly_flags`.
+
 ### `GET /api/quote/{ticker}/kline`
 
 K-line bars. Query params: `period` ∈ `1d|1w|1m|5m|15m|30m|60m`
@@ -916,6 +955,12 @@ All endpoints require the signed-in owner. Writes retain CSRF checks and a
 | `GET /api/futures/products` | Fixed supported product catalog |
 | `GET /api/futures/{symbol}/snapshot` | Bounded public daily observation with dates, calculations and gaps; 12 reads/minute/account |
 
+The snapshot's `technical` fields include `raw_ret_20d_pct`,
+`roll_adjusted_ret_20d_pct`, `roll_adjusted_change_pct` and `roll_events_20d`.
+Opening gaps and open-interest changes flag suspected rolls. Adjusted returns
+remove those opening gaps, while each event records its date, gap percentage
+and open-interest jump. The original continuous bars are retained.
+
 On the JM, RB, M and EC detail pages, the signed-in account can research a question,
 save a choice and return to its evidence. The following routes use the same
 symbol throughout. Sessions are `current` or a fixed historical replay
@@ -956,8 +1001,9 @@ fundamentals and capital flow are explicit. The research Agent has no trading to
 The read-only `futures_inventory` tool accepts all registered
 products plus an optional `date` (`YYYY-MM-DD`). It returns the product's
 warrant quantity, daily change, source URL and data date from the official
-exchange warrant report (SHFE/INE 2016 onwards, CZCE 2017 onwards). Mapped DCE
-varieties read the public 99期货 warrant series, which is labelled as a
+exchange warrant report (SHFE/INE 2016 onwards, CZCE 2017 onwards, GFEX daily
+subtotals in lots). Mapping covers additional SHFE, INE and CZCE products.
+Mapped DCE varieties read the public 99期货 warrant series, which is labelled as a
 secondary source, keeps the disclosed lot unit (`unit: "手"`) without tonne
 conversion, and publishes no same-day change, so `change` is the difference to
 the previous disclosed row (`change_basis: delta_vs_previous_disclosed_row`).
@@ -993,8 +1039,8 @@ extracted and the same address is requested again. An unsolvable check page
 returns `reason_code: challenge_unsolved`, a missing data date returns
 `report_not_found`, a product absent from that date returns
 `product_not_listed`, and a spot/futures pair whose quoted units disagree
-returns `source_price_mismatch`; glass is currently in that last state because
-its spot is quoted per square metre while its futures price is per tonne. Products without a mapped comparable row return `symbol_not_covered`. An
+returns `source_price_mismatch`. This applies to glass, live hogs and eggs.
+Products without a mapped comparable row return `symbol_not_covered`. An
 unavailable result carries no prices, is never estimated, unit-converted or
 substituted from another date. Collected observations become original
 market-data documents through the existing evidence ledger with access method
@@ -1010,12 +1056,15 @@ observation is exactly `{date, price, unit, source, access_method}` in the
 product's futures quote unit; only dates the source actually lists are
 returned, so non-trading days, unpublished dates and unrecognised pages are
 omitted rather than interpolated or zero-filled. Units are explicit per
-product (gold 元/克, silver 元/千克, glass 元/平方米 converted by the
-source-page rule `元/平方米*80=元/吨`); every converted price is checked
+product. Gold uses 元/克 and silver uses 元/千克. Glass uses the source-page
+conversion `元/平方米*80=元/吨`. Live hog spot prices convert from 元/公斤 to
+元/吨 by a factor of 1,000, and egg spot prices convert from 元/公斤 to
+元/500千克 by a factor of 500. Every converted price is checked
 against the same row's main-contract futures price and a ratio outside
-`[0.5, 2]` fails as `unit_unverified` instead of mixing units silently. The
-measured coverage is 24 of 33 products (2013-01-04 onward; longest series
-3,347 observations), and a series with fewer than 250 observations or a
+`[0.5, 2]` fails as `unit_unverified`. The overview can use the same dated
+row after the normalized spread also matches the source's published spread.
+The spot basis and replay mappings cover 14 additional products.
+A series with fewer than 250 observations or a
 first-to-last span under 365 days returns `backtest_ready: false` with
 `insufficient_observations`/`span_too_short`. Ranges longer than 1,000 days or
 720 weekdays return `range_too_large`; before 2013-01-04 returns
@@ -1193,7 +1242,7 @@ the existing CSRF protection and reject account switches.
 | Endpoint | Behavior |
 |---|---|
 | `GET/PUT /api/preferences/portfolio` | Own explicit security positions, currency, cash/debt and observation times; writes compare `expected_version` and return deterministic risk rules |
-| `GET /api/knowledge/items?query=...&before=...&limit=30` | Search all accessible persisted structured claims with bounded cursor pagination |
+| `GET /api/knowledge/items?query=...&before=...&limit=30` | Search the account's structured claims with full-text ranking, entity alias expansion and bounded cursor pagination |
 | `GET /api/knowledge/items/{id}` | Claim, source passages, review history and affected owned research |
 | `PUT /api/knowledge/items/{id}/review` | `expected_version`, state, note, optional correction link; reviewed claims require a future validity time, incomplete citations cannot be promoted |
 | `GET/PUT /api/admin/model-routes[/{purpose}]` | Administrator-only `research` model selection and bounded request/token/time quotas; only registered model IDs, no key material |
@@ -1243,7 +1292,11 @@ bounded page. Product/period overlap, capacity, substitution and downstream
 orders still need semantic review. Revoked/expired/disputed/replaced supports,
 missing source passages and opposing evidence block automatic path reuse. The
 Agent receives a compact summary; original owned research retains full detail.
-Legacy history retrieval filters all owned rows before a maximum matching window
-of 200 reports and 200 research versions. It ranks only visible public-answer
-text and preserves owner/deleted-conversation checks; it is not an unlimited
-ranking index or external fact certification.
+The structured knowledge index uses SQLite FTS5 over claim statements, entities
+and metrics. When full-text search is unavailable or produces no matches,
+the handler retries with bounded substring matching. The Native Agent's
+`knowledge_search` also expands entity aliases when matching the account's
+archived report titles and visible answer text. It filters all owned rows
+before applying a maximum matching window of 200 reports and 200 research
+versions, and excludes deleted conversations. Search results retain their
+review state and source links for further verification.

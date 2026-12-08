@@ -67,6 +67,12 @@ SHFE_SEGMENTS = {
     "HC": ("热轧卷板(仓库)", "总计"),
     "SS": ("不锈钢(仓库)", "总计"),
     "SP": ("纸浆(仓库)", "总计"),
+    "PB": ("铅", "总计"),
+    "WR": ("线材", "总计"),
+    "FU": ("燃料油", "保税商品总计"),
+    "BR": ("丁二烯橡胶(仓库)", "总计"),
+    "AD": ("铸造铝合金", "总计"),
+    "BC": ("铜(BC)", "总计"),
 }
 SHFE_JSON_SEGMENTS = {
     "CU": ("铜", "总计"),
@@ -86,6 +92,12 @@ SHFE_JSON_SEGMENTS = {
     "HC": ("热轧卷板仓库", "总计"),
     "SS": ("不锈钢仓库", "总计"),
     "SP": ("纸浆仓库", "总计"),
+    "PB": ("铅", "总计"),
+    "WR": ("线材", "总计"),
+    "FU": ("燃料油", "保税商品总计"),
+    "BR": ("丁二烯橡胶仓库", "总计"),
+    "AD": ("铸造铝合金", "总计"),
+    "BC": ("铜(BC)", "合计"),
 }
 SHFE_UNITS = {
     "CU": "吨",
@@ -105,6 +117,12 @@ SHFE_UNITS = {
     "HC": "吨",
     "SS": "吨",
     "SP": "吨",
+    "PB": "吨",
+    "WR": "吨",
+    "FU": "吨",
+    "BR": "吨",
+    "AD": "吨",
+    "BC": "吨",
 }
 SHFE_UNIT_CODES = {"1": "千克", "2": "吨", "3": "桶"}
 CZCE_SEGMENTS = {
@@ -122,6 +140,11 @@ CZCE_SEGMENTS = {
     "SA": "SA",
     "SH": "SH",
     "UR": "UR",
+    "PX": "PX",
+    "PR": "PR",
+    "SF": "SF",
+    "SM": "SM",
+    "RS": "RS",
 }
 # The legacy text sheet keys the PTA section by its trading code (TA); the
 # current xlsx sheet keys it by the printed product name (PTA).
@@ -144,14 +167,6 @@ UNCOVERED_REASONS = {
     **dict.fromkeys(
         ("BZ", "LG", "BB"),
         "该品种尚未接入可核验的大商所仓单数据",
-    ),
-    **dict.fromkeys(
-        ("PB", "WR", "FU", "BR", "AD", "BC"),
-        "该品种仓库仓单分项映射尚未接入核验",
-    ),
-    **dict.fromkeys(
-        ("PX", "PR", "SF", "SM", "RS"),
-        "该品种郑商所仓单分项映射尚未接入核验",
     ),
     "IH": "中国金融期货交易所股指期货不设交易所仓单库存",
     "IM": "中国金融期货交易所股指期货不设交易所仓单库存",
@@ -290,7 +305,9 @@ def parse_shfe_json(raw: bytes, day: date) -> dict:
             raise ValueError("mixed report units")
         if not region and label.endswith("总计"):
             segment["totals"].setdefault(label, (quantity, change))
-        elif label != "合计":
+        elif label == "合计":
+            segment.setdefault("subtotals", {})[region] = (quantity, change)
+        else:
             segment["rows"].setdefault(label, (quantity, change))
     if not segments:
         raise ValueError("missing report segments")
@@ -565,7 +582,12 @@ def _shfe_segment(parsed: dict, symbol: str) -> tuple[dict, str, tuple[int, int]
     if segment is None:
         raise ValueError("missing report segment")
     for label in labels:
-        pair = segment["totals"].get(label) or segment["rows"].get(label)
+        if label == "合计":
+            # Legacy BC published a regional subtotal instead of a national total.
+            subtotals = segment.get("subtotals", {})
+            pair = next(iter(subtotals.values())) if len(subtotals) == 1 else None
+        else:
+            pair = segment["totals"].get(label) or segment["rows"].get(label)
         if pair is not None:
             return segment, label, pair
     # Gold publishes one vault row instead of a region total.

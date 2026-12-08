@@ -1046,18 +1046,19 @@ Object.assign(App, {
     if (this._klineResizeObserver) this._klineResizeObserver.disconnect();
     this._klineResizeObserver = null;
     if (!container || typeof ResizeObserver === 'undefined') return;
-    var width = container.clientWidth;
+    var width = container.clientWidth, height = container.clientHeight;
     var pending = false;
     var self = this;
     var observer = new ResizeObserver(function(entries) {
-      var nextWidth = entries[0].contentRect.width;
-      if (nextWidth === width) return;
-      width = nextWidth;
-      if (!width || pending) return;
+      var rect = entries[0].contentRect;
+      if (rect.width === width && rect.height === height) return;
+      width = rect.width;
+      height = rect.height;
+      if (!width || !height || pending) return;
       pending = true;
       requestAnimationFrame(function() {
         pending = false;
-        if (width && self._klineResizeObserver === observer && self._klineChart) self._klineChart.resize();
+        if (width && height && self._klineResizeObserver === observer && self._klineChart) self._klineChart.resize();
       });
     });
     this._klineResizeObserver = observer;

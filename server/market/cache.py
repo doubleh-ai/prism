@@ -22,6 +22,17 @@ _L1_LOCK = threading.Lock()
 _L1_TOKEN: tuple[str, int, int, int, int, int, int] | None = None
 
 
+def provider_cache_key(method: str, provider_name: str, *parts: str) -> str:
+    # Keep caches populated using earlier units or incomplete bars isolated.
+    if method == "quote" and provider_name == "tencent":
+        method = "quote-shares-cny"
+    if method == "kline-v3" and provider_name == "akshare":
+        method = "kline-v4"
+    if method == "fundamentals":
+        method = "fundamentals-v2"
+    return f"{method}:{provider_name}:" + ":".join(parts)
+
+
 def _cohere_l1() -> tuple[str, int, int, int, int, int, int]:
     global _L1_TOKEN
     token = database.cache_coherence_token()

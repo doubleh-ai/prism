@@ -4731,10 +4731,21 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
 }
 #marketKlineChart {
   height: 396px;
+  max-width: 100%;
+  overflow: hidden;
+  position: relative;
   cursor: crosshair;
 }
 #marketKlineChart.has-sub-oscillator {
   height: 448px;
+}
+@media (max-width: 900px) {
+  #marketKlineChart {
+    height: 300px;
+  }
+  #marketKlineChart.has-sub-oscillator {
+    height: 356px;
+  }
 }
 
 /* 3-Stage Live Industry Transmission & Commodity Polarity Card */

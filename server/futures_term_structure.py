@@ -13,6 +13,7 @@ import httpx
 
 from . import dce_futures, exchange_futures, futures, futures_inventory, public_network
 from .data_availability import source_failure
+from .market.clock import in_market_hours
 from .market.swr_cache import AsyncSWRCache
 
 DEFAULT_SYMBOLS = (
@@ -487,6 +488,7 @@ async def snapshot(symbols: list[str] | None = None) -> dict:
     """Return ordered exchange or Sina observations, with independent source failures."""
     requested = list(DEFAULT_SYMBOLS) if symbols is None else symbols
     now = _today()
+    fresh_ttl, swr_ttl = (45.0, 300.0) if in_market_hours(now) else (300.0, 1800.0)
     candidates = _report_days(now)
     scope = (
         now.date(),
@@ -508,8 +510,8 @@ async def snapshot(symbols: list[str] | None = None) -> dict:
 
         return await _CACHE.get_or_fetch(
             (symbol, *scope),
-            fresh_ttl=30.0,
-            swr_ttl=180.0,
+            fresh_ttl=fresh_ttl,
+            swr_ttl=swr_ttl,
             loader=fetch,
             can_cache=lambda entry: entry["item"]["status"] in {"available", "stale"},
         )

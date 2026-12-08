@@ -6,7 +6,7 @@ Object.assign(App, {
 
   _tourSteps: {
     market: [
-      {sel:".icon-rail-btn[data-workbench-view='market']",title:"多维 K 线与筹码复盘",text:"支持 60分/日/周/月前复权切换、BOLL 与 VPOC 筹码峰支撑阻力、MACD/KDJ/RSI 联动副图，并自动为本人持仓标出成本与止损线。"},
+      {sel:".icon-rail-btn[data-workbench-view='market']",title:"多维 K 线与筹码复盘",text:"支持 60 分钟、日、周、月前复权 K 线与 BOLL。缩放图表时，VPOC 筹码峰、70% 价值区和区间高低点随可视窗口更新。MACD、KDJ、RSI 副图可平滑切换，图中也会标出本人持仓的成本与止损线。"},
       {sel:"#omniJumpBtn",title:"全域速查与秒跳 (/ 或 ⌘P)",text:"点击顶栏『速查 /』或按 /、⌘P，可跨市场搜索沪深北 A 股、自选股、80 个国内期货主力与 16 个全球外盘基准，也可直达七大工作区。"},
       {sel:"#marketEtfFlowsBox",title:"ETF 份额申赎与底背离观测",text:"回到市场全景，可核对核心 ETF 的份额申赎金额、单位净值和披露日期。价格回落、成交量偏低而份额持续净申购时会标出底背离。点击 ETF 卡片打开详情。"},
       {sel:"#marketThermometer",title:"市场情绪温度计",text:"在市场全景查看沪深京 A 股涨跌家数、涨跌停和炸板率。情绪温度综合上涨占比、涨跌停强弱、封板表现与收盘量能。"},
@@ -46,7 +46,7 @@ Object.assign(App, {
       {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"结合私人仓位推演",text:"点击情报卡片上的「结合我的仓位底牌推演」，可请随行 Agent 按真实仓位分析。点击底部浮岛或按 ⌘K 即可打开 Agent，在设置中配置仓位和研究偏好。"},
     ],
     reports: [
-      {sel:".icon-rail-btn[data-workbench-view='reports']",title:"研报归档",text:"在 Agent 回答上点击「收藏研报」，即可在这里回看。符合归档条件的深度回答会在正文下方提示。"},
+      {sel:".icon-rail-btn[data-workbench-view='reports']",title:"研报归档",text:"在 Agent 回答上点击「收藏研报」，即可在这里回看。符合归档条件的深度回答会在正文下方提示。随行 Agent 支持对已归档的研究与知识库做全文检索，也可用标的别名查询。"},
       {sel:".journal-kpi-grid",title:"跨资产判断胜率统计",text:"统一汇总你在 A 股个股与商品期货中登记的多空观点，按最新真实行情客观统计印证率。"},
       {sel:".journal-bias-banner",title:"画像联动诊断与深度复盘",text:"系统自动识别你的多空偏差倾向，可一键交由随行 Agent 生成阶段性复盘改进建议。"},
     ],

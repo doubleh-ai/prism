@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import time
+from bisect import bisect_left
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -50,7 +51,7 @@ _NON_EQUITY_ETFS = frozenset(
 _METRICS = ("pe_ttm", "pb", "dividend_yield")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class DailyValuation:
     day: date
     name: str
@@ -65,6 +66,13 @@ class ValuationHistory:
     observations: list[DailyValuation]
     source: str
     source_url: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RankedSnapshot:
+    item: dict
+    observations: list[DailyValuation]
+    yields: list[tuple[date, float | None]]
 
 
 def _number(value) -> float | None:
@@ -260,7 +268,7 @@ def _build_item(symbol, kind, history: ValuationHistory | None, distributions, a
         item = _unavailable(symbol, kind, _NOT_APPLICABLE if is_etf else "valuation_history_unavailable")
         if is_etf:
             item["metric_reasons"]["dividend_yield"] = "price_history_unavailable"
-        return item
+        return _RankedSnapshot(item, [], [])
 
     observations = history.observations
     latest = observations[-1]
@@ -335,13 +343,45 @@ def _build_item(symbol, kind, history: ValuationHistory | None, distributions, a
         reasons["pb"] = "negative_or_zero_pb"
     item["metric_reasons"] = {metric: reason for metric, reason in reasons.items() if reason}
     item["status"] = "partial" if item["metric_reasons"] else "stale" if item["stale"] else "available"
-    return item
+    return _RankedSnapshot(item, observations, yield_by_date)
+
+
+def _pit_series(snapshot: _RankedSnapshot, history_days: int) -> list[dict]:
+    observations = snapshot.observations
+    dates = [row.day for row in observations]
+    is_etf = snapshot.item["asset_kind"] in {"etf", "t0_etf"}
+    series = []
+    for index in range(max(0, len(dates) - history_days), len(dates)):
+        day = dates[index]
+        earliest = day - timedelta(days=min(_DAYS_5Y, day.toordinal() - 1))
+        start = bisect_left(dates, earliest, hi=index + 1)
+        end = index + 1
+        window = observations[start:end]
+        latest = observations[index]
+        row = {"date": day.isoformat()}
+        for metric in ("pe_ttm", "pb"):
+            current = getattr(latest, metric)
+            value = None
+            if not is_etf and current is not None and current > 0:
+                samples = [(obs.day, v) for obs in window if (v := getattr(obs, metric)) is not None]
+                value, _ = _rank(samples, current, missing=None, insufficient=None)
+            row[metric + "_percentile_5y"] = value
+        value, _ = _rank(
+            [(d, v) for d, v in snapshot.yields[start:end] if v is not None],
+            snapshot.yields[index][1],
+            missing=None,
+            insufficient=None,
+            inclusive=True,
+        )
+        row["dividend_yield_percentile_5y"] = value
+        series.append(row)
+    return series
 
 
 async def _fetch_symbol(client, symbol, kind, start, anchor):
     is_etf = kind in {"etf", "t0_etf"}
     if is_etf and (symbol.startswith(("511", "518")) or symbol in _NON_EQUITY_ETFS):
-        return _unavailable(symbol, kind, _NON_EQUITY), True
+        return _RankedSnapshot(_unavailable(symbol, kind, _NON_EQUITY), [], []), True
     prices = (
         _etf_history(client, symbol, start, anchor)
         if is_etf
@@ -353,14 +393,14 @@ async def _fetch_symbol(client, symbol, kind, start, anchor):
     for result in (history, distributions):
         if isinstance(result, BaseException) and not isinstance(result, _SOURCE_ERRORS):
             raise result
-    item = _build_item(
+    snapshot = _build_item(
         symbol,
         kind,
         history if isinstance(history, ValuationHistory) else None,
         distributions if isinstance(distributions, list) else None,
         anchor,
     )
-    return item, item["date"] is not None and isinstance(distributions, list)
+    return snapshot, snapshot.item["date"] is not None and isinstance(distributions, list)
 
 
 def _cached(key):
@@ -380,9 +420,9 @@ def _remember(key, item):
             _CACHE.popitem(last=False)
 
 
-async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
+async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None, history_days=0):
     """Rank each metric over at most five years of eligible daily observations."""
-    args = EquityValuationArgs(symbols=symbols, as_of=as_of)
+    args = EquityValuationArgs(symbols=symbols, as_of=as_of, history_days=history_days)
     symbols = list(dict.fromkeys(args.symbols))
     anchor = date.fromisoformat(as_of) if as_of else datetime.now(MARKET_TZ).date()
     sources = (
@@ -397,11 +437,13 @@ async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
 
     async def load():
         nonlocal cacheable
-        result, cacheable = await _collect_valuation_percentiles(symbols, anchor, as_of, sources)
+        result, cacheable = await _collect_valuation_percentiles(
+            symbols, anchor, as_of, sources, args.history_days
+        )
         return result
 
     return await _RESULT_CACHE.get_or_fetch(
-        (tuple(symbols), anchor, as_of, sources),
+        (tuple(symbols), anchor, as_of, sources, args.history_days),
         fresh_ttl=900.0,
         swr_ttl=7200.0,
         loader=load,
@@ -410,7 +452,7 @@ async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
     )
 
 
-async def _collect_valuation_percentiles(symbols, anchor, as_of, sources):
+async def _collect_valuation_percentiles(symbols, anchor, as_of, sources, history_days):
     start = anchor - timedelta(days=min(_DAYS_5Y, anchor.toordinal() - 1))
     results = {}
     pending = []
@@ -444,23 +486,29 @@ async def _collect_valuation_percentiles(symbols, anchor, as_of, sources):
                 fetched = await asyncio.gather(*tasks.values(), return_exceptions=True)
             for symbol, outcome in zip(tasks, fetched, strict=True):
                 if isinstance(outcome, asyncio.CancelledError):
-                    item, usable = _unavailable(symbol, kinds[symbol], "valuation_history_unavailable"), False
+                    snapshot = _RankedSnapshot(
+                        _unavailable(symbol, kinds[symbol], "valuation_history_unavailable"), [], []
+                    )
+                    usable = False
                 elif isinstance(outcome, BaseException):
                     raise outcome
                 else:
-                    item, usable = outcome
-                results[symbol] = item
-                if usable and item["date"] is not None:
-                    _remember((symbol, anchor, sources), item)
+                    snapshot, usable = outcome
+                results[symbol] = snapshot
+                if usable and snapshot.item["date"] is not None:
+                    _remember((symbol, anchor, sources), snapshot)
                 if not usable:
                     complete = False
 
-    items = [
-        results[symbol] | {"metric_reasons": dict(results[symbol]["metric_reasons"])} for symbol in symbols
-    ]
-    for item in items:
+    items = []
+    for symbol in symbols:
+        snapshot = results[symbol]
+        item = snapshot.item | {"metric_reasons": dict(snapshot.item["metric_reasons"])}
         if "distribution_source_urls" in item:
             item["distribution_source_urls"] = list(item["distribution_source_urls"])
+        if history_days:
+            item["pit_series"] = _pit_series(snapshot, history_days)
+        items.append(item)
     unavailable = [item["symbol"] for item in items if item["status"] == "unavailable"]
     if len(unavailable) == len(items):
         status = "unavailable"

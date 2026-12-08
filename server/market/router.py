@@ -115,6 +115,7 @@ async def api_kline(
     limit: int = 120,
     adjustment: PriceAdjustment = "none",
 ):
+    from .kline_reads import _serialize_bar
     from .models import describe_kline
 
     ticker = _validate_ticker(ticker)
@@ -132,7 +133,7 @@ async def api_kline(
     return {
         "ticker": ticker,
         "period": period,
-        "kline": [k.model_dump(exclude={"provenance"}) for k in kls],
+        "kline": [_serialize_bar(k, include_provenance=False) for k in kls],
         **describe_kline(kls, stale=stale),
     }
 

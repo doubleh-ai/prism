@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 from fastapi import HTTPException
 
 from ..database import get_db
+from ..research.entity_aliases import expand_query_terms
 from ..source_urls import source_display_payload
 from .public_text import public_answer_text
 
@@ -129,10 +130,21 @@ def search(user: str, query: str, *, limit: int = 8, exclude_run_id: str | None 
         or not 1 <= limit <= 20
     ):
         raise HTTPException(422, "知识检索参数无效")
-    terms = list(dict.fromkeys(re.findall(r"[\w.\-]+", query.casefold())))[:12]
+    from ..research.knowledge import search as claim_search
+
+    terms = list(
+        dict.fromkeys(
+            [
+                *(term.casefold() for term in expand_query_terms(query)),
+                *re.findall(r"[\w.\-]+", query.casefold()),
+            ]
+        )
+    )[:12]
+    documents = _documents(user, terms=terms)
+    reviewed = claim_search(user, query=query, limit=limit, exclude_run_id=exclude_run_id, reusable_only=True)
     matches = []
     seen = set()
-    for doc in _documents(user, terms=terms):
+    for doc in documents:
         if exclude_run_id and doc["run_id"] == exclude_run_id:
             continue
         key = doc["run_id"] or doc["id"]
@@ -145,11 +157,6 @@ def search(user: str, query: str, *, limit: int = 8, exclude_run_id: str | None 
         excerpt = (doc["title"] + "\n" + doc["text"])[max(0, at - 80) : at + 800]
         matches.append((score, {k: v for k, v in doc.items() if k != "text"} | {"excerpt": excerpt}))
     matches.sort(key=lambda item: item[0], reverse=True)
-    from ..research.knowledge import search as claim_search
-
-    reviewed = claim_search(
-        user, query=query, limit=min(limit, 20), exclude_run_id=exclude_run_id, reusable_only=True
-    )
     return source_display_payload(
         {
             "results": [row for _, row in matches[:limit]],

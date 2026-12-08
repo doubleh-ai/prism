@@ -477,9 +477,13 @@ def universe(*, include_basis: bool = False):
             prev_c = bars[-2].get("close")
             chg = round((bars[-1]["close"] / prev_c - 1.0) * 100.0, 2) if prev_c else None
             sig_tag, sig_tone = _pick_tile_signal(symbol, bars, pct_map, observed)
+            roll = futures.compute_roll_adjusted_metrics(bars)
             preview = {
                 "close": bars[-1]["close"],
                 "change_pct": chg,
+                "roll_adjusted_change_pct": roll["roll_adjusted_change_pct"],
+                "roll_adjusted_ret_20d_pct": roll["roll_adjusted_ret_20d_pct"],
+                "roll_event_detected": roll["roll_event_detected"],
                 "pct_5y": pct,
                 "pct_1y": pct_map.get("close_pct_1y"),
                 "seasonal_pct": pct_map.get("close_seasonal_pct"),

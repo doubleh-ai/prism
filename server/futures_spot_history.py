@@ -9,12 +9,11 @@ re-read from the dated page that printed them.
 Only dates the source actually lists are returned: non-trading days, empty
 pages and days where the table does not list the product are omitted, never
 interpolated, zero-filled or replaced by another date. Prices are returned in
-the product's futures quote unit. The one documented conversion (glass:
-``元/平方米 * 80 = 元/吨``, printed on the source chart page) is applied
-explicitly and disclosed in ``source_unit``/``unit_conversion``; every
-observation is additionally cross-checked against the same row's main-contract
-futures price so a mislabelled source unit fails as ``unit_unverified``
-instead of silently mixing units.
+the product's futures quote unit. The documented glass conversion and the
+exact mass-unit conversions for hogs and eggs are disclosed in
+``source_unit``/``unit_conversion``. Observations are checked against the
+same row's main-contract futures price so that inconsistent units yield
+``unit_unverified``.
 """
 
 from __future__ import annotations
@@ -84,13 +83,14 @@ _CACHE_LOCK = Lock()
 #: banner is not reliable (gold is 元/克, silver 元/千克, glass 元/平方米), so
 #: every mapped product names its unit explicitly here; nothing is assumed.
 _SPOT_UNITS = {symbol: "元/吨" for symbol in futures_basis.BASIS_PRODUCTS}
-_SPOT_UNITS.update({"AU": "元/克", "AG": "元/千克", "FG": "元/平方米"})
+_SPOT_UNITS.update({"AU": "元/克", "AG": "元/千克", **futures_basis._MIXED_SPOT_UNITS})
 
-#: Only conversions that the sources themselves document are applied.
+#: Explicit conversions based on documented source rules or exact mass units.
 _UNIT_CONVERSIONS = {
     ("元/平方米", "元/吨"): (80.0, "元/平方米*80=元/吨"),
     ("元/吨", "元/公斤"): (0.001, "元/吨/1000=元/公斤"),
     ("元/公斤", "元/吨"): (1000.0, "元/公斤*1000=元/吨"),
+    ("元/公斤", "元/500千克"): (500.0, "元/公斤*500=元/500千克"),
 }
 _CONVERSION_EVIDENCE = {"FG": "https://www.100ppi.com/sf/959.html"}
 
@@ -149,6 +149,35 @@ def unit_plan(symbol: str) -> dict | None:
         "formula": formula,
         "evidence_url": _CONVERSION_EVIDENCE.get(symbol),
     }
+
+
+def unit_aligned_basis_row(parsed: dict, symbol: str, day: date, url: str) -> dict | None:
+    """Verify an explicitly converted basis against the same dated source row."""
+    plan = unit_plan(symbol)
+    observed = day.isoformat()
+    if plan is None or plan["factor"] == 1.0 or parsed.get("data_as_of") != observed:
+        return None
+    group, name = futures_basis.BASIS_PRODUCTS[symbol]
+    row = parsed["products"].get(name)
+    if row is None or row["group"] != group:
+        return None
+    prices = _verified_prices(row["spot_price"], row["main_price"], plan, symbol)
+    if prices is None:
+        return None
+    spot, close = prices
+    basis = spot - close
+    if not futures_basis._consistent(basis, row["published_basis"]):
+        return None
+    return {
+        **futures_basis._collected_basis_row(row, observed, url, spot_price=spot, basis=basis),
+        "quote_unit": plan["unit"],
+        "source_unit": plan["source_unit"],
+        "unit_conversion": _conversion_details(plan),
+    }
+
+
+def _conversion_details(plan: dict) -> dict | None:
+    return {key: plan[key] for key in ("factor", "formula", "evidence_url")} if plan["formula"] else None
 
 
 def covered_symbols() -> list[str]:
@@ -366,6 +395,7 @@ async def _read_day(client, semaphore: asyncio.Semaphore, symbol: str, day: date
         "status": "row",
         "spot": float(spot),
         "futures": float(main),
+        "published_basis": row["published_basis"],
     }
 
 
@@ -375,17 +405,27 @@ def _positive(value) -> bool:
     return math.isfinite(float(value)) and float(value) > 0
 
 
-def _verified_prices(row: dict, plan: dict, symbol: str) -> tuple[float, float] | None:
-    if not _positive(row.get("futures")):
+def _verified_prices(spot, futures_price, plan: dict, symbol: str) -> tuple[float, float] | None:
+    if not _positive(futures_price):
         return None
     try:
-        spot = convert_price(row["spot"], plan["source_unit"], plan["unit"], symbol=symbol)
+        spot = convert_price(spot, plan["source_unit"], plan["unit"], symbol=symbol)
     except ValueError:
         return None
-    close = float(row["futures"])
+    close = float(futures_price)
     if _RATIO_TOLERANCE[0] <= spot / close <= _RATIO_TOLERANCE[1]:
         return spot, close
     return None
+
+
+def _history_prices(row: dict, plan: dict, symbol: str) -> tuple[float, float] | None:
+    prices = _verified_prices(row.get("spot"), row.get("futures"), plan, symbol)
+    # Previously persisted rows lack the source's published spread.
+    if prices is not None and plan["factor"] != 1.0 and (published := row.get("published_basis")) is not None:
+        spot, close = prices
+        if not futures_basis._consistent(spot - close, published):
+            return None
+    return prices
 
 
 def _attempts(results: list[dict]) -> list[dict]:
@@ -633,7 +673,7 @@ async def history(
         if row["date"] < today_iso
         and (
             row["status"] in {"no_publication", "not_listed"}
-            or (row["status"] == "row" and _verified_prices(row, plan, variety) is not None)
+            or (row["status"] == "row" and _history_prices(row, plan, variety) is not None)
         )
     ]
     if finalized:
@@ -726,7 +766,7 @@ async def history(
     ratios: list[float] = []
     unverified: list[str] = []
     for result in rows:
-        prices = _verified_prices(result, plan, variety)
+        prices = _history_prices(result, plan, variety)
         if prices is None:
             unverified.append(result["date"])
             continue
@@ -757,7 +797,7 @@ async def history(
             identity,
             error_code="unit_unverified",
             reason=(
-                f"{len(unverified)} 个日期的现货价与同日主力期货价量级不一致，无法确认现货单位；"
+                f"{len(unverified)} 个日期的同日现期价格量级或披露差值无法核对，无法确认现货单位；"
                 "未换算、未返回可能混用单位的序列"
             ),
             start=start,
@@ -768,8 +808,8 @@ async def history(
             coverage=coverage,
             extra={"unverified_dates": unverified[:8], "ratio_tolerance": list(_RATIO_TOLERANCE)},
             gaps=[
-                "现货价与同日主力期货价的比值超出 "
-                f"[{_RATIO_TOLERANCE[0]}, {_RATIO_TOLERANCE[1]}]，按单位不可核对处理"
+                "现货与同日主力期货价格比值须在 "
+                f"[{_RATIO_TOLERANCE[0]}, {_RATIO_TOLERANCE[1]}] 内；换算后现期差须与可用披露一致"
             ],
         )
         return value
@@ -803,15 +843,7 @@ async def history(
         "unit": plan["unit"],
         "source_unit": plan["source_unit"],
         "canonical_unit": plan["unit"],
-        "unit_conversion": (
-            {
-                "factor": plan["factor"],
-                "formula": plan["formula"],
-                "evidence_url": plan["evidence_url"],
-            }
-            if plan["formula"]
-            else None
-        ),
+        "unit_conversion": _conversion_details(plan),
         "unit_checks": {
             "spot_futures_ratio_min": min(ratios),
             "spot_futures_ratio_max": max(ratios),

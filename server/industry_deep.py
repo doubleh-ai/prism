@@ -14,6 +14,7 @@ from . import config, public_network
 from .database import get_db
 
 _F10_TTL_SECONDS = 86400.0
+_F10_CACHE_VERSION = 4
 _DEEP_CHAIN_TTL_SECONDS = 7 * 86400.0
 _CLOSE_SERIES_TTL_SECONDS = 1800.0
 _daily_closes_cache: dict[str, tuple[float, dict[str, float]]] = {}
@@ -85,6 +86,15 @@ def _sina_symbol(clean_code: str) -> str:
     return f"sz{clean_code}"
 
 
+def _clean_em_industry(raw: str) -> str:
+    levels: list[str] = []
+    for part in raw.split("-"):
+        level = part.strip()
+        if level and (not levels or levels[-1] != level):
+            levels.append(level)
+    return "-".join(levels)
+
+
 def infer_chain_from_em_industry(
     em_industry: str, themes: list[str], stock_name: str
 ) -> tuple[str, int] | None:
@@ -109,7 +119,8 @@ def fetch_f10_business_profile(clean_code: str) -> dict[str, Any]:
     if row and (now - float(row["updated_at"] or 0)) < _F10_TTL_SECONDS:
         try:
             cached = json.loads(row["payload_json"])
-            if isinstance(cached, dict) and cached.get("fetched_v") == 3:
+            if isinstance(cached, dict) and cached.get("fetched_v") == _F10_CACHE_VERSION:
+                cached["em_industry"] = _clean_em_industry(str(cached.get("em_industry") or ""))
                 return cached
         except Exception:
             pass
@@ -251,7 +262,7 @@ def fetch_f10_business_profile(clean_code: str) -> dict[str, Any]:
 
     jb_list = surv_json.get("jbzl") if isinstance(surv_json.get("jbzl"), list) else []
     jb0 = jb_list[0] if jb_list and isinstance(jb_list[0], dict) else {}
-    em_industry = str(jb0.get("EM2016") or jb0.get("STR_INDUS") or "").strip()
+    em_industry = _clean_em_industry(str(jb0.get("EM2016") or jb0.get("STR_INDUS") or ""))
 
     ssbk = conc_json.get("ssbk") if isinstance(conc_json.get("ssbk"), list) else []
     themes: list[str] = []
@@ -285,7 +296,7 @@ def fetch_f10_business_profile(clean_code: str) -> dict[str, Any]:
 
     payload = {
         "fetched": True,
-        "fetched_v": 3,
+        "fetched_v": _F10_CACHE_VERSION,
         "report_date": latest_date,
         "em_industry": em_industry,
         "products": products,

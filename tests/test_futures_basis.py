@@ -264,15 +264,90 @@ async def test_read_basis_reports_missing_rows_and_inconsistent_units():
         return httpx.Response(200, content=_empty_page(EMPTY_DAY))
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
-        glass = await basis.read_basis(client, "FG", DAY, _deadline())
+        mixed_units = [
+            await basis.read_basis(client, symbol, DAY, _deadline()) for symbol in ("FG", "LH", "JD")
+        ]
         oil = await basis.read_basis(client, "SC", DAY, _deadline())
         absent = await basis.read_basis(client, "CU", EMPTY_DAY, _deadline())
-    assert glass["status"] == "basis_unavailable"
-    assert glass["error_code"] == "source_price_mismatch"
-    assert "basis" not in glass
+    for result in mixed_units:
+        assert result["status"] == "basis_unavailable"
+        assert result["error_code"] == "source_price_mismatch"
+        assert "basis" not in result
     assert oil["status"] == "basis_unavailable" and oil["error_code"] == "symbol_not_covered"
     assert absent["status"] == "basis_unavailable" and absent["error_code"] == "report_not_found"
     assert "basis" not in absent
+
+
+async def test_latest_table_aligns_expanded_catalog_with_one_source_page(monkeypatch):
+    calls = []
+
+    def serve(request):
+        calls.append(str(request.url))
+        return httpx.Response(200, content=_fixture("ppi_sf_20261120.html"))
+
+    monkeypatch.setattr(public_network, "async_client", _client_factory(serve))
+    same_unit = {
+        "PB": 383.75,
+        "WR": 28.0,
+        "BR": 1160.0,
+        "SF": -323.71,
+        "SM": -134.0,
+        "CY": 3130.0,
+        "PX": 1328.0,
+        "PR": 741.5,
+        "L": 1055.67,
+        "EG": 1069.33,
+        "EB": 1398.0,
+        "BZ": 376.67,
+    }
+    converted = {
+        "FG": (980.0, 885.0, 95.0, "元/平方米", "元/吨", 80.0),
+        "LH": (9330.0, 9215.0, 115.0, "元/公斤", "元/吨", 1000.0),
+        "JD": (4250.0, 3186.0, 1064.0, "元/公斤", "元/500千克", 500.0),
+    }
+    rows = await basis.latest_table([*same_unit, *converted], DAY)
+    assert calls == [page_url(DAY)]
+    assert set(rows) == set(same_unit) | set(converted)
+    for symbol, computed in same_unit.items():
+        assert rows[symbol]["status"] == "collected"
+        assert rows[symbol]["data_as_of"] == DAY.isoformat()
+        assert rows[symbol]["basis"] == pytest.approx(computed)
+        assert "unit_conversion" not in rows[symbol]
+    for symbol, (spot_price, futures_price, spread, source_unit, quote_unit, factor) in converted.items():
+        result = rows[symbol]
+        assert result["status"] == "collected" and result["data_as_of"] == DAY.isoformat()
+        assert result["source_url"] == page_url(DAY)
+        assert (result["spot_price"], result["futures_price"], result["basis"]) == (
+            spot_price,
+            futures_price,
+            spread,
+        )
+        assert result["source_published_basis"] == spread
+        assert result["source_unit"] == source_unit and result["quote_unit"] == quote_unit
+        assert result["unit_conversion"]["factor"] == factor
+        assert result["futures_contract"] and result["basis_direction"] == "spot_premium"
+        direct = await basis.snapshot(symbol, DAY.isoformat())
+        assert direct["status"] == "basis_unavailable" and direct["error_code"] == "source_price_mismatch"
+
+
+@pytest.mark.parametrize(("field", "value"), [("spot_price", 2.0), ("published_basis", 40.0)])
+async def test_latest_table_refuses_unverified_conversions(monkeypatch, field, value):
+    def parse(raw, day):
+        parsed = parse_basis_page(raw, day)
+        parsed["products"]["玻璃"][field] = value
+        return parsed
+
+    monkeypatch.setattr(basis, "parse_basis_page", parse)
+    monkeypatch.setattr(
+        public_network,
+        "async_client",
+        _client_factory(lambda request: httpx.Response(200, content=_fixture("ppi_sf_20261120.html"))),
+    )
+    rows = await basis.latest_table(["FG", "CU"], DAY)
+    assert rows["FG"]["status"] == "basis_unavailable"
+    assert rows["FG"]["error_code"] == "source_price_mismatch"
+    assert "basis" not in rows["FG"]
+    assert rows["CU"]["status"] == "collected"
 
 
 async def test_snapshot_window_walks_back_and_keeps_dates_and_cache_separate(monkeypatch):

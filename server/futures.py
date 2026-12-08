@@ -12,6 +12,8 @@ import json
 import math
 import time
 from datetime import datetime, timedelta
+from itertools import pairwise
+from statistics import median
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -514,6 +516,71 @@ def parse_bars(raw, today, *, window: int = 180):
     return bars[-window:]
 
 
+def compute_roll_adjusted_metrics(bars: list[dict], *, active_spread_pct: float | None = None) -> dict:
+    """Link recent returns using each suspected roll day's opening gap.
+
+    The detection uses historical prices and open interest. A current spread
+    cannot establish the size or timing of a historical roll.
+    """
+    result = {
+        "raw_ret_20d_pct": None,
+        "roll_adjusted_change_pct": None,
+        "roll_adjusted_ret_20d_pct": None,
+        "roll_event_detected": False,
+        "roll_events_20d": [],
+    }
+    recent = bars[-25:]
+    if len(recent) < 2:
+        return result
+
+    def number(value, *, positive=False):
+        try:
+            return _number(value, positive=positive)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    closes = [number(bar.get("close"), positive=True) for bar in recent]
+    daily_returns = [
+        abs(current / prior - 1) * 100 for prior, current in pairwise(closes) if prior and current
+    ]
+    if not daily_returns:
+        return result
+    threshold = max(2.2 * median(daily_returns), 1.8)
+
+    factors = []
+    for index, (prior, current) in enumerate(pairwise(recent), start=1):
+        previous_close, close = closes[index - 1 : index + 1]
+        opening = number(current.get("open"), positive=True)
+        if not (previous_close and close and opening):
+            continue
+        ratio = opening / previous_close
+        gap = (ratio - 1) * 100
+        if abs(gap) + 1e-9 < threshold:
+            continue
+        previous_interest = number(prior.get("open_interest", prior.get("hold")))
+        interest = number(current.get("open_interest", current.get("hold")))
+        if previous_interest is None or interest is None:
+            continue
+        jump = abs(interest - previous_interest) / max(previous_interest, 1.0) * 100
+        if jump >= 18.0 and index >= len(recent) - 20:
+            factors.append(ratio)
+            result["roll_events_20d"].append(
+                {"date": current["date"], "gap_pct": round(gap, 4), "oi_jump_pct": round(jump, 4)}
+            )
+            if index == len(recent) - 1:
+                result["roll_adjusted_change_pct"] = round((close / opening - 1) * 100, 4)
+
+    last, previous = closes[-1], closes[-2]
+    if last and previous and result["roll_adjusted_change_pct"] is None:
+        result["roll_adjusted_change_pct"] = round((last / previous - 1) * 100, 4)
+    if len(closes) >= 21 and last and (base := closes[-21]):
+        raw_ratio = last / base
+        result["raw_ret_20d_pct"] = round((raw_ratio - 1) * 100, 4)
+        result["roll_adjusted_ret_20d_pct"] = round((raw_ratio / math.prod(factors) - 1) * 100, 4)
+    result["roll_event_detected"] = bool(factors)
+    return result
+
+
 def _base_snapshot(symbol, collected_at):
     name, exchange, official_url, drivers = PRODUCTS[symbol]
     return {
@@ -540,15 +607,13 @@ def _base_snapshot(symbol, collected_at):
             for key in ("date", "open", "high", "low", "close", "volume", "open_interest", "settlement")
         },
         "technical": {
-            key: None
-            for key in (
-                "sma20",
-                "sma60",
-                "change_pct",
-                "return_5_observations_pct",
-                "range20_low",
-                "range20_high",
-            )
+            "sma20": None,
+            "sma60": None,
+            "change_pct": None,
+            "return_5_observations_pct": None,
+            "range20_low": None,
+            "range20_high": None,
+            **compute_roll_adjusted_metrics([]),
         },
         "positioning": {
             "volume": None,
@@ -599,6 +664,7 @@ def analyze(symbol, bars, collected_at):
             else None,
             "range20_low": min(row["low"] for row in bars[-20:]) if len(bars) >= 20 else None,
             "range20_high": max(row["high"] for row in bars[-20:]) if len(bars) >= 20 else None,
+            **compute_roll_adjusted_metrics(bars),
         },
         "positioning": {
             **base["positioning"],

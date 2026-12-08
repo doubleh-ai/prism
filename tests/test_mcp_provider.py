@@ -369,6 +369,8 @@ async def test_adjusted_kline_fails_over_and_preserves_cached_provenance(client,
     assert calls == [
         ("primary", "600519", "1d", 320, "qfq"),
         ("secondary", "600519", "1d", 320, "qfq"),
+        ("primary", "600519", "1d", 320, "none"),
+        ("secondary", "600519", "1d", 320, "none"),
     ]
     assert len(data["bars"]) == 320 and data["adjustment"] == "qfq"
     assert data["data_as_of"] == (first_day + timedelta(days=320)).isoformat()
@@ -379,6 +381,7 @@ async def test_adjusted_kline_fails_over_and_preserves_cached_provenance(client,
     assert data["provenance"]["adapter"] == "secondary"
     assert data["provenance"]["adjustment"] == "qfq"
     assert data["provenance"]["stale"] is False
+    assert data["bars"][-1]["raw_close"] == 11 and data["bars"][-1]["adj_factor"] == 1
 
     fallback.get_kline = failed
     with get_db() as db:
@@ -470,16 +473,16 @@ async def test_largest_batch_has_at_most_eight_pending_reads(client, mcp_headers
 
     current = maximum = 0
 
-    async def unavailable(symbol, period, limit, adjustment):
+    async def unavailable(symbol, *, period, limit, adjustment):
         nonlocal current, maximum
         current += 1
         maximum = max(current, maximum)
         await asyncio.sleep(0)
         current -= 1
-        return {"symbol": symbol, "status": "unavailable", "cache_hit": False, "provenance": {"stale": False}}
+        return [], False, False
 
     symbols = [str(600000 + index) for index in range(30)]
-    monkeypatch.setattr(kline_reads, "ashare_kline", unavailable)
+    monkeypatch.setattr(kline_reads, "get_chain", lambda: SimpleNamespace(get_kline_with_cache=unavailable))
     result = await call_tool(client, mcp_headers, "ashare_kline_batch", {"symbols": symbols})
     assert result["unavailable_symbols"] == symbols
     assert result["status"] == "unavailable"
@@ -489,13 +492,22 @@ async def test_largest_batch_has_at_most_eight_pending_reads(client, mcp_headers
 async def test_kline_batch_retains_ready_items_when_one_read_times_out(client, mcp_headers, monkeypatch):
     from server.market import kline_reads
 
-    async def read(symbol, period, limit, adjustment):
+    async def read(symbol, *, period, limit, adjustment):
         if symbol == "sh000300":
             await asyncio.Event().wait()
-        return {"symbol": symbol, "status": "available", "cache_hit": True, "provenance": {"stale": False}}
+        bar = KLine(
+            timestamp=market_timestamp("2026-02-03"),
+            open=10,
+            high=13,
+            low=9,
+            close=11,
+            volume=100,
+            adjustment=adjustment,
+        )
+        return [bar], False, True
 
     monkeypatch.setattr(kline_reads, "_BATCH_SECONDS", 0.01)
-    monkeypatch.setattr(kline_reads, "ashare_kline", read)
+    monkeypatch.setattr(kline_reads, "get_chain", lambda: SimpleNamespace(get_kline_with_cache=read))
     batch = await call_tool(
         client, mcp_headers, "ashare_kline_batch", {"symbols": ["sh000300", "600519"], "adjustment": "hfq"}
     )
@@ -1007,6 +1019,26 @@ async def test_futures_spot_history_returns_latest_bounded_observations(
     assert len(result[series_key]) == 620
 
 
+async def test_spot_history_reuses_collected_results_with_the_same_limit(monkeypatch):
+    loads = 0
+
+    async def history(symbol, start_date, end_date):
+        nonlocal loads
+        loads += 1
+        if loads == 1:
+            return {"status": "unavailable"}
+        return {"status": "collected", "observations": [{"price": price} for price in range(10)]}
+
+    monkeypatch.setattr(futures_spot_history, "history", history)
+    read = mcp_provider.futures_spot_history_read
+    assert (await read("CU", None, None, 5))["status"] == "unavailable"
+    collected = await read("CU", None, None, 5)
+    assert await read("CU", None, None, 5) == collected
+    assert loads == 2
+    assert len((await read("CU", None, None, 8))["items"]) == 8
+    assert loads == 3
+
+
 async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_headers, monkeypatch, tmp_path):
     revision_path = tmp_path / "revision"
     revision = "a" * 40
@@ -1088,6 +1120,21 @@ def test_health_probe_error_count_cache_expires_and_resets(monkeypatch, tmp_path
     assert count() == 0
 
 
+async def test_warm_health_probe_reads_without_a_worker_or_filesystem(monkeypatch):
+    monkeypatch.setattr(mcp_provider, "_read_deployed_revision", lambda: "a" * 40)
+    cold = mcp_provider.platform_health_probe()
+    assert cold["diagnostics_24h_errors"] == 0
+
+    def unexpected_io(*args, **kwargs):
+        pytest.fail("warm health probe used blocking I/O")
+
+    monkeypatch.setattr(mcp_provider, "_read_database", unexpected_io)
+    monkeypatch.setattr(mcp_provider, "get_db", unexpected_io)
+    monkeypatch.setattr(mcp_provider, "_read_deployed_revision", unexpected_io)
+    warm = await mcp_provider._TOOLS["platform_health_probe"].read()
+    assert warm["diagnostics_24h_errors"] == 0 and warm["deployed_revision"] == cold["deployed_revision"]
+
+
 def test_futures_overview_cache_respects_reader_identity_ttl_and_telemetry_reset(monkeypatch):
     clock = SimpleNamespace(ticks=100.0)
     monkeypatch.setattr(futures_workspace, "time", SimpleNamespace(monotonic=lambda: clock.ticks))
@@ -1146,7 +1193,7 @@ async def test_sensor_warmer_prioritizes_health_probe_samples(monkeypatch):
     monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "0")
     monkeypatch.setattr(mcp_provider, "load_tokens", lambda: {"mcp_read": TOKEN})
     etfs = [symbol for symbol, _, _ in market_thermometer.ETF_POOL][:12]
-    equities = ["600001", etfs[0], "600000", "600000", *(f"{code:06}" for code in range(600002, 600030))]
+    equities = ["600001", etfs[0], "600000", "600000", *(f"{code:06}" for code in range(600002, 600060))]
     bridge = {"chains": [{"equities": [{"symbol": symbol} for symbol in equities]}]}
     stages = []
     budgets = []
@@ -1178,12 +1225,22 @@ async def test_sensor_warmer_prioritizes_health_probe_samples(monkeypatch):
         mcp_provider.fetch_margin_and_capital_flows,
     ):
         assert any(read.func is tool and read.keywords["symbols"][0] == "600000" for read in equity_reads)
+        assert [
+            read.keywords["symbols"]
+            for read in equity_reads
+            if read.func is tool and "600000" not in read.keywords["symbols"]
+        ] == [[f"{code:06}" for code in range(start, start + 20)] for start in (600013, 600033)]
     assert any(
         read.func is mcp_provider.fetch_margin_and_capital_flows and read.keywords == {"symbols": ["600000"]}
         for read in equity_reads
     )
+    assert futures_reads[0].func is mcp_provider.futures_snapshot_read and futures_reads[0].args == ("CU",)
+    assert tuple(
+        read.args[0] for read in futures_reads if read.func is mcp_provider.futures_snapshot_read
+    ) == ("CU", "AL", "AU", "AG", "RB", "JM", "TA", "SA", "FG", "SP", "M", "LC", "SC")
     assert any(
-        read.func is mcp_provider.futures_snapshot_read and read.args == ("CU",) for read in futures_reads
+        read.func is mcp_provider.futures_spot_history_read and read.args == ("CU", None, None, 30)
+        for read in futures_reads
     )
     assert any(
         read.func is mcp_provider.ashare_kline_batch
@@ -1301,6 +1358,97 @@ async def test_health_probe_distinguishes_cold_latency_and_cache_hit(client, mcp
     assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == 10
     assert health["latency_ms"] == 10 and health["avg_latency_ms"] == 180
     assert health["retryable"] is None
+
+
+@pytest.mark.parametrize("recovery_cache_hit", [False, True])
+async def test_health_probe_is_exempt_from_quota_and_tracks_recovery(
+    client, mcp_headers, monkeypatch, recovery_cache_hit
+):
+    tool = "ashare_quotes"
+    arguments = {"symbols": ["600519"]}
+    clock = SimpleNamespace(ticks=10.0, wall=100)
+    monkeypatch.setattr(
+        mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=lambda: clock.wall)
+    )
+
+    async def read(symbols):
+        clock.ticks += 0.01
+        return {symbols[0]: {"price": 1}, "cache_hit": recovery_cache_hit and clock.wall > 101}
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+
+    async def health():
+        probe = await call_tool(client, mcp_headers, "platform_health_probe")
+        return next(row for row in probe["tools"] if row["name"] == tool)
+
+    await call_tool(client, mcp_headers, tool, arguments)
+    for _ in range(mcp_provider._CALLS_PER_MINUTE - 1):
+        assert mcp_provider._admit_call()
+    assert (await health())["status"] == "healthy"
+
+    clock.wall += 1
+    response = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": tool, "arguments": arguments}
+    )
+    result = response.json()
+    assert result["ok"] is False
+    assert (result["error"]["code"], result["error"]["retryable"]) == ("rate_limited", True)
+    limited = await health()
+    assert (limited["status"], limited["error_code"], limited["retryable"]) == (
+        "degraded",
+        "rate_limited",
+        True,
+    )
+    assert limited["calls"] == 2 and limited["last_success_at"] == 100
+    assert limited["cold_latency_ms"] == 10 and limited["warm_latency_ms"] is None
+    quota = mcp_provider.get_mcp_ops_summary()["rate_limit"]
+    assert quota["recent_1m_calls"] == mcp_provider._CALLS_PER_MINUTE
+    assert quota["rate_limited_since_boot"] == 1
+
+    clock.ticks += 61
+    clock.wall += 60
+    await call_tool(client, mcp_headers, tool, arguments)
+    recovered = await health()
+    assert (recovered["status"], recovered["error_code"], recovered["retryable"]) == (
+        "recovered",
+        None,
+        None,
+    )
+    assert recovered["last_success_at"] == clock.wall and recovered["warm_latency_ms"] == 10
+    assert mcp_provider.get_mcp_ops_summary()["rate_limit"]["recent_1m_calls"] == 1
+
+
+async def test_health_probe_records_warm_latency_for_stale_reads(client, mcp_headers, monkeypatch):
+    tool = "ashare_quotes"
+    clock = SimpleNamespace(ticks=20.0)
+    monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=time.time))
+    outcomes = iter([(False, 0.35), (True, 0.012)])
+
+    async def read(symbols):
+        stale, duration = next(outcomes)
+        clock.ticks += duration
+        return {symbols[0]: {"price": 1}, "stale": stale}
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+    for _ in range(2):
+        await call_tool(client, mcp_headers, tool, {"symbols": ["600519"]})
+
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    health = next(row for row in probe["tools"] if row["name"] == tool)
+    assert (health["status"], health["error_code"]) == ("degraded", "stale_data")
+    assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == 12
+
+
+async def test_quiet_circle_remains_healthy_in_probe_and_ops_summary(client, mcp_headers):
+    tool = "circle_public_intel"
+    assert await call_tool(client, mcp_headers, tool) == []
+
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    health = next(row for row in probe["tools"] if row["name"] == tool)
+    assert health["status"] == "healthy" and health["error_code"] is None
+    assert isinstance(health["last_success_at"], int)
+    summary = mcp_provider.get_mcp_ops_summary()
+    assert summary["status"] == "ok" and summary["totals"]["failed_sensors"] == 0
 
 
 @pytest.mark.parametrize(
