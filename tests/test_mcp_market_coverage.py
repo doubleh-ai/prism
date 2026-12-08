@@ -277,12 +277,20 @@ async def test_fundamentals_preserve_zero_reporting_period_and_chain_freshness(
     monkeypatch.setattr(mcp_provider, "get_chain", lambda: SimpleNamespace(get_fundamentals=fundamentals))
     response = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": ["600519", "600000"]})
     observed, snapshot = response["data"]["items"]
-    assert observed["reporting_period"] == "2026Q3"
+    assert observed["report_period"] == observed["reporting_period"] == "2026Q3"
     assert observed["stale"] is True and snapshot["stale"] is True
     assert observed["pe_ttm"] == observed["net_profit"] == 0.0
-    assert observed["unavailable_fields"] == ["pe_static", "pb", "ps_ttm", "roe", "revenue", "market_cap"]
-    assert snapshot["reporting_period"] is None
-    assert snapshot["unavailable_fields"] == [*observed["unavailable_fields"], "reporting_period"]
+    base_fields = ["pe_static", "pb", "ps_ttm", "roe", "revenue", "market_cap"]
+    missing_metrics = ["accounting_scope", "deducted_net_profit_yoy_pct", "profit_turnaround", "roe_ttm"]
+    assert observed["unavailable_fields"] == [*base_fields, "latest_quarter", *missing_metrics]
+    assert snapshot["report_period"] is snapshot["reporting_period"] is None
+    assert snapshot["unavailable_fields"] == [
+        *base_fields,
+        "reporting_period",
+        "latest_quarter",
+        "report_period",
+        *missing_metrics,
+    ]
 
 
 @pytest.mark.parametrize("collected", [True, False])
@@ -322,3 +330,108 @@ async def test_spot_history_publishes_verified_glass_basis_and_missing_dates(mon
     assert missing[1]["date"] == "2026-11-17"
     assert missing[2]["error_code"] == "invalid_source_data"
     assert all(item["reason"] for item in missing)
+
+
+async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_unit_mismatch(
+    client, mcp_headers, monkeypatch
+):
+    from server.market.provider import ProviderNotFound
+
+    # 1. Partial missing stocks in ashare_fundamentals
+    async def fundamentals_read(code):
+        if code == "600999":
+            raise ProviderNotFound("missing")
+        return (
+            Fundamentals(
+                ticker=code,
+                source="fixture",
+                timestamp=1_800_000_000,
+                pe_ttm=12.5,
+                pb=2.1,
+                roe=15.0,
+                reporting_period="2026-09-30",
+            ),
+            False,
+        )
+
+    monkeypatch.setattr(
+        mcp_provider, "get_chain", lambda: SimpleNamespace(get_fundamentals=fundamentals_read)
+    )
+    fund_res = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": ["600519", "600999"]})
+    assert fund_res["ok"]
+    assert [item["symbol"] for item in fund_res["data"]["items"]] == ["600519"]
+    assert fund_res["data"]["items"][0]["reporting_period"] == "2026-09-30"
+    assert fund_res["data"]["unavailable_symbols"] == ["600999"]
+
+    # 2. Zero warehouse receipt preserved as numeric 0 with unit and report date
+    async def zero_receipt_snapshot(symbol):
+        return {
+            "symbol": symbol,
+            "series_status": "collected",
+            "warehouse_receipt": {
+                "status": "collected",
+                "quantity": 0,
+                "change": 0,
+                "unit": "吨",
+                "data_as_of": "2026-10-19",
+                "source_url": "https://example.com/warrants",
+            },
+        }
+
+    monkeypatch.setitem(
+        mcp_provider._TOOLS,
+        "futures_snapshot",
+        replace(mcp_provider._TOOLS["futures_snapshot"], read=zero_receipt_snapshot),
+    )
+    snap_res = await _mcp(client, mcp_headers, "futures_snapshot", {"symbol": "CU"})
+    assert snap_res["ok"]
+    receipt = snap_res["data"]["warehouse_receipt"]
+    assert receipt["status"] == "collected"
+    assert receipt["quantity"] == 0 and type(receipt["quantity"]) is int
+    assert receipt["unit"] == "吨" and receipt["data_as_of"] == "2026-10-19"
+
+    # 3. Misaligned dates: only same-day spot+futures pairs produce aligned_basis; items[] mirrors observations
+    monkeypatch.setattr(futures_spot_history, "_CACHE", {})
+
+    async def read_misaligned(_client, _sem, _symbol, day: date, _deadline):
+        if day == date(2026, 11, 18):
+            return {"date": day.isoformat(), "status": "not_listed"}
+        return {"date": day.isoformat(), "status": "row", "spot": 12.25, "futures": 885.0}
+
+    monkeypatch.setattr(futures_spot_history, "_read_day", read_misaligned)
+    spot_res = await _mcp(
+        client,
+        mcp_headers,
+        "futures_spot_history",
+        {"symbol": "FG", "start_date": "2026-11-18", "end_date": "2026-11-19", "limit": 10},
+    )
+    assert spot_res["ok"]
+    spot_data = spot_res["data"]
+    assert len(spot_data["items"]) == 1
+    assert {k: spot_data["items"][0][k] for k in ("date", "price", "unit", "source")} == {
+        "date": "2026-11-19",
+        "price": 980.0,
+        "unit": "元/吨",
+        "source": futures_spot_history.SOURCE_NAME,
+    }
+    assert [b["date"] for b in spot_data["aligned_basis"]] == ["2026-11-19"]
+    assert [m["date"] for m in spot_data["missing_dates"]] == ["2026-11-18"]
+
+    # 4. Unit mismatch: incompatible spot/futures ratio fails closed as unit_unverified without mixing units
+    monkeypatch.setattr(futures_spot_history, "_CACHE", {})
+
+    async def read_unit_mismatch(_client, _sem, _symbol, day: date, _deadline):
+        return {"date": day.isoformat(), "status": "row", "spot": 980.0, "futures": 12.0}
+
+    monkeypatch.setattr(futures_spot_history, "_read_day", read_unit_mismatch)
+    bad_unit = await _mcp(
+        client,
+        mcp_headers,
+        "futures_spot_history",
+        {"symbol": "CU", "start_date": "2026-11-19", "end_date": "2026-11-19", "limit": 10},
+    )
+    assert bad_unit["ok"]
+    assert bad_unit["data"]["status"] == "spot_history_unavailable"
+    assert bad_unit["data"]["error_code"] == "unit_unverified"
+    assert bad_unit["data"]["items"] == []
+    assert bad_unit["data"]["aligned_basis"] == []

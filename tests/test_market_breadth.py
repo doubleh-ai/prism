@@ -213,6 +213,8 @@ async def test_market_breadth_full_market_score_and_shared_cache(breadth_feed):
         "limit_up_count": 2,
         "limit_down_count": 1,
         "broken_limit_rate_pct": 33.3333,
+        "intraday_vol_pace_ratio": 1.25,
+        "volume_price_divergence": "volume_price_confirm_up",
         "sentiment_score": 75.4,
         "sentiment_regime": "情绪活跃",
         "data_as_of": STAMP.isoformat(),

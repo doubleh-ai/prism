@@ -5,6 +5,7 @@ import math
 import re
 import time
 import urllib.request
+from contextlib import suppress
 from datetime import datetime, timedelta
 from statistics import mean
 
@@ -106,6 +107,33 @@ def _session_fraction(timestamp: float | None) -> float:
     return max(5.0, min(240.0, elapsed)) / 240.0
 
 
+def compute_intraday_vol_pace_ratio(
+    volume: float | None, avg_volume_5d: float | None, timestamp: float | None
+) -> float | None:
+    """Compare the projected session volume with the recent daily average."""
+    if volume is not None and avg_volume_5d is not None and avg_volume_5d > 0:
+        return round((volume / _session_fraction(timestamp)) / avg_volume_5d, 4)
+    return None
+
+
+def _volume_price_signal(*, bullish: bool, bearish: bool, pace_ratio: float) -> str:
+    if bullish and pace_ratio <= 0.75:
+        return "price_up_volume_down"
+    if bearish and pace_ratio >= 1.35:
+        return "price_down_volume_up"
+    if bullish and pace_ratio >= 1.25:
+        return "volume_price_confirm_up"
+    if bearish and pace_ratio <= 0.75:
+        return "volume_price_confirm_down"
+    return "neutral"
+
+
+def classify_volume_price_divergence(change_pct: float | None, pace_ratio: float | None) -> str | None:
+    if change_pct is None or pace_ratio is None:
+        return None
+    return _volume_price_signal(bullish=change_pct >= 0.8, bearish=change_pct <= -0.8, pace_ratio=pace_ratio)
+
+
 def _fetch_quotes(symbols):
     aliases = {_sina_symbol(symbol): symbol for symbol in symbols}
     uri = _QUOTE_URL + ",".join(aliases)
@@ -127,14 +155,27 @@ def _fetch_quotes(symbols):
         if not price or not timestamp:
             continue
         volume, turnover = _number(parts[6]), _number(parts[37])
-        out[aliases[exchange_symbol]] = {
+        symbol = aliases[exchange_symbol]
+        data_as_of = datetime.fromtimestamp(timestamp, MARKET_TZ).isoformat(timespec="seconds")
+        iopv = None
+        if len(parts) > 78 and symbol not in INDEXES:
+            with suppress(ValueError):
+                if classify_ashare_instrument(symbol)["asset_kind"] in {"etf", "t0_etf"}:
+                    iopv = _number(parts[78])
+        premium_discount = 100.0 * (price / iopv - 1.0) if iopv else None
+        out[symbol] = {
             "price": price,
             "name": parts[1][:80],
             "change_pct": round(100 * (price / prev - 1), 4) if prev else None,
             "volume": volume * 100 if volume is not None else None,
             "turnover_yi": turnover / 10000 if turnover is not None else None,
             "data_timestamp": timestamp,
-            "data_as_of": datetime.fromtimestamp(timestamp, MARKET_TZ).isoformat(timespec="seconds"),
+            "data_as_of": data_as_of,
+            "iopv": round(iopv, 4) if iopv else None,
+            "premium_discount_pct": round(premium_discount, 4)
+            if premium_discount is not None and math.isfinite(premium_discount)
+            else None,
+            "iopv_as_of": data_as_of if iopv else None,
             "source_url": _QUOTE_URL + exchange_symbol,
             "status": "stale" if _quote_is_stale(timestamp, now) else "available",
         }
@@ -181,10 +222,15 @@ async def _observations(items, *, history_limit=22):
             "status": "unavailable",
             "price": None,
             "change_pct": None,
+            "iopv": None,
+            "premium_discount_pct": None,
+            "iopv_as_of": None,
             "ma20": None,
             "above_ma20": None,
             "ma20_dist_pct": None,
             "vol_ratio_5d": None,
+            "intraday_vol_pace_ratio": None,
+            "volume_price_divergence": None,
             "drawdown_20d_pct": None,
             "range_pct_5y": None,
             "futures_pct_5y": None,
@@ -212,15 +258,24 @@ async def _observations(items, *, history_limit=22):
         date = datetime.fromtimestamp(latest.timestamp, MARKET_TZ).date()
         result["kline_data_as_of"] = date.isoformat()
         result["kline_source_url"] = latest.provenance.source_url if latest.provenance else None
-        if (datetime.fromisoformat(quote_date).date() - date).days > 7 or len(rows) < 20:
+        if (datetime.fromisoformat(quote_date).date() - date).days > 7:
+            return result
+        avg_volume = (
+            mean(item.volume for item in rows[-5:])
+            if len(rows) >= 5 and all(math.isfinite(item.volume) and item.volume > 0 for item in rows[-5:])
+            else None
+        )
+        pace_ratio = compute_intraday_vol_pace_ratio(
+            quote.get("volume"), avg_volume, quote.get("data_timestamp")
+        )
+        result["intraday_vol_pace_ratio"] = pace_ratio
+        result["volume_price_divergence"] = classify_volume_price_divergence(
+            quote.get("change_pct"), pace_ratio
+        )
+        if len(rows) < 20:
             return result
         ma20 = mean(item.close for item in rows[-20:])
         price = quote["price"]
-        avg_volume = (
-            mean(item.volume for item in rows[-5:])
-            if all(math.isfinite(item.volume) and item.volume > 0 for item in rows[-5:])
-            else None
-        )
         high20 = max(item.close for item in rows[-20:])
         price_rank = None
         if (date - datetime.fromtimestamp(rows[0].timestamp, MARKET_TZ).date()).days >= 5 * 365 - 30:
@@ -232,11 +287,7 @@ async def _observations(items, *, history_limit=22):
             "ma20_dist_pct": round(100 * (price / ma20 - 1), 3),
             "close_high_20d": high20,
             "drawdown_20d_pct": round(max(0.0, 100 * (1 - price / high20)), 3),
-            "vol_ratio_5d": round(
-                (quote["volume"] / _session_fraction(quote.get("data_timestamp"))) / avg_volume, 4
-            )
-            if avg_volume and quote.get("volume") is not None
-            else None,
+            "vol_ratio_5d": pace_ratio,
             "range_pct_5y": price_rank,
         }
 

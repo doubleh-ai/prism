@@ -19,8 +19,10 @@ import asyncio
 import json
 import re
 import time
+from collections import OrderedDict
 from datetime import date, timedelta
 from urllib.parse import urlencode
+from weakref import WeakValueDictionary
 
 import httpx
 
@@ -53,6 +55,12 @@ STREAM_LIMIT = 512 * 1024
 TOKEN_SECONDS = 300
 TOKEN_MARGIN = 30
 _TOKEN: dict[str, object] = {"value": "", "expires": 0.0}
+_SERIES_TTL = 120
+_SERIES_CACHE_LIMIT = 64
+_SERIES_CACHE: OrderedDict[tuple[str, date], tuple[float, list[tuple[date, int]], str]] = OrderedDict()
+_SERIES_LOCKS: WeakValueDictionary[tuple[asyncio.AbstractEventLoop, str, date], asyncio.Lock] = (
+    WeakValueDictionary()
+)
 
 
 class _AccessDenied(Exception):
@@ -127,7 +135,7 @@ async def _token(client: httpx.AsyncClient, deadline: float) -> str:
 def _document(body: bytes) -> dict:
     try:
         document = json.loads(body)
-    except (ValueError, UnicodeDecodeError) as error:
+    except (ValueError, UnicodeDecodeError, RecursionError) as error:
         raise ValueError("source payload") from error
     if not isinstance(document, dict):
         raise ValueError("source payload")
@@ -163,6 +171,33 @@ async def _fetch_series(
     client: httpx.AsyncClient, symbol: str, day: date, deadline: float
 ) -> tuple[list[tuple[date, int]], str]:
     """Read the disclosed rows on or before ``day`` and the URL that served them."""
+    if isinstance(getattr(client, "_transport", None), httpx.MockTransport):
+        return await _load_series(client, symbol, day, deadline)
+    loop = asyncio.get_running_loop()
+    if deadline <= loop.time():
+        raise TimeoutError
+    key = (symbol, day)
+    lock_key = (loop, symbol, day)
+    lock = _SERIES_LOCKS.get(lock_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SERIES_LOCKS[lock_key] = lock
+    async with asyncio.timeout_at(deadline), lock:
+        cached = _SERIES_CACHE.get(key)
+        if cached is not None and cached[0] > time.monotonic():
+            _SERIES_CACHE.move_to_end(key)
+            return cached[1], cached[2]
+        rows, url = await _load_series(client, symbol, day, deadline)
+        _SERIES_CACHE[key] = (time.monotonic() + _SERIES_TTL, rows, url)
+        _SERIES_CACHE.move_to_end(key)
+        if len(_SERIES_CACHE) > _SERIES_CACHE_LIMIT:
+            _SERIES_CACHE.popitem(last=False)
+        return rows, url
+
+
+async def _load_series(
+    client: httpx.AsyncClient, symbol: str, day: date, deadline: float
+) -> tuple[list[tuple[date, int]], str]:
     product = PRODUCTS[symbol][0]
     token = await _token(client, deadline)
     params = {
@@ -210,8 +245,10 @@ def _no_report(day: date, url: str) -> dict:
     return _failure(day, url, {"error_code": "report_not_found"})
 
 
-async def read_inventory(client: httpx.AsyncClient, symbol: str, day: date, deadline: float) -> dict:
-    """Read one dated warrant observation for a DCE product from 99期货."""
+async def read_inventory(
+    client: httpx.AsyncClient, symbol: str, day: date, deadline: float, *, earliest: date | None = None
+) -> dict:
+    """Read the exact day, or the latest disclosed day from ``earliest`` through ``day``."""
     if symbol not in PRODUCTS:
         return {"status": "not_covered"}
     url = _source_url(symbol, day)
@@ -229,14 +266,14 @@ async def read_inventory(client: httpx.AsyncClient, symbol: str, day: date, dead
             return _failure(day, url, source_failure(error))
     except (ValueError, httpx.HTTPError, TimeoutError) as error:
         return _failure(day, url, source_failure(error))
-    current = next((row for row in rows if row[0] == day), None)
+    start = earliest if earliest is not None else day
+    current = max((row for row in rows if start <= row[0] <= day), key=lambda row: row[0], default=None)
     if current is None:
         return _no_report(day, url)
-    earlier = [row for row in rows if row[0] < day]
-    previous = max(earlier, key=lambda row: row[0]) if earlier else None
+    previous = max((row for row in rows if row[0] < current[0]), key=lambda row: row[0], default=None)
     return {
         "status": "collected",
-        "data_as_of": day.isoformat(),
+        "data_as_of": current[0].isoformat(),
         "source_name": SOURCE_NAME,
         "source_url": url,
         "source_kind": SOURCE_KIND,

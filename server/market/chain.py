@@ -87,6 +87,8 @@ class ProviderChain:
         # Old AKShare bars may have silently dropped dates with missing amount.
         if method == "kline-v3" and provider_name == "akshare":
             method = "kline-v4"
+        if method == "fundamentals":
+            method = "fundamentals-v2"
         return f"{method}:{provider_name}:" + ":".join(parts)
 
     async def _coalesce(self, key: str, runner):

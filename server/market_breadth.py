@@ -17,7 +17,13 @@ from . import public_network
 from .ashare_calendar import parse_source_date, read_public_bytes
 from .market.clock import MARKET_TZ, market_timestamp
 from .market.exchange_turnover import fetch_exchange_daily_turnover
-from .market_thermometer import _quote_is_stale, classify_ashare_instrument, fetch_autopilot_quotes
+from .market_thermometer import (
+    _quote_is_stale,
+    _volume_price_signal,
+    classify_ashare_instrument,
+    compute_intraday_vol_pace_ratio,
+    fetch_autopilot_quotes,
+)
 from .source_urls import redact_source_text
 
 _LIST_URLS = (
@@ -56,6 +62,8 @@ _SUMMARY_FIELDS = (
     "limit_up_count",
     "limit_down_count",
     "broken_limit_rate_pct",
+    "intraday_vol_pace_ratio",
+    "volume_price_divergence",
     "sentiment_score",
     "sentiment_regime",
     "data_as_of",
@@ -427,7 +435,7 @@ def _stock_metrics(rows, now, sessions):
     return metrics, latest
 
 
-def _turnover(history, quotes, day):
+def _turnover(history, quotes, day, latest_ts):
     by_day = {
         session: history[0][session] + history[1][session]
         for session in history[0].keys() & history[1].keys()
@@ -446,12 +454,25 @@ def _turnover(history, quotes, day):
         for row in quote_rows
     )
     cny = sum(amounts) * 1e8 if same_day_quotes and None not in amounts else None
+    prior_sessions = sorted(session for session in by_day if session < day)[-5:] if day else []
+    avg_recent = mean(by_day[session] for session in prior_sessions) if prior_sessions else None
     return {
         "total_turnover_cny": round(cny, 2) if cny is not None else None,
         "total_turnover_yi": round(cny / 1e8, 4) if cny is not None else None,
         "turnover_20d_avg_yi": round(avg / 1e8, 4) if avg else None,
         "turnover_vs_20d_ratio": round(cny / avg, 4) if cny is not None and avg else None,
+        "intraday_vol_pace_ratio": compute_intraday_vol_pace_ratio(cny, avg_recent, latest_ts),
     }
+
+
+def _breadth_volume_price_divergence(advancers, decliners, pace_ratio):
+    if advancers is None or decliners is None or pace_ratio is None:
+        return None
+    return _volume_price_signal(
+        bullish=advancers >= max(1, decliners) * 1.25,
+        bearish=decliners >= max(1, advancers) * 1.25,
+        pace_ratio=pace_ratio,
+    )
 
 
 def _score(metrics, settled):
@@ -517,15 +538,19 @@ async def _collect_snapshot():
             quotes = sina_quotes
     quote_dates = {parse_source_date(row.get("data_as_of")) for row in quotes.values()} - {None}
     day = latest.date() if latest else max(quote_dates, default=None)
-    metrics.update(_turnover(history, quotes, day))
-    settled = latest is not None and latest.hour >= 15
-    metrics.update(_score(metrics, settled))
-    unavailable = [key for key, value in metrics.items() if value is None]
     as_of = (
         latest.isoformat(timespec="seconds")
         if latest
         else max((row["data_as_of"] for row in quotes.values() if row.get("data_as_of")), default=None)
     )
+    latest_ts = latest.timestamp() if latest else market_timestamp(as_of, "%Y-%m-%dT%H:%M:%S%z")
+    metrics.update(_turnover(history, quotes, day, latest_ts))
+    metrics["volume_price_divergence"] = _breadth_volume_price_divergence(
+        metrics["advancers"], metrics["decliners"], metrics["intraday_vol_pace_ratio"]
+    )
+    settled = latest is not None and latest.hour >= 15
+    metrics.update(_score(metrics, settled))
+    unavailable = [key for key, value in metrics.items() if value is None]
     stale = latest is not None and _quote_is_stale(latest.timestamp(), now)
     if latest is None and quotes:
         source_url = next((row["source_url"] for row in quotes.values() if row.get("source_url")), None)
@@ -555,7 +580,7 @@ async def _collect_snapshot():
         "limit_rules_pct": dict(_LIMIT_PCT),
         "breadth_methodology": "统计观测交易日中有成交的沪深京 A 股。ST、*ST 仍计入涨跌家数，涨跌停及炸板统计排除。",
         "limit_methodology": "常规涨跌幅按昨收和 0.01 元价位计算，排除 ST、*ST、可识别的无涨跌幅限制日及退市整理股。以日内最高价触及涨停、最新价脱离涨停计炸板，触板家数为分母。",
-        "turnover_methodology": "上证指数与深证成指行情成交额合计（人民币元）；20 日均额使用观测日之前同日有值的 20 个交易日。",
+        "turnover_methodology": "上证指数与深证成指行情成交额合计（人民币元）；20 日均额使用观测日之前同日有值的 20 个交易日。日内成交额按交易时段进度折算，与此前最多 5 个两市均有值的交易日均额比较。",
     }
 
 

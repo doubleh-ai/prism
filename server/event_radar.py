@@ -190,6 +190,99 @@ _THEME_RULES: tuple[
     ),
 )
 
+_MACRO_TRANSMISSION_RULES = (
+    (
+        "关税与地缘避险",
+        r"关税|贸易战|贸易摩擦|贸易谈判|贸易协议|地缘政治|地缘冲突|经济制裁|停火协议|"
+        r"\b(tariffs?|trade (?:war|tensions?|talks?|deals?|agreements?|disputes?)|"
+        r"geopolitic\w*|sanctions?|ceasefire)\b",
+        (("AU", "黄金", "futures"), ("518880", "黄金ETF", "etf"), ("513100", "纳指ETF", "etf")),
+    ),
+    (
+        "原油能源与航运供给",
+        r"原油|石油|油价|能源供给|欧佩克|霍尔木兹|航运|集运|红海|"
+        r"\b(crude|oil|OPEC|shipping|freight rates?|Hormuz|Red Sea|energy (?:supply|prices?|production))\b",
+        (("SC", "原油", "futures"), ("159981", "能源化工ETF", "etf"), ("EC", "集运指数（欧线）", "futures")),
+    ),
+    (
+        "汇率与全球流动性",
+        r"汇率|美联储|美元指数|美元兑|离岸人民币|美债收益率|全球流动性|欧洲央行|日本央行|英国央行|澳洲联储|"
+        r"\b(federal reserve|fed|fomc|jerome powell|fx|forex|exchange rates?|currency markets?|"
+        r"dollar index|treasury yields?|ecb|bank of (?:japan|england)|rba)\b",
+        (("511010", "国债ETF", "etf"), ("513180", "恒生科技ETF", "etf"), ("AU", "黄金", "futures")),
+    ),
+    (
+        "国内宏观稳市与财政货币",
+        r"央行|人民银行|财政政策|货币政策|财政部|稳市|降准|国常会|特别国债|专项债|中央汇金|逆周期|"
+        r"\b(pboc|people's bank of china|reserve requirement|fiscal stimulus|fiscal policy|"
+        r"chinese monetary policy)\b",
+        (("510300", "沪深300ETF", "etf"), ("512880", "证券ETF", "etf"), ("IF", "沪深300股指期货", "futures")),
+    ),
+    (
+        "AI算力与芯片产业政策",
+        r"算力|半导体|芯片|光刻|人工智能|大基金|"
+        r"\b(ai (?:servers?|chips?|infrastructure|compute|policy)|semiconductors?|chips?|lithography|hbm)\b",
+        (("512480", "半导体ETF", "etf"), ("588000", "科创50ETF", "etf"), ("CU", "铜", "futures")),
+    ),
+    (
+        "有色金属与新能源上游",
+        r"有色金属|碳酸锂|锂矿|锂价|铜矿|铜价|铝土矿|电解铝|铝价|"
+        r"\b(industrial metals?|nonferrous metals?|lithium|copper|alumini?um|bauxite)\b",
+        (
+            ("CU", "铜", "futures"),
+            ("AL", "铝", "futures"),
+            ("LC", "碳酸锂", "futures"),
+            ("159980", "有色ETF", "etf"),
+        ),
+    ),
+    (
+        "农产品与大宗软商品",
+        r"农产品|大豆|豆粕|谷物|玉米|小麦|巴西糖|咖啡期货|棉花期货|"
+        r"\b(agricultural commodities|soft commodities|soybeans?|soybean meal|corn|wheat|"
+        r"grains?|usda|wasde|(?:coffee|cotton|sugar) futures)\b",
+        (("M", "豆粕", "futures"), ("159985", "豆粕ETF", "etf")),
+    ),
+)
+_MACRO_TRANSMISSION = tuple(
+    (name, re.compile(pattern, re.IGNORECASE), assets) for name, pattern, assets in _MACRO_TRANSMISSION_RULES
+)
+_MACRO_THEME_ALIASES = {"rates": "汇率与全球流动性", "AI算力与科技硬件": "AI算力与芯片产业政策"}
+_MACRO_RATES_RE = re.compile(r"利率决议|降息|加息|\b(interest rates?|rate (?:cuts?|hikes?))\b", re.IGNORECASE)
+_MACRO_NEGATED_ACTION_RE = re.compile(
+    r"(?:不(?:会|再|考虑|排除)?|未(?:能)?|否认|排除)(?:立即|进一步|今年)?(?:降息|加息|减产|增产|加征关税)|"
+    r"\b(?:no|not|rules? out|ruled out|fail(?:s|ed)? to agree on)\s+(?:[\w-]+\s+){0,3}"
+    r"(?:rate (?:cuts?|hikes?)|production cuts?|output cuts?|new tariffs?)\b",
+    re.IGNORECASE,
+)
+_MACRO_DIRECTIONS = {
+    "tailwind": "tailwind",
+    "bullish": "tailwind",
+    "利好": "tailwind",
+    "偏多": "tailwind",
+    "headwind": "headwind",
+    "bearish": "headwind",
+    "利空": "headwind",
+    "偏空": "headwind",
+    "neutral": "neutral",
+    "中性": "neutral",
+}
+_MACRO_TAILWIND_RE = re.compile(
+    r"下调关税|降低关税|取消关税|暂停加征|关税下调|关税减免|达成贸易协议|停火协议|"
+    r"减产|供应中断|降准|降息|下调利率|增量刺激|扩大补贴|"
+    r"\b(rais(?:e|es|ing) subsidies|(?:cut|cuts|lower|lowers|suspend|suspends|lift|lifts) tariffs?|"
+    r"rate cuts?|cuts? (?:interest )?rates|production cuts?|output cuts?|"
+    r"cuts? (?:crude |oil )?(?:production|output)|supply disruptions?|ceasefire|easing|stimulus)\b",
+    re.IGNORECASE,
+)
+_MACRO_HEADWIND_RE = re.compile(
+    r"(?<!暂停)加征关税|新增关税|提高关税|上调关税|关税上调|制裁升级|贸易战升级|"
+    r"增产|加息|上调利率|收紧流动性|削减补贴|出口管制|"
+    r"\b((?:impose|imposes|raise|raises|hike|hikes|increase|increases) (?:new )?tariffs?|"
+    r"new tariffs?|tariff hikes?|rate hikes?|(?:raise|raises|hike|hikes) (?:interest )?rates|"
+    r"output increases?|production increases?|tightening|export controls?)\b",
+    re.IGNORECASE,
+)
+
 _TICKER_IN_TEXT_RE = re.compile(r"(?<!\d)(60\d{4}|00\d{4}|30\d{4}|688\d{3}|51\d{4}|159\d{3})(?!\d)")
 _BARK_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 _NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
@@ -1157,6 +1250,62 @@ def classify_event(
         "seed_targets": seed_targets,
         "explicit_tickers": explicit_tickers,
         "delta_points": _extract_delta_points(title, body),
+    }
+
+
+def extract_macro_transmission_tags(
+    title: str, body: str = "", *, theme: str = "", raw_direction: str = ""
+) -> dict:
+    """Tag public wires with a fixed macro theme and its transmission assets."""
+    texts = tuple(text for text in (title, body) if isinstance(text, str) and text)
+    matched = next(
+        (
+            (name, assets)
+            for content in texts
+            for name, pattern, assets in _MACRO_TRANSMISSION
+            if pattern.search(content)
+        ),
+        None,
+    )
+    if matched is None:
+        stored_theme = theme.strip() if isinstance(theme, str) else ""
+        if any(_MACRO_RATES_RE.search(text) for text in texts):
+            stored_theme = "汇率与全球流动性"
+        stored_theme = _MACRO_THEME_ALIASES.get(stored_theme, stored_theme)
+        matched = next(
+            ((name, assets) for name, _, assets in _MACRO_TRANSMISSION if name == stored_theme), None
+        )
+    direction = _MACRO_DIRECTIONS.get(raw_direction.strip().lower())
+    if direction is None and matched:
+        for content in texts:
+            if _MACRO_NEGATED_ACTION_RE.search(content):
+                break
+            tailwind = bool(_MACRO_TAILWIND_RE.search(content))
+            headwind = bool(_MACRO_HEADWIND_RE.search(content))
+            if tailwind or headwind:
+                direction = "neutral" if tailwind == headwind else "tailwind" if tailwind else "headwind"
+                break
+    direction = direction or "neutral"
+    if matched is None:
+        return {"macro_theme": None, "direction": direction, "related_assets": []}
+
+    macro_theme, assets = matched
+    # Gold is the haven leg of the tariff and geopolitical risk theme.
+    gold_impact = {"headwind": "tailwind", "tailwind": "headwind", "neutral": "neutral"}[direction]
+    return {
+        "macro_theme": macro_theme,
+        "direction": direction,
+        "related_assets": [
+            {
+                "symbol": symbol,
+                "name": name,
+                "asset_kind": asset_kind,
+                "impact": gold_impact
+                if macro_theme == "关税与地缘避险" and symbol in {"AU", "518880"}
+                else direction,
+            }
+            for symbol, name, asset_kind in assets
+        ],
     }
 
 

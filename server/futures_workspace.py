@@ -102,6 +102,7 @@ _overview_basis_dates: dict[str, str] = {}
 _overview_inventory_symbols: set[str] = set()
 _overview_warehouses: dict[str, dict] = {}
 _benchmarks: dict[str, dict] = {}
+_OVERVIEW_SLOTS = asyncio.Semaphore(2)
 BENCHMARK_SYMBOLS = frozenset({"AP", "B", "CS", "EC", "JD", "LH"})
 _refreshing = False
 _log = logging.getLogger(__name__)
@@ -524,7 +525,7 @@ async def _refresh_overview():
             async with public_network.async_client(timeout=6) as client:
                 loop = asyncio.get_running_loop()
                 for symbol in symbols:
-                    async with futures._slots:
+                    async with _OVERVIEW_SLOTS:
                         value, _ = await futures._continuous(
                             client, symbol, now, loop.time() + 6, workspace=True
                         )
