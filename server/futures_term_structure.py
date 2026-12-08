@@ -6,7 +6,6 @@ import asyncio
 import copy
 import math
 import re
-import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
@@ -14,6 +13,7 @@ import httpx
 
 from . import dce_futures, exchange_futures, futures, futures_inventory, public_network
 from .data_availability import source_failure
+from .market.swr_cache import AsyncSWRCache
 
 DEFAULT_SYMBOLS = (
     "AU",
@@ -37,9 +37,7 @@ TOTAL_SECONDS = 18
 _REQUEST_SECONDS = 5
 _LOOKBACK_WEEKDAYS = 5
 _FRESH_DAYS = 4
-_CACHE_SECONDS = 120
-_PARTIAL_CACHE_SECONDS = 30
-_CACHE: dict[str, tuple[date, float, dict]] = {}
+_CACHE = AsyncSWRCache()
 _SINA_QUOTES_URL = "https://hq.sinajs.cn/list="
 _SINA_QUOTE_ROW = re.compile(r'^var hq_str_(nf_[A-Z]+\d{4})="([^"\r\n]*)";?[ \t]*\r?$', re.MULTILINE)
 _SINA_SOURCE_METHOD = "sina_contract_quotes"
@@ -490,37 +488,38 @@ async def snapshot(symbols: list[str] | None = None) -> dict:
     requested = list(DEFAULT_SYMBOLS) if symbols is None else symbols
     now = _today()
     candidates = _report_days(now)
-    latest_candidate = candidates[0]
-    stamp = time.monotonic()
-    cached, pending = {}, []
-    for symbol in dict.fromkeys(requested):
-        entry = _CACHE.get(symbol)
-        if entry is not None and entry[0] == latest_candidate and stamp < entry[1]:
-            cached[symbol] = entry[2]
-        else:
-            pending.append(symbol)
-    results = dict(cached)
-    if pending:
-        slots = asyncio.Semaphore(8)
-        deadline = asyncio.get_running_loop().time() + TOTAL_SECONDS
+    scope = (
+        now.date(),
+        candidates[0],
+        id(_today),
+        id(_symbol),
+        id(_latest),
+        id(_sina_contract_quotes),
+        id(futures_inventory.read_inventory),
+        id(public_network.async_client),
+    )
+    slots = asyncio.Semaphore(8)
+    deadline = asyncio.get_running_loop().time() + TOTAL_SECONDS
 
-        async def fetch(client, symbol):
-            async with slots:
-                item = await _symbol(client, symbol, now.date(), candidates, deadline)
-                complete = item["status"] == "available" and (
-                    item["warehouse_receipts"]
-                    and item["warehouse_receipts"]["status"] == "available"
-                    or symbol not in futures_inventory.COVERED
-                )
-                ttl = _CACHE_SECONDS if complete else _PARTIAL_CACHE_SECONDS
-                _CACHE[symbol] = (latest_candidate, time.monotonic() + ttl, item)
-                return item
+    async def read(symbol):
+        async def fetch():
+            async with slots, public_network.async_client(timeout=_REQUEST_SECONDS) as client:
+                return {"item": await _symbol(client, symbol, now.date(), candidates, deadline)}
 
-        async with public_network.async_client(timeout=_REQUEST_SECONDS) as client:
-            fetched = await asyncio.gather(*(fetch(client, symbol) for symbol in pending))
-        results.update(zip(pending, fetched, strict=True))
+        return await _CACHE.get_or_fetch(
+            (symbol, *scope),
+            fresh_ttl=30.0,
+            swr_ttl=180.0,
+            loader=fetch,
+            can_cache=lambda entry: entry["item"]["status"] in {"available", "stale"},
+        )
 
-    items = [copy.deepcopy(results[symbol]) for symbol in requested]
+    unique = list(dict.fromkeys(requested))
+    reads = await asyncio.gather(*(read(symbol) for symbol in unique))
+    items = [entry["item"] for entry in reads]
+    if len(unique) != len(requested):
+        results = dict(zip(unique, items, strict=True))
+        items = [copy.deepcopy(results[symbol]) for symbol in requested]
     statuses = {item["status"] for item in items}
     status = next(iter(statuses)) if len(statuses) == 1 else "partial"
     errors = {item["error_code"] for item in items if item["error_code"]}
@@ -531,7 +530,7 @@ async def snapshot(symbols: list[str] | None = None) -> dict:
         "unavailable_symbols": [item["symbol"] for item in items if item["status"] == "unavailable"],
         "error_code": next(iter(errors)) if status == "unavailable" and len(errors) == 1 else None,
         "stale": any(item["stale"] for item in items),
-        "cached": not pending,
+        "cached": all(entry.get("cached", False) for entry in reads),
         "timezone": "Asia/Shanghai",
         "roll_yield_formula": _ROLL_FORMULA,
         "methodology": {

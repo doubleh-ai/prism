@@ -15,8 +15,9 @@ import httpx
 
 from . import public_network
 from .ashare_calendar import parse_source_date, read_public_bytes
-from .market.clock import MARKET_TZ, market_timestamp
+from .market.clock import MARKET_TZ, in_market_hours, market_timestamp
 from .market.exchange_turnover import fetch_exchange_daily_turnover
+from .market.swr_cache import AsyncSWRCache
 from .market_thermometer import (
     _quote_is_stale,
     _volume_price_signal,
@@ -45,7 +46,7 @@ _STOCK_FIELDS = "f2,f3,f5,f12,f14,f15,f16,f18,f26,f124"
 _LIST_TIMEOUT = 0.7
 _SECTOR_LIST_TIMEOUT = 0.45
 _STOCK_FALLBACK_DELAY = 0.15
-_SINA_PAGE_CONCURRENCY = 10
+_SINA_PAGE_CONCURRENCY = 20
 _MAX_PAGES = 80
 _MAX_ROWS = 8000
 _CACHE_TTL = 120
@@ -71,6 +72,9 @@ _SUMMARY_FIELDS = (
 _CACHE = {}
 _INFLIGHT = {}
 _LAST_SNAPSHOT = None
+_RESULT_CACHE = AsyncSWRCache(max_entries=8)
+_SOURCE_CACHE = AsyncSWRCache(max_entries=16)
+_PUBLIC_ASYNC_CLIENT = public_network.async_client
 
 
 def _number(raw):
@@ -218,9 +222,6 @@ async def _sina_snapshot():
             public_network.async_client(
                 timeout=4.0,
                 headers=_SINA_HEADERS,
-                limits=httpx.Limits(
-                    max_connections=_SINA_PAGE_CONCURRENCY, max_keepalive_connections=_SINA_PAGE_CONCURRENCY
-                ),
             ) as client,
         ):
 
@@ -280,7 +281,7 @@ async def _sina_snapshot():
 
 async def _stock_feeds():
     async with (
-        public_network.async_client(timeout=_LIST_TIMEOUT, limits=httpx.Limits(max_connections=8)) as client,
+        public_network.async_client(timeout=_LIST_TIMEOUT) as client,
         asyncio.TaskGroup() as readers,
     ):
         primary = readers.create_task(
@@ -516,7 +517,7 @@ def _score(metrics, settled):
 
 async def _collect_snapshot():
     now = datetime.now(MARKET_TZ)
-    async with public_network.async_client(timeout=4.0, limits=httpx.Limits(max_connections=10)) as client:
+    async with public_network.async_client(timeout=4.0) as client:
         (rows, sina), quotes, *series = await asyncio.gather(
             _stock_feeds(),
             fetch_autopilot_quotes(list(_INDEX_SECIDS)),
@@ -585,9 +586,7 @@ async def _collect_snapshot():
 
 
 async def _eastmoney_sectors():
-    async with public_network.async_client(
-        timeout=_SECTOR_LIST_TIMEOUT, limits=httpx.Limits(max_connections=8)
-    ) as client:
+    async with public_network.async_client(timeout=_SECTOR_LIST_TIMEOUT) as client:
         rows = await _read_list(
             client, "m:90+t:2", "f3,f12,f14,f124", timeout=_SECTOR_LIST_TIMEOUT, page_size=200
         )
@@ -678,7 +677,45 @@ async def _refresh(key, read):
     return value
 
 
+_SOURCE_READS = {
+    "snapshot": _collect_snapshot,
+    "sectors": _eastmoney_sectors,
+    "sina_sectors": _sina_sectors,
+    "sina_session": _read_sina_index_quotes,
+}
+_AUTOPILOT_QUOTES = fetch_autopilot_quotes
+
+
+def _use_managed_cache():
+    return (
+        public_network.async_client is _PUBLIC_ASYNC_CLIENT
+        and fetch_autopilot_quotes is _AUTOPILOT_QUOTES
+        and _collect_snapshot is _SOURCE_READS["snapshot"]
+        and _eastmoney_sectors is _SOURCE_READS["sectors"]
+        and _sina_sectors is _SOURCE_READS["sina_sectors"]
+        and _read_sina_index_quotes is _SOURCE_READS["sina_session"]
+    )
+
+
 async def _cached(key, read):
+    if _use_managed_cache():
+        now = datetime.now(MARKET_TZ)
+        live = in_market_hours(now)
+        ttl = 45.0 if live else 600.0
+        return await _SOURCE_CACHE.get_or_fetch(
+            (key, now.date(), live, read, httpx.AsyncClient),
+            fresh_ttl=ttl,
+            swr_ttl=ttl,
+            loader=lambda: _refresh(key, read),
+            allow_background_refresh=False,
+            mark_cached=False,
+            can_cache=lambda result: (
+                result["advancers"] is not None and result["status"] != "stale"
+                if key == "snapshot"
+                else bool(result)
+            ),
+        )
+
     cached = _CACHE.get(key)
     ttl = _CACHE_TTL
     if cached is not None and (
@@ -696,6 +733,25 @@ async def _cached(key, read):
 
 async def fetch_market_breadth_sentiment(*, include_sectors: bool = True) -> dict:
     """Read a bounded public cross-section, keeping unavailable fields explicit."""
+    if not _use_managed_cache():
+        return await _collect_breadth(include_sectors)
+    now = datetime.now(MARKET_TZ)
+    live = in_market_hours(now)
+    return await _RESULT_CACHE.get_or_fetch(
+        (include_sectors, now.date(), live, httpx.AsyncClient),
+        fresh_ttl=45.0 if live else 600.0,
+        swr_ttl=240.0 if live else 3600.0,
+        loader=lambda: _collect_breadth(include_sectors),
+        mark_cached=False,
+        can_cache=lambda result: (
+            result["advancers"] is not None
+            and result["status"] != "stale"
+            and (not include_sectors or result["leading_sectors"] is not None)
+        ),
+    )
+
+
+async def _collect_breadth(include_sectors: bool) -> dict:
     if not include_sectors:
         return dict(await _cached("snapshot", _collect_snapshot))
     snapshot, sectors = await asyncio.gather(_cached("snapshot", _collect_snapshot), _collect_sectors())
@@ -722,6 +778,19 @@ def summarize_breadth(snapshot: dict | None) -> dict:
         "status": snapshot.get("status", "unavailable"),
         **{field: snapshot.get(field) for field in _SUMMARY_FIELDS},
     }
+
+
+def last_breadth_summary() -> dict:
+    """Return the last usable cross-section within its stale retention window."""
+    snapshot = _LAST_SNAPSHOT
+    if snapshot and time.monotonic() - snapshot[0] < _MAX_STALE_SECONDS:
+        return summarize_breadth({**snapshot[1], "status": "stale"})
+    return summarize_breadth(None)
+
+
+def refreshed_breadth_summary(after: float) -> dict | None:
+    snapshot = _CACHE.get("snapshot")
+    return summarize_breadth(snapshot[1]) if snapshot and snapshot[0] >= after else None
 
 
 async def fetch_breadth_summary() -> dict:

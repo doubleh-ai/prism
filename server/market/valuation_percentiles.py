@@ -25,6 +25,7 @@ from ..market_thermometer import classify_ashare_instrument
 from ..source_urls import public_source_url, redact_source_text
 from .clock import MARKET_TZ
 from .sensor_args import EquityValuationArgs
+from .swr_cache import AsyncSWRCache
 from .tencent_provider import _SINA_KLINE_URL
 
 _KLINE_URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -32,11 +33,13 @@ _DAYS_5Y = 5 * 365
 _MIN_SAMPLES = 250
 _MIN_SPAN_DAYS = 365
 _STALE_DAYS = 10
-_TIMEOUT = 4.0
+_TIMEOUT = 2.5
 _CACHE_LIMIT = 256
-_CACHE_TTL = 300
+_CACHE_TTL = 3600
 _CACHE = OrderedDict()
 _CACHE_LOCK = Lock()
+_RESULT_CACHE = AsyncSWRCache()
+_PUBLIC_ASYNC_CLIENT = public_network.async_client
 _SOURCE_ERRORS = (ValueError, httpx.HTTPError, TimeoutError)
 _NO_HISTORY = "insufficient_history_samples"
 _NOT_APPLICABLE = "etf_constituent_valuation_unavailable"
@@ -338,7 +341,7 @@ def _build_item(symbol, kind, history: ValuationHistory | None, distributions, a
 async def _fetch_symbol(client, symbol, kind, start, anchor):
     is_etf = kind in {"etf", "t0_etf"}
     if is_etf and (symbol.startswith(("511", "518")) or symbol in _NON_EQUITY_ETFS):
-        return _unavailable(symbol, kind, _NON_EQUITY)
+        return _unavailable(symbol, kind, _NON_EQUITY), True
     prices = (
         _etf_history(client, symbol, start, anchor)
         if is_etf
@@ -350,13 +353,14 @@ async def _fetch_symbol(client, symbol, kind, start, anchor):
     for result in (history, distributions):
         if isinstance(result, BaseException) and not isinstance(result, _SOURCE_ERRORS):
             raise result
-    return _build_item(
+    item = _build_item(
         symbol,
         kind,
         history if isinstance(history, ValuationHistory) else None,
         distributions if isinstance(distributions, list) else None,
         anchor,
     )
+    return item, item["date"] is not None and isinstance(distributions, list)
 
 
 def _cached(key):
@@ -381,11 +385,38 @@ async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
     args = EquityValuationArgs(symbols=symbols, as_of=as_of)
     symbols = list(dict.fromkeys(args.symbols))
     anchor = date.fromisoformat(as_of) if as_of else datetime.now(MARKET_TZ).date()
+    sources = (
+        public_network.async_client,
+        httpx.AsyncClient,
+        _fetch_symbol,
+        _stock_history,
+        _etf_history,
+        fetch_cash_distributions,
+    )
+    cacheable = False
+
+    async def load():
+        nonlocal cacheable
+        result, cacheable = await _collect_valuation_percentiles(symbols, anchor, as_of, sources)
+        return result
+
+    return await _RESULT_CACHE.get_or_fetch(
+        (tuple(symbols), anchor, as_of, sources),
+        fresh_ttl=900.0,
+        swr_ttl=7200.0,
+        loader=load,
+        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
+        can_cache=lambda _: cacheable,
+    )
+
+
+async def _collect_valuation_percentiles(symbols, anchor, as_of, sources):
     start = anchor - timedelta(days=min(_DAYS_5Y, anchor.toordinal() - 1))
     results = {}
     pending = []
+    complete = True
     for symbol in symbols:
-        cached = _cached((symbol, anchor))
+        cached = _cached((symbol, anchor, sources))
         if cached is None:
             pending.append(symbol)
         else:
@@ -393,28 +424,36 @@ async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
 
     if pending:
         kinds = {symbol: classify_ashare_instrument(symbol)["asset_kind"] for symbol in pending}
+        slots = asyncio.Semaphore(8)
         async with public_network.async_client(
-            timeout=_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"}, limits=httpx.Limits(max_connections=12)
+            timeout=_TIMEOUT,
+            headers={"User-Agent": "Mozilla/5.0"},
         ) as client:
-            tasks = {
-                symbol: asyncio.create_task(_fetch_symbol(client, symbol, kind, start, anchor))
-                for symbol, kind in kinds.items()
-            }
+
+            async def fetch(symbol, kind):
+                async with slots:
+                    return await _fetch_symbol(client, symbol, kind, start, anchor)
+
+            tasks = {symbol: asyncio.create_task(fetch(symbol, kind)) for symbol, kind in kinds.items()}
             try:
-                await asyncio.wait(tasks.values(), timeout=12)
+                await asyncio.wait(tasks.values(), timeout=4.5)
             finally:
                 for task in tasks.values():
                     if not task.done():
                         task.cancel()
                 fetched = await asyncio.gather(*tasks.values(), return_exceptions=True)
-            for symbol, item in zip(tasks, fetched, strict=True):
-                if isinstance(item, asyncio.CancelledError):
-                    item = _unavailable(symbol, kinds[symbol], "valuation_history_unavailable")
-                elif isinstance(item, BaseException):
-                    raise item
+            for symbol, outcome in zip(tasks, fetched, strict=True):
+                if isinstance(outcome, asyncio.CancelledError):
+                    item, usable = _unavailable(symbol, kinds[symbol], "valuation_history_unavailable"), False
+                elif isinstance(outcome, BaseException):
+                    raise outcome
+                else:
+                    item, usable = outcome
                 results[symbol] = item
-                if item["date"] is not None:
-                    _remember((symbol, anchor), item)
+                if usable and item["date"] is not None:
+                    _remember((symbol, anchor, sources), item)
+                if not usable:
+                    complete = False
 
     items = [
         results[symbol] | {"metric_reasons": dict(results[symbol]["metric_reasons"])} for symbol in symbols
@@ -439,4 +478,4 @@ async def fetch_equity_valuation_percentiles(symbols: list[str], *, as_of=None):
     }
     if not pending:
         result["cached"] = True
-    return result
+    return result, complete

@@ -110,7 +110,8 @@ from .industry_router import router as industry_router
 from .journal_hub import init_journal_hub_db
 from .journal_hub import router as journal_hub_router
 from .market.router import router as market_router
-from .mcp_provider import get_mcp_ops_summary
+from .market.swr_cache import cancel_all_swr_refreshes
+from .mcp_provider import get_mcp_ops_summary, run_mcp_sensor_warmer_loop
 from .mcp_provider import router as mcp_router
 from .middleware import configure_logging, install_error_handlers, install_request_id_middleware
 from .model_routes import init_model_routes_db, inspect_routes_health
@@ -208,6 +209,7 @@ async def lifespan(application):
     futures_overview = None
     radar_collector = None
     personal_watchman = None
+    mcp_warmer = None
     try:
         bind_manager(application, runtime.manager)
         application.state.work_runtime = runtime
@@ -222,11 +224,14 @@ async def lifespan(application):
         futures_overview = asyncio.create_task(refresh_overview_periodically(runtime.manager))
         radar_collector = asyncio.create_task(run_radar_collector_loop(runtime.manager))
         personal_watchman = asyncio.create_task(run_personal_watchman_loop(runtime.manager))
+        mcp_warmer = asyncio.create_task(run_mcp_sensor_warmer_loop(runtime.manager))
         yield
     finally:
         # Stop idle producers before the first shutdown await.
         if diagnostic_delivery.task is not None:
             diagnostic_delivery.task.cancel()
+        if mcp_warmer is not None:
+            mcp_warmer.cancel()
         if futures_overview is not None:
             futures_overview.cancel()
             await asyncio.gather(futures_overview, return_exceptions=True)
@@ -236,6 +241,9 @@ async def lifespan(application):
         if personal_watchman is not None:
             personal_watchman.cancel()
             await asyncio.gather(personal_watchman, return_exceptions=True)
+        if mcp_warmer is not None:
+            await asyncio.gather(mcp_warmer, return_exceptions=True)
+        await cancel_all_swr_refreshes(runtime.manager)
         await diagnostic_delivery.close()
         await runtime.aclose()
 

@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 import re
 import sqlite3
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from functools import partial
+from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal, Self
-from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
@@ -23,20 +24,23 @@ from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from . import (
     config,
+    database,
     dragon_tiger,
     futures,
+    futures_equity_bridge,
     futures_global,
     futures_spot_history,
     futures_term_structure,
     futures_workspace,
     market_breadth,
     market_thermometer,
+    public_network,
 )
 from .capabilities import FuturesSymbol, FuturesTermStructureArgs, safe_result
 from .database import get_db
 from .event_radar import extract_macro_transmission_tags
 from .internal_tokens import load_tokens
-from .market.clock import MARKET_TZ
+from .market.clock import MARKET_TZ, in_market_hours
 from .market.factory import get_chain
 from .market.kline_reads import ashare_kline, ashare_kline_batch
 from .market.margin_flows import fetch_margin_and_capital_flows
@@ -53,6 +57,7 @@ from .market.sensor_args import (
     MarginCapitalFlowsArgs,
     QuoteCode,
 )
+from .market.swr_cache import AsyncSWRCache, clear_all_swr_caches
 from .market.tencent_provider import _sina_symbol
 from .private_agent import _has_table, _jload
 from .release import APP_VERSION, _read_deployed_revision
@@ -65,6 +70,8 @@ _HEADERS = {"Cache-Control": "no-store", "Vary": "Authorization"}
 _PRISM_MCP_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 _LATEST_PROTOCOL_VERSION = "2025-06-18"
 _CALL_TIMEOUT = 30
+_LATENCY_WARNING_MS = 800.0
+_DIAGNOSTIC_COUNT_TTL = 2.0
 _MAX_RPC_BODY = 32768
 _CALLS_PER_MINUTE = 120
 _RATE_WINDOW_SECONDS = 60
@@ -73,11 +80,9 @@ _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _recent_calls: deque[float] = deque()
 _rate_lock = Lock()
 _rate_limited_since_boot: int = 0
-_SUPPLY_CHAIN_CACHE_SECONDS = 30
-_SUPPLY_CHAIN_CACHE_SIZE = 256
-_supply_chain_cache: OrderedDict[tuple[str | None, str | None], tuple[float, dict]] = OrderedDict()
-_supply_chain_inflight: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
-_supply_chain_cache_lock = Lock()
+_DRAGON_TIGER_SWR = AsyncSWRCache()
+_GLOBAL_MACRO_SWR = AsyncSWRCache()
+_FUTURES_SNAPSHOT_SWR = AsyncSWRCache()
 
 
 def _authorize(request: Request) -> None:
@@ -221,6 +226,7 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
 
     items = []
     unavailable = []
+    today = datetime.now(MARKET_TZ).date()
     for code in codes:
         if code not in funds:
             unavailable.append(code)
@@ -228,6 +234,15 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
         fund, chain_stale = funds[code]
         period = (fund.reporting_period or "").strip()
         reporting_period = period if period and period != "实时滚动估值" else None
+        reporting_period_expired = None
+        if reporting_period is not None:
+            try:
+                reported_on = date.fromisoformat(reporting_period)
+            except ValueError:
+                pass
+            else:
+                if reported_on.isoformat() == reporting_period:
+                    reporting_period_expired = (today - reported_on).days > 210
         fields = {
             "pe_ttm": fund.pe_ttm,
             "pe_static": fund.pe_static,
@@ -250,11 +265,12 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "status": "available",
             "name": fund.name,
             **fields,
+            "reporting_period_expired": reporting_period_expired,
             "unavailable_fields": [name for name, value in fields.items() if value is None],
             "currency": fund.currency,
             "source": fund.source,
             "source_url": public_source_url(fund.original_source_url),
-            "stale": bool(fund.stale or chain_stale),
+            "stale": bool(fund.stale or chain_stale or reporting_period_expired),
             "data_timestamp": fund.data_timestamp or fund.timestamp,
         }
         if fund.monetary_unit:
@@ -292,7 +308,7 @@ def _public_urls(value):
     return value
 
 
-async def dragon_tiger_overview(kind: str, date: str | None, limit: int) -> dict:
+async def _read_dragon_tiger(kind: str, date: str | None, limit: int) -> dict:
     tasks = {}
     async with asyncio.TaskGroup() as group:
         if kind in {"ashare", "both"}:
@@ -306,7 +322,26 @@ async def dragon_tiger_overview(kind: str, date: str | None, limit: int) -> dict
     return _public_urls(result)
 
 
-async def global_macro_parity(symbol: str | None) -> dict:
+async def dragon_tiger_overview(kind: str, date: str | None, limit: int) -> dict:
+    key = (
+        database.DB_PATH,
+        kind,
+        date,
+        limit,
+        id(dragon_tiger.fetch_ashare_lhb),
+        id(dragon_tiger.fetch_futures_lhb),
+    )
+    return await _DRAGON_TIGER_SWR.get_or_fetch(
+        key,
+        fresh_ttl=300.0,
+        swr_ttl=3600.0,
+        loader=partial(_read_dragon_tiger, kind, date, limit),
+        mark_cached=False,
+        can_cache=lambda result: all(section.get("items") for section in result.values()),
+    )
+
+
+async def _read_global_macro(symbol: str | None) -> dict:
     if symbol is not None:
         return _public_urls(await futures_global.read_global_linkage(symbol))
 
@@ -339,6 +374,44 @@ async def global_macro_parity(symbol: str | None) -> dict:
     )
 
 
+async def global_macro_parity(symbol: str | None) -> dict:
+    key = (
+        symbol,
+        id(futures_global.read_global_linkage),
+        id(futures_global.refresh_global_quotes),
+        id(futures_global.parse_usdcnh),
+        id(futures_global._compute_parity_item),
+        id(futures_global.cross_market_spreads),
+        id(public_network.async_client),
+    )
+    return await _GLOBAL_MACRO_SWR.get_or_fetch(
+        key, fresh_ttl=30.0, swr_ttl=300.0, loader=partial(_read_global_macro, symbol), mark_cached=False
+    )
+
+
+async def _read_futures_snapshot(symbol: str) -> dict:
+    snapshot = await futures.snapshot(symbol)
+    receipt = snapshot.get("warehouse_receipt")
+    if isinstance(receipt, dict) and receipt.get("status") == "collected":
+        return {**snapshot, "warehouse_receipt": {**receipt, "report_date": receipt.get("data_as_of")}}
+    return snapshot
+
+
+async def futures_snapshot_read(symbol: str) -> dict:
+    key = (
+        database.DB_PATH,
+        symbol,
+        id(futures.snapshot),
+        id(futures._cache),
+        id(futures._continuous),
+        id(futures._reports),
+        id(public_network.async_client),
+    )
+    return await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
+        key, fresh_ttl=30.0, swr_ttl=180.0, loader=partial(_read_futures_snapshot, symbol)
+    )
+
+
 @async_work("market")
 async def futures_spot_history_read(
     symbol: str, start_date: str | None, end_date: str | None, limit: int
@@ -351,6 +424,22 @@ async def futures_spot_history_read(
         if isinstance(result.get(key), list):
             result[key] = result[key][-limit:]
     source = series.get("source") or {}
+    source_name = source.get("name") if isinstance(source, dict) else source
+    if isinstance(result.get("items"), list):
+        if not isinstance(source_name, str) or not source_name:
+            source_name = futures_spot_history.SOURCE_NAME
+        result["items"] = [
+            {
+                **row,
+                "date": row.get("date"),
+                "price": row.get("price"),
+                "unit": row.get("unit") or series.get("unit"),
+                "source": row["source"]
+                if isinstance(row.get("source"), str) and row["source"]
+                else source_name,
+            }
+            for row in result["items"]
+        ]
     result["data_as_of"] = series.get("data_as_of") or series.get("last_date")
     result["source_url"] = series.get("source_url") or (
         source.get("url") if isinstance(source, dict) else None
@@ -359,236 +448,85 @@ async def futures_spot_history_read(
 
 
 async def futures_wind_vane(limit: int) -> list[dict]:
-    overview = await get_manager().run_blocking("market", futures_workspace.universe, include_basis=True)
+    overview = futures_workspace.peek_cached_universe()
+    if overview is None:
+        overview = await get_manager().run_blocking("market", futures_workspace.cached_universe_with_basis)
     linked = {row["symbol"]: row for row in overview["products"]}
     return market_thermometer.extract_futures_wind_vane(linked, limit=limit)
 
 
-async def _supply_live_quotes(symbols: list[str]) -> dict:
+async def _warm_sensor(manager, read):
     try:
-        async with asyncio.timeout(0.9):
-            return await market_thermometer.fetch_autopilot_quotes(symbols)
+        with manager.admit("market", persist_required=False):
+            return await read()
+    except Exception:
+        return None
+
+
+async def _warm_sensor_stage(manager, *readers):
+    tasks = []
+    try:
+        async with asyncio.timeout(12), asyncio.TaskGroup() as group:
+            for read in readers:
+                if manager.observe()["state"] != "running":
+                    break
+                tasks.append(group.create_task(_warm_sensor(manager, read)))
+                await asyncio.sleep(0.15)
+            pending = {task for task in tasks if not task.done()}
+            while pending and manager.observe()["state"] == "running":
+                _, pending = await asyncio.wait(pending, timeout=0.15)
+            for task in pending:
+                task.cancel()
     except TimeoutError:
-        return {}
+        pass
+    return [task.result() if not task.cancelled() else None for task in tasks]
 
 
-def _supply_cached_quote(chain, symbol: str, now: datetime) -> dict:
-    retained = {}
-    for provider in chain.providers:
-        key = chain._cache_key("quote", provider.name, symbol)
-        try:
-            quote, _ = chain.cache.get(key)
-            expired = not quote
-            if expired and not retained:
-                quote, _ = chain.cache.get_stale(key)
-            if not isinstance(quote, dict) or not quote:
-                continue
-            timestamp = quote.get("data_timestamp")
-            if not timestamp and quote.get("timestamp_kind") == "trade":
-                timestamp = quote.get("timestamp")
-            observed = datetime.fromtimestamp(timestamp, MARKET_TZ) if type(timestamp) is int else None
-        except (sqlite3.Error, ValueError, OverflowError, OSError):
+async def run_mcp_sensor_warmer_loop(manager) -> None:
+    if os.environ.get("PRISM_DISABLE_MCP_WARMER") == "1" or not load_tokens()["mcp_read"]:
+        return
+    await asyncio.sleep(1.5)
+    last_spot = float("-inf")
+    etfs = [symbol for symbol, _, _ in market_thermometer.ETF_POOL][:12]
+    while os.environ.get("PRISM_DISABLE_MCP_WARMER") != "1" and load_tokens()["mcp_read"]:
+        if manager.observe()["state"] != "running":
+            await asyncio.sleep(1)
             continue
-        price = futures_workspace._l1_number(quote.get("price"))
-        previous = futures_workspace._l1_number(quote.get("prev_close"))
-        status = "unavailable"
-        if observed is not None and price is not None and price > 0:
-            stale = expired or market_thermometer._quote_is_stale(timestamp, now)
-            status = "stale" if stale else "available"
-        item = {
-            **quote,
-            "status": status,
-            "data_timestamp": timestamp if observed is not None else None,
-            "data_as_of": observed.isoformat(timespec="seconds") if observed is not None else None,
-            "change_pct": (price / previous - 1) * 100
-            if price is not None and price > 0 and previous is not None and previous > 0
-            else None,
-        }
-        if status == "available":
-            return item
-        if not retained or retained["status"] == "unavailable":
-            retained = item
-    return retained
-
-
-def _supply_lead_lag(futures_quotes: list[dict], equities: list[dict]) -> dict:
-    def changes(quotes):
-        return [
-            quote["change_pct"]
-            for quote in quotes
-            if quote["status"] == "available" and quote["change_pct"] is not None
-        ]
-
-    futures_changes, equity_changes = changes(futures_quotes), changes(equities)
-    futures_avg = round(sum(futures_changes) / len(futures_changes), 2) if futures_changes else None
-    equity_avg = round(sum(equity_changes) / len(equity_changes), 2) if equity_changes else None
-    spread = (
-        round(futures_avg - equity_avg, 2) if futures_avg is not None and equity_avg is not None else None
-    )
-    if spread is None:
-        status, label = "awaiting_quotes", "等待期股行情"
-    elif spread >= 1.5:
-        status, label = "futures_leading", "期强股弱"
-    elif spread <= -1.5:
-        status, label = "equity_leading", "股强期弱"
-    else:
-        status, label = "aligned", "期股同频"
-    return {
-        "status": status,
-        "label": label,
-        "futures_avg_change_pct": futures_avg,
-        "equity_avg_change_pct": equity_avg,
-        "spread_pct_points": spread,
-        "futures_quote_count": len(futures_changes),
-        "equity_quote_count": len(equity_changes),
-        "futures_data_as_of": sorted(
-            {
-                quote["data_as_of"]
-                for quote in futures_quotes
-                if quote["status"] == "available" and quote["change_pct"] is not None and quote["data_as_of"]
-            }
-        ),
-    }
-
-
-def _supply_chain_summaries(chains, symbols: list[str], overview: dict, live: dict) -> list[dict]:
-    from . import futures_margins
-
-    market = None
-    now = datetime.now(MARKET_TZ)
-    today = now.date()
-
-    def equity_quote(code):
-        nonlocal market
-        quote = live.get(code) or {}
-        if not quote or quote.get("status") in {"stale", "unavailable"}:
-            if market is None:
-                market = get_chain()
-            cached = _supply_cached_quote(market, code, now)
-            if cached and (quote.get("status") != "stale" or cached["status"] == "available"):
-                quote = cached
-        return {
-            "status": quote.get("status", "available" if quote else "unavailable"),
-            "price": futures_workspace._l1_number(quote.get("price")),
-            "change_pct": futures_workspace._l1_number(quote.get("change_pct")),
-            "data_timestamp": quote.get("data_timestamp"),
-            "data_as_of": quote.get("data_as_of"),
-            "source": quote.get("source"),
-            "source_url": public_source_url(quote.get("source_url")),
-        }
-
-    equity_quotes = {code: equity_quote(code) for code in symbols}
-    previews = {}
-    for row in overview["products"]:
-        preview = row.get("quote_preview") or {}
-        day = futures._evidence_day(preview.get("data_as_of"))
-        age = (today - date.fromisoformat(day)).days if day else None
-        status = "unavailable"
-        if age is not None and age >= 0:
-            status = "stale" if age > futures_workspace.FRESH_DAYS else "available"
-        previews[row["symbol"]] = {
-            "status": status,
-            "price": futures_workspace._l1_number(preview.get("close")),
-            "change_pct": futures_workspace._l1_number(preview.get("change_pct")),
-            "data_as_of": day,
-        }
-    specs = futures_margins.SPECS_BY_ID
-    legs = {leg for chain in chains for margin in chain.midstream_margins for leg in specs[margin].legs}
-    histories = {leg: futures.series_history(leg) for leg in legs}
-    unavailable = {"status": "unavailable", "price": None, "change_pct": None, "data_as_of": None}
-
-    items = []
-    for chain in chains:
-        margins = []
-        for margin in chain.midstream_margins:
-            spec = specs[margin]
-            item = futures_margins.compute_margin(
-                spec, histories, today=today, fresh_days=futures_workspace.FRESH_DAYS
-            )
-            if item["status"] == "unavailable":
-                item = {**item, "leg_previews": {leg: previews.get(leg, unavailable) for leg in spec.legs}}
-            margins.append(item)
-        equities = [
-            {
-                "symbol": eq.ticker,
-                "name": eq.name,
-                "role": eq.role,
-                "stage": eq.stage,
-                **equity_quotes[eq.ticker],
-            }
-            for eq in chain.equities
-        ]
-        quotes = [
-            previews.get(code, unavailable) for code in (*chain.upstream_futures, *chain.downstream_futures)
-        ]
-        items.append(
-            {
-                "chain_id": chain.id,
-                "chain_name": chain.name,
-                "industry_category": chain.industry_category,
-                "transmission_note": chain.transmission_note,
-                "upstream_futures": list(chain.upstream_futures),
-                "downstream_futures": list(chain.downstream_futures),
-                "margins": margins,
-                "equities": equities,
-                "lead_lag": _supply_lead_lag(quotes, equities),
-            }
+        cycle_start = time.monotonic()
+        core = await _warm_sensor_stage(
+            manager,
+            market_thermometer.fetch_market_thermometer,
+            market_thermometer.fetch_curated_etf_pool,
+            futures_equity_bridge.fetch_supply_chain_bridge,
+            market_breadth.fetch_market_breadth_sentiment,
+            partial(global_macro_parity, symbol=None),
         )
-    return items
-
-
-async def _read_supply_chain_bridge(chain_id: str | None, symbol: str | None) -> dict:
-    from . import futures_ontology
-    from .futures_equity_bridge import SUPPLY_CHAINS
-
-    chains = [chain for chain in SUPPLY_CHAINS.values() if chain_id is None or chain.id == chain_id]
-    if symbol is not None:
-        if re.fullmatch(r"[0-9]{6}", symbol):
-            chains = [chain for chain in chains if any(eq.ticker == symbol for eq in chain.equities)]
-        else:
-            chains = [
-                chain for chain in chains if symbol in (*chain.upstream_futures, *chain.downstream_futures)
-            ]
-            if product := futures_ontology.get(symbol):
-                chains.sort(key=lambda chain: chain.id != product.chain_id)
-    if not chains:
-        return {"status": "not_found", "chains": []}
-
-    symbols = list(dict.fromkeys(eq.ticker for chain in chains for eq in chain.equities))
-    manager = get_manager()
-    overview, live = await asyncio.gather(
-        manager.run_blocking("market", futures_workspace.universe, include_basis=True),
-        _supply_live_quotes(symbols),
-    )
-    summaries = await manager.run_blocking("market", _supply_chain_summaries, chains, symbols, overview, live)
-    return {"status": "available", "chains": summaries}
-
-
-async def supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
-    key = (chain_id, symbol)
-    lock_key = (asyncio.get_running_loop(), *key)
-    with _supply_chain_cache_lock:
-        lock = _supply_chain_inflight.setdefault(lock_key, asyncio.Lock())
-    async with lock:
-        with _supply_chain_cache_lock:
-            cached = _supply_chain_cache.get(key)
-            if cached and time.monotonic() < cached[0]:
-                _supply_chain_cache.move_to_end(key)
-                return cached[1]
-        result = await _read_supply_chain_bridge(chain_id, symbol)
-        with _supply_chain_cache_lock:
-            if _supply_chain_inflight.get(lock_key) is lock:
-                _supply_chain_cache[key] = (time.monotonic() + _SUPPLY_CHAIN_CACHE_SECONDS, result)
-                _supply_chain_cache.move_to_end(key)
-                if len(_supply_chain_cache) > _SUPPLY_CHAIN_CACHE_SIZE:
-                    _supply_chain_cache.popitem(last=False)
-        return result
-
-
-def reset_supply_chain_cache_for_tests() -> None:
-    with _supply_chain_cache_lock:
-        _supply_chain_cache.clear()
-        _supply_chain_inflight.clear()
+        bridge = core[2] if len(core) > 2 else None
+        stocks = list(
+            dict.fromkeys(
+                equity["symbol"]
+                for chain in (bridge or {}).get("chains", [])
+                for equity in chain["equities"]
+                if equity["symbol"] not in etfs
+            )
+        )[: 25 - len(etfs)]
+        symbols = stocks + etfs
+        await _warm_sensor_stage(
+            manager,
+            partial(market_thermometer.fetch_symbol_observations, symbols=symbols),
+            partial(ashare_fundamentals, symbols=symbols[:20]),
+            partial(ashare_calendar_read, symbols=symbols),
+            partial(equity_valuation_percentiles_read, symbols=symbols),
+            partial(etf_share_flows_read, symbols=etfs),
+            partial(fetch_margin_and_capital_flows, symbols=symbols[:12]),
+        )
+        futures_reads = [partial(futures_term_structure.snapshot, [symbol]) for symbol in ("CU", "RB", "AU")]
+        if manager.observe()["state"] == "running" and cycle_start - last_spot >= 3600:
+            futures_reads.append(partial(futures_spot_history.history, "CU"))
+            last_spot = cycle_start
+        await _warm_sensor_stage(manager, *futures_reads)
+        cadence = 75 if in_market_hours(datetime.now(MARKET_TZ)) else 900
+        await asyncio.sleep(max(0, cadence - (time.monotonic() - cycle_start)))
 
 
 def _stored_labels(raw: str) -> list[str]:
@@ -661,30 +599,49 @@ def circle_public_intel(limit: int) -> list[dict]:
 
 
 _RECOVERABLE_STATES = frozenset({"timeout", "error", "no_data", "degraded"})
-_SAFE_NO_DATA_CODES = frozenset(
+_RETRYABLE_ERROR_CODES = frozenset(
     {
-        "automated_access_restricted",
-        "insufficient_settled_contracts",
-        "access_denied",
-        "challenge_unsolved",
-        "contract_not_supported",
-        "http_error",
-        "invalid_range",
-        "invalid_source_data",
-        "network_error",
-        "no_data",
-        "not_found",
-        "product_not_listed",
-        "range_before_source_history",
-        "range_too_large",
-        "report_not_found",
-        "source_timeout",
-        "symbol_not_covered",
+        "timeout",
         "unavailable",
-        "unit_incompatible",
-        "unit_unverified",
+        "upstream_error",
+        "rate_limited",
+        "stale_data",
+        "source_timeout",
+        "network_error",
+        "http_error",
     }
 )
+_PUBLIC_ERROR_CODES = _RETRYABLE_ERROR_CODES | frozenset(
+    {
+        "unauthorized",
+        "forbidden",
+        "invalid_request",
+        "invalid_arguments",
+        "unknown_tool",
+        "no_data",
+        "empty_result",
+        "partial_unavailable",
+        "not_found",
+        "report_not_found",
+        "symbol_not_covered",
+        "contract_not_supported",
+        "product_not_listed",
+        "invalid_range",
+        "range_too_large",
+        "range_before_source_history",
+        "unit_incompatible",
+        "unit_unverified",
+        "automated_access_restricted",
+        "access_denied",
+        "challenge_unsolved",
+        "insufficient_settled_contracts",
+        "invalid_source_data",
+    }
+)
+
+
+def _is_retryable(code: str | None) -> bool | None:
+    return None if code is None else code in _RETRYABLE_ERROR_CODES
 
 
 @dataclass
@@ -695,6 +652,8 @@ class _ToolTelemetry:
     last_success_at: int | None = None
     total_latency_ms: float = 0.0
     last_latency_ms: float | None = None
+    cold_latency_ms: float | None = None
+    warm_latency_ms: float | None = None
     error_code: str | None = None
 
     def snapshot(self, name: str) -> dict:
@@ -703,27 +662,42 @@ class _ToolTelemetry:
             "status": self.status,
             "calls": self.calls,
             "last_success_at": self.last_success_at,
+            "latency_ms": self.last_latency_ms,
             "avg_latency_ms": round(self.total_latency_ms / self.calls, 3) if self.calls else None,
             "last_latency_ms": self.last_latency_ms,
+            "cold_latency_ms": self.cold_latency_ms,
+            "warm_latency_ms": self.warm_latency_ms,
+            "latency_warning": self.last_latency_ms is not None
+            and self.last_latency_ms > _LATENCY_WARNING_MS,
             "error_code": self.error_code,
+            "retryable": _is_retryable(self.error_code),
         }
 
 
 _telemetry: dict[str, _ToolTelemetry] = {}
 _telemetry_lock = Lock()
+_diagnostic_count_cache: tuple[Path, float, int] | None = None
+_diagnostic_count_lock = Lock()
 
 
 def reset_tool_telemetry_for_tests() -> None:
-    global _rate_limited_since_boot
+    global _diagnostic_count_cache, _rate_limited_since_boot
     with _telemetry_lock:
         _telemetry.clear()
     with _rate_lock:
         _recent_calls.clear()
         _rate_limited_since_boot = 0
-    reset_supply_chain_cache_for_tests()
+    with _diagnostic_count_lock:
+        _diagnostic_count_cache = None
+    clear_all_swr_caches()
+    market_thermometer.reset_thermometer_caches_for_tests()
+    futures_spot_history.reset_spot_cache_for_tests()
+    futures_workspace.reset_universe_cache_for_tests()
 
 
-def _observe_result(data) -> tuple[str, str | None]:
+def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
+    if isinstance(data, list) and not data:
+        return "no_data", "no_data"
     if isinstance(data, dict):
         status = data.get("status")
         if status == "stale" or data.get("stale") is True:
@@ -744,9 +718,18 @@ def _observe_result(data) -> tuple[str, str | None]:
             data.get("items") == [] and data.get("unavailable_symbols")
         ):
             code = data.get("error_code")
-            return "no_data", code if isinstance(code, str) and code in _SAFE_NO_DATA_CODES else "no_data"
+            return "no_data", code if isinstance(code, str) and code in _PUBLIC_ERROR_CODES else "no_data"
         if isinstance(data.get("provenance"), dict) and data["provenance"].get("stale") is True:
             return "degraded", "stale_data"
+        if tool_name != "platform_health_probe" and (
+            not data
+            or (
+                data.get("items") == []
+                and not data.get("checked_symbols")
+                and not data.get("unavailable_symbols")
+            )
+        ):
+            return "no_data", "no_data"
         if cache_hit:
             return "cache_hit", None
     return "healthy", None
@@ -754,32 +737,54 @@ def _observe_result(data) -> tuple[str, str | None]:
 
 def _record_telemetry(name: str, started: float, status: str, error_code: str | None) -> None:
     latency = (time.monotonic() - started) * 1000
+    rounded = round(latency, 3)
     with _telemetry_lock:
         record = _telemetry.setdefault(name, _ToolTelemetry())
+        was_called = record.calls > 0
         record.last_call_at = int(time.time())
         if status == "healthy" and record.status in _RECOVERABLE_STATES:
             status = "recovered"
         if status in {"healthy", "recovered", "cache_hit", "degraded"}:
             record.last_success_at = record.last_call_at
+        if status == "cache_hit":
+            record.warm_latency_ms = rounded
+        else:
+            if record.cold_latency_ms is None or not was_called:
+                record.cold_latency_ms = rounded
+            if was_called and status in {"healthy", "recovered"}:
+                record.warm_latency_ms = rounded
         record.calls += 1
         record.total_latency_ms += latency
-        record.last_latency_ms = round(latency, 3)
+        record.last_latency_ms = rounded
         record.status = status
         record.error_code = error_code
 
 
+def _diagnostics_24h_errors(now: int) -> int:
+    global _diagnostic_count_cache
+    path = database.DB_PATH
+    with _diagnostic_count_lock:
+        if _diagnostic_count_cache is not None:
+            cached_path, expires_at, count = _diagnostic_count_cache
+            if path == cached_path and time.monotonic() < expires_at:
+                return count
+        with get_db() as db:
+            errors = (
+                db.execute(
+                    """SELECT COUNT(*) FROM diagnostic_events
+                       WHERE severity IN ('error', 'critical') AND last_seen BETWEEN ? AND ?""",
+                    [now - 86400, now],
+                ).fetchone()[0]
+                if _has_table(db, "diagnostic_events")
+                else 0
+            )
+        _diagnostic_count_cache = (path, time.monotonic() + _DIAGNOSTIC_COUNT_TTL, errors)
+        return errors
+
+
 def platform_health_probe() -> dict:
     now = int(time.time())
-    with get_db() as db:
-        errors = (
-            db.execute(
-                """SELECT COUNT(*) FROM diagnostic_events
-                   WHERE severity IN ('error', 'critical') AND last_seen BETWEEN ? AND ?""",
-                [now - 86400, now],
-            ).fetchone()[0]
-            if _has_table(db, "diagnostic_events")
-            else 0
-        )
+    errors = _diagnostics_24h_errors(now)
     revision = _read_deployed_revision()
     with _telemetry_lock:
         tools = [_telemetry.get(name, _ToolTelemetry()).snapshot(name) for name in _TOOLS]
@@ -788,6 +793,7 @@ def platform_health_probe() -> dict:
         "version": APP_VERSION,
         "deployed_revision": revision if re.fullmatch(r"[0-9a-fA-F]{40}", revision) else "",
         "diagnostics_24h_errors": errors,
+        "latency_warning_ms": int(_LATENCY_WARNING_MS),
         "timestamp": now,
         "tools": tools,
     }
@@ -853,8 +859,10 @@ _TOOLS = {
         "读取 A 股与 ETF 的五年估值和股息率分位。", EquityValuationArgs, equity_valuation_percentiles_read
     ),
     "futures_wind_vane": Tool("读取代表性期货行情、现货基差和仓单预览。", WindVaneArgs, futures_wind_vane),
-    "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures.snapshot),
-    "supply_chain_bridge": Tool("读取期股产业链、利润和联动预览。", SupplyChainArgs, supply_chain_bridge),
+    "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures_snapshot_read),
+    "supply_chain_bridge": Tool(
+        "读取期股产业链、利润和联动预览。", SupplyChainArgs, futures_equity_bridge.fetch_supply_chain_bridge
+    ),
     "dragon_tiger_overview": Tool(
         "读取 A 股龙虎榜和期货会员持仓排名。", DragonTigerArgs, dragon_tiger_overview
     ),
@@ -876,6 +884,7 @@ _TOOLS = {
         "读取服务版本、过去 24 小时错误数量和各只读工具的运行状态。",
         ClosedModel,
         partial(_read_database, platform_health_probe),
+        timeout=3,
     ),
 }
 
@@ -1028,7 +1037,7 @@ def _admit_call() -> bool:
 
 
 def _tool_error(code: str, message: str) -> dict:
-    return {"ok": False, "error": {"code": code, "message": message}}
+    return {"ok": False, "error": {"code": code, "message": message, "retryable": bool(_is_retryable(code))}}
 
 
 def _set_request_tool(request: Request, name: object) -> None:
@@ -1071,7 +1080,7 @@ async def _execute(call: ToolCall) -> dict:
     except Exception:
         _record_telemetry(call.name, started, "error", "unavailable")
         return _tool_error("unavailable", "MCP 工具数据暂不可用")
-    status, error_code = _observe_result(data)
+    status, error_code = _observe_result(data, call.name)
     _record_telemetry(call.name, started, status, error_code)
     return {"ok": True, "tool": call.name, "data": data}
 
@@ -1208,11 +1217,15 @@ async def rpc(request: Request):
                     if error["code"] in {"unknown_tool", "invalid_arguments"}:
                         return _rpc_error(request, request_id, -32602, error["message"])
                     request.state.mcp_error_code = str(error["code"])
-                result = {
-                    "content": [{"type": "text", "text": content.decode("utf-8")}],
-                    "structuredContent": response,
-                    "isError": not response["ok"],
-                }
+                content_text = content.decode("utf-8")
+                id_json = json.dumps(request_id, ensure_ascii=False)
+                text_json = json.dumps(content_text, ensure_ascii=False)
+                is_error = "false" if response["ok"] else "true"
+                rpc_bytes = (
+                    f'{{"jsonrpc":"2.0","id":{id_json},"result":{{"content":[{{"type":"text","text":{text_json}}}],'
+                    f'"structuredContent":{content_text},"isError":{is_error}}}}}'
+                ).encode()
+                return Response(rpc_bytes, media_type="application/json", headers=_HEADERS)
             case _:
                 return _rpc_error(request, request_id, -32601, "Method not found")
     except ValidationError:

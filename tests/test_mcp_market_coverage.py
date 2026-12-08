@@ -2,7 +2,7 @@
 
 import json
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -11,6 +11,7 @@ import pytest
 from server import capabilities, futures_spot_history, internal_tokens, mcp_provider
 from server.agent.tools import PLATFORM_TOOLS
 from server.database import get_db
+from server.market.clock import MARKET_TZ
 from server.market.models import Fundamentals
 from server.work_lifecycle import Manager
 
@@ -205,9 +206,14 @@ async def test_health_probe_tracks_safe_per_tool_transitions(client, mcp_headers
         "status": "idle",
         "calls": 0,
         "last_success_at": None,
+        "latency_ms": None,
         "avg_latency_ms": None,
         "last_latency_ms": None,
+        "cold_latency_ms": None,
+        "warm_latency_ms": None,
+        "latency_warning": False,
         "error_code": None,
+        "retryable": None,
     }
     last_success = None
     for calls, (outcome, status, code) in enumerate(outcomes, 1):
@@ -260,6 +266,14 @@ async def test_health_probe_classifies_mixed_valuation_results(
 async def test_fundamentals_preserve_zero_reporting_period_and_chain_freshness(
     client, mcp_headers, monkeypatch
 ):
+    today = datetime.now(MARKET_TZ).date()
+    periods = {
+        "600519": "2026Q3",
+        "600000": "实时滚动估值",
+        "600030": (today - timedelta(days=210)).isoformat(),
+        "601288": (today - timedelta(days=211)).isoformat(),
+    }
+
     async def fundamentals(code):
         return (
             Fundamentals(
@@ -268,22 +282,31 @@ async def test_fundamentals_preserve_zero_reporting_period_and_chain_freshness(
                 timestamp=1_800_000_000,
                 pe_ttm=0.0,
                 net_profit=0.0,
-                reporting_period="2026Q3" if code == "600519" else "实时滚动估值",
+                roe=0.0,
+                deducted_net_profit_yoy_pct=0.0,
+                reporting_period=periods[code],
                 stale=code == "600000",
             ),
             code == "600519",
         )
 
     monkeypatch.setattr(mcp_provider, "get_chain", lambda: SimpleNamespace(get_fundamentals=fundamentals))
-    response = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": ["600519", "600000"]})
-    observed, snapshot = response["data"]["items"]
+    response = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": list(periods)})
+    observed, snapshot, fresh, expired = response["data"]["items"]
     assert observed["report_period"] == observed["reporting_period"] == "2026Q3"
     assert observed["stale"] is True and snapshot["stale"] is True
-    assert observed["pe_ttm"] == observed["net_profit"] == 0.0
-    base_fields = ["pe_static", "pb", "ps_ttm", "roe", "revenue", "market_cap"]
-    missing_metrics = ["accounting_scope", "deducted_net_profit_yoy_pct", "profit_turnaround", "roe_ttm"]
+    zero_fields = {"pe_ttm", "net_profit", "roe", "deducted_net_profit_yoy_pct"}
+    assert all(observed[field] == 0.0 for field in zero_fields)
+    assert not zero_fields.intersection(expired["unavailable_fields"])
+    base_fields = ["pe_static", "pb", "ps_ttm", "revenue", "market_cap"]
+    missing_metrics = ["accounting_scope", "profit_turnaround", "roe_ttm"]
     assert observed["unavailable_fields"] == [*base_fields, "latest_quarter", *missing_metrics]
     assert snapshot["report_period"] is snapshot["reporting_period"] is None
+    assert observed["reporting_period_expired"] is snapshot["reporting_period_expired"] is None
+    assert fresh["reporting_period"] == periods["600030"]
+    assert fresh["reporting_period_expired"] is fresh["stale"] is False
+    assert expired["reporting_period"] == periods["601288"]
+    assert expired["reporting_period_expired"] is expired["stale"] is True
     assert snapshot["unavailable_fields"] == [
         *base_fields,
         "reporting_period",
@@ -378,17 +401,13 @@ async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_un
             },
         }
 
-    monkeypatch.setitem(
-        mcp_provider._TOOLS,
-        "futures_snapshot",
-        replace(mcp_provider._TOOLS["futures_snapshot"], read=zero_receipt_snapshot),
-    )
+    monkeypatch.setattr(mcp_provider.futures, "snapshot", zero_receipt_snapshot)
     snap_res = await _mcp(client, mcp_headers, "futures_snapshot", {"symbol": "CU"})
     assert snap_res["ok"]
     receipt = snap_res["data"]["warehouse_receipt"]
     assert receipt["status"] == "collected"
     assert receipt["quantity"] == 0 and type(receipt["quantity"]) is int
-    assert receipt["unit"] == "吨" and receipt["data_as_of"] == "2026-10-19"
+    assert receipt["unit"] == "吨" and receipt["report_date"] == receipt["data_as_of"] == "2026-10-19"
 
     # 3. Misaligned dates: only same-day spot+futures pairs produce aligned_basis; items[] mirrors observations
     monkeypatch.setattr(futures_spot_history, "_CACHE", {})
@@ -435,3 +454,25 @@ async def test_mcp_market_coverage_partial_stocks_zero_receipt_misaligned_and_un
     assert bad_unit["data"]["error_code"] == "unit_unverified"
     assert bad_unit["data"]["items"] == []
     assert bad_unit["data"]["aligned_basis"] == []
+
+
+async def test_mcp_spot_history_items_use_series_unit_and_source_defaults(client, mcp_headers, monkeypatch):
+    series = {
+        "status": "collected",
+        "unit": "元/吨",
+        "source": {"name": futures_spot_history.SOURCE_NAME, "url": "https://example.com/spot"},
+        "observations": [{"date": "2026-11-19", "price": 980.0}],
+        "aligned_basis": [{"date": "2026-11-19", "basis": 95.0, "unit": "元/吨"}],
+        "missing_dates": [{"date": "2026-11-18", "status": "not_listed"}],
+    }
+    monkeypatch.setattr(futures_spot_history, "history", AsyncMock(return_value=series))
+
+    response = await _mcp(client, mcp_headers, "futures_spot_history", {"symbol": "FG"})
+
+    assert response["ok"]
+    data = response["data"]
+    assert data["items"] == [
+        {"date": "2026-11-19", "price": 980.0, "unit": "元/吨", "source": futures_spot_history.SOURCE_NAME}
+    ]
+    for field in ("observations", "aligned_basis", "missing_dates"):
+        assert data[field] == series[field]

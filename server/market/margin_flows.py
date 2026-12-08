@@ -16,6 +16,7 @@ import httpx
 
 from .. import market_thermometer, public_network
 from .clock import MARKET_TZ
+from .swr_cache import AsyncSWRCache
 
 _DATACENTER = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _MARKET_PAGE = "https://data.eastmoney.com/rzrq/total.html"
@@ -31,9 +32,12 @@ _SSE_EFFECTIVE = re.compile(r"var showdate\s*=\s*'(\d{8})'")
 _SZSE_API = "https://www.szse.cn/api/report/ShowReport/data"
 _SZSE_PAGE = "https://www.szse.cn/disclosure/margin/object/index.html"
 _CACHE_SECONDS = 300
+_SSE_LIST_CACHE_SECONDS = 3600
 _CACHE_LIMIT = 512
 _CACHE: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 _CACHE_LOCK = Lock()
+_RESULT_CACHE = AsyncSWRCache()
+_PUBLIC_ASYNC_CLIENT = public_network.async_client
 
 
 def _amount(value, *, signed=False):
@@ -60,10 +64,11 @@ class _RequestBudget:
 
 
 async def _read_payload(client, budget, url, referer, params):
-    key = (url, *params.items())
+    key = (public_network.async_client, httpx.AsyncClient, url, *params.items())
+    ttl = _SSE_LIST_CACHE_SECONDS if url in _SSE_LISTS else _CACHE_SECONDS
     with _CACHE_LOCK:
         cached = _CACHE.get(key)
-        if cached is not None and time.monotonic() - cached[0] < _CACHE_SECONDS:
+        if cached is not None and time.monotonic() - cached[0] < ttl:
             _CACHE.move_to_end(key)
             return cached[1]
     try:
@@ -416,12 +421,31 @@ async def _security_margin(client, slots, symbol, rows, anchor, eligibility, quo
 
 async def fetch_margin_and_capital_flows(symbols: list[str] | None = None, days: int = 20) -> dict:
     """Read published observations with bounded upstream work and explicit gaps."""
-    codes = list(dict.fromkeys(symbols or ()))
+    codes = list(
+        dict.fromkeys(market_thermometer.classify_ashare_instrument(code)["symbol"] for code in symbols or ())
+    )
     today = datetime.now(MARKET_TZ).date()
+    sources = (
+        public_network.async_client,
+        httpx.AsyncClient,
+        market_thermometer.get_chain,
+        market_thermometer.fetch_autopilot_quotes,
+        _read_payload,
+    )
+    return await _RESULT_CACHE.get_or_fetch(
+        (tuple(codes), days, today, sources),
+        fresh_ttl=180.0,
+        swr_ttl=1800.0,
+        loader=lambda: _collect_margin_and_capital_flows(codes, days, today),
+        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
+        mark_cached=False,
+        can_cache=lambda result: result["status"] == "available",
+    )
+
+
+async def _collect_margin_and_capital_flows(codes, days, today):
     slots = _RequestBudget(asyncio.Semaphore(10), asyncio.get_running_loop().time() + 22)
-    async with public_network.async_client(
-        timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}, limits=httpx.Limits(max_connections=10)
-    ) as client:
+    async with public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
         totals, bse, quotes, *detail_rows = await asyncio.gather(
             _disclosures(client, slots, symbol=None, size=days + 1, today=today),
             _disclosures(client, slots, symbol=None, size=days + 1, today=today, bse_only=True),

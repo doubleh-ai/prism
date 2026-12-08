@@ -191,7 +191,7 @@ def breadth_feed(monkeypatch):
     monkeypatch.setattr(market_breadth, "_CACHE", {})
     monkeypatch.setattr(market_breadth, "_INFLIGHT", {})
     monkeypatch.setattr(market_breadth, "_LAST_SNAPSHOT", None)
-    monkeypatch.setattr(market_thermometer, "_CACHE", {})
+    market_thermometer.reset_thermometer_caches_for_tests()
     monkeypatch.setattr(market_breadth, "fetch_autopilot_quotes", get_quotes)
     monkeypatch.setattr(
         market_breadth.public_network,
@@ -377,3 +377,40 @@ async def test_market_thermometer_and_authenticated_breadth_route(
     assert tool["down_count"] == 1 and tool["up_count"] == 5
     assert breadth_feed.calls["push2.eastmoney.com", "stocks"] == 2
     assert breadth_feed.calls["push2.eastmoney.com", "sectors"] == 0
+
+
+async def test_thermometer_returns_stale_breadth_while_background_refresh_finishes(monkeypatch):
+    release = asyncio.Event()
+    stale = {"status": "available", "advancers": 5, "decliners": 1}
+    fresh = {"status": "available", "advancers": 6, "decliners": 2}
+
+    async def refresh():
+        await release.wait()
+        return fresh
+
+    async def indexes(items):
+        return [
+            {"symbol": code, "name": name, "status": "unavailable", "price": None} for code, name in items
+        ]
+
+    market_thermometer.reset_thermometer_caches_for_tests()
+    monkeypatch.setattr(market_thermometer, "_BREADTH_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(market_thermometer, "_observations", indexes)
+    monkeypatch.setattr(market_thermometer, "extract_futures_wind_vane", lambda: [])
+    monkeypatch.setattr(market_breadth, "_CACHE", {})
+    monkeypatch.setattr(market_breadth, "_INFLIGHT", {})
+    monkeypatch.setattr(market_breadth, "_LAST_SNAPSHOT", (market_breadth.time.monotonic(), stale))
+    monkeypatch.setattr(market_breadth, "_collect_snapshot", refresh)
+
+    try:
+        async with asyncio.timeout(1.0):
+            first = await market_thermometer.fetch_market_thermometer()
+        assert first["up_count"] == 5 and first["breadth_summary"]["status"] == "stale"
+        assert not market_breadth._INFLIGHT["snapshot"].done()
+    finally:
+        release.set()
+        if task := market_breadth._INFLIGHT.get("snapshot"):
+            await task
+
+    second = await market_thermometer.fetch_market_thermometer()
+    assert second["up_count"] == 6 and second["breadth_summary"]["status"] == "available"

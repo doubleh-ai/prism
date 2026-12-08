@@ -10,9 +10,22 @@ Connects the futures universe to:
 
 from __future__ import annotations
 
+import asyncio
+import re
+import sqlite3
 from dataclasses import dataclass, replace
+from datetime import date, datetime
+from functools import partial
 
 from . import futures, futures_margins, futures_ontology
+from .market.clock import MARKET_TZ, in_market_hours
+from .market.factory import get_chain
+from .market.swr_cache import AsyncSWRCache
+from .source_urls import public_source_url
+from .work_lifecycle import get_manager
+
+_SUPPLY_CHAIN_SWR = AsyncSWRCache()
+_SUPPLY_CHAIN_CACHE_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +89,8 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("603876", "鼎胜新材", "铝箔加工与电池铝箔", "downstream"),
             EquityAnchor("000333", "美的集团", "白电空调铜管与铝箔终端龙头", "downstream"),
             EquityAnchor("000651", "格力电器", "空调压缩机与紫铜管终端龙头", "downstream"),
+            EquityAnchor("002475", "立讯精密", "高速铜连接器与精密线束组件龙头", "downstream"),
+            EquityAnchor("601138", "工业富联", "AI服务器高速铜缆互连与液冷终端", "downstream"),
         ),
         transmission_note="上游矿端与氧化铝供给约束决定成本支撑，电解铝4500万吨产能天花板下，氧化铝让利直接增厚冶炼端盈利。",
     ),
@@ -96,6 +111,8 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("001269", "欧晶科技", "光伏硅片用石英坩埚", "downstream"),
             EquityAnchor("300390", "天华新能", "电池级锂盐生产", "midstream"),
             EquityAnchor("002594", "比亚迪", "磷酸铁锂电池与新能源汽车终端龙头", "downstream"),
+            EquityAnchor("600900", "长江电力", "西南水电绿电供给与丰枯电价基准锚", "upstream"),
+            EquityAnchor("688981", "中芯国际", "晶圆制造与高纯电子级硅片终端龙头", "downstream"),
         ),
         transmission_note="工业硅受西南丰枯水电价驱动传导至多晶硅；碳酸锂期现库存消化与A股锂矿/电池排产预期常出现先行或滞后劈叉。",
     ),
@@ -151,6 +168,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("000059", "华锦股份", "炼油与烯烃加工一体化", "midstream"),
             EquityAnchor("600160", "巨化股份", "氟化工原料与制冷剂加工", "downstream"),
             EquityAnchor("601966", "玲珑轮胎", "乘用车与商用车轮胎制造", "downstream"),
+            EquityAnchor("002064", "华峰化学", "聚氨酯与化纤原料加工", "midstream"),
         ),
         transmission_note="原油与煤炭构成国内化工双成本锚；PX—PTA—短纤/瓶片芳烃聚酯链与甲醇MTO烯烃链共同刻画中游装置利润传导。",
     ),
@@ -166,6 +184,8 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("601216", "君正集团", "氯碱PVC电石一体化", "midstream"),
             EquityAnchor("601636", "旗滨集团", "浮法与光伏玻璃龙头", "downstream"),
             EquityAnchor("002043", "兔宝宝", "装饰板材与定制家居龙头", "downstream"),
+            EquityAnchor("601865", "福莱特", "光伏与浮法玻璃核心产能", "downstream"),
+            EquityAnchor("002163", "海南发展", "幕墙与特种玻璃深加工应用", "downstream"),
         ),
         transmission_note="纯碱直供浮法/光伏玻璃，烧碱与PVC形成氯碱平衡，原木与两板直接映射房建模板与室内家装竣工景气。",
     ),
@@ -206,6 +226,9 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("603565", "中谷物流", "内贸集运与支线运力观察", "midstream"),
             EquityAnchor("603128", "华贸物流", "跨境货代与国际海运履约", "downstream"),
             EquityAnchor("601018", "宁波港", "宁波舟山港码头吞吐", "downstream"),
+            EquityAnchor("600428", "中远海特", "特种船与多用途国际航运运力", "upstream"),
+            EquityAnchor("601298", "青岛港", "北方外贸集装箱干线枢纽港", "downstream"),
+            EquityAnchor("001872", "招商港口", "全球集装箱母港装卸与枢纽", "downstream"),
         ),
         transmission_note="EC以三期SCFIS欧线结算指数现金交割。低硫燃料油与燃料油是船燃成本参考，支线、货代和港口提供不同环节的交叉证据。",
     ),
@@ -221,6 +244,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("300059", "东方财富", "两融与市场成交弹性先锋", "downstream"),
             EquityAnchor("600036", "招商银行", "上证50/沪深300高股息核心权重", "upstream"),
             EquityAnchor("601318", "中国平安", "长久期国债配置与权益双轮险企", "downstream"),
+            EquityAnchor("601288", "农业银行", "国有大行长久期国债配置与资金利率权重", "upstream"),
         ),
         transmission_note="国债期货刻画短中超长端无风险利率曲线，四大股指期货（IH/IF/IC/IM）映射大盘红利与中小成长风格强弱及量化对冲贴水。",
     ),
@@ -239,6 +263,8 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("000703", "恒逸石化", "PTA与聚酯纤维产销", "midstream"),
             EquityAnchor("603055", "台华新材", "功能性化纤面料与织造", "downstream"),
             EquityAnchor("002254", "泰和新材", "氨纶与芳纶纤维应用", "downstream"),
+            EquityAnchor("002064", "华峰化学", "氨纶与聚氨酯化纤中游制造", "midstream"),
+            EquityAnchor("002440", "闰土股份", "纺织印染分散与活性染料配套", "downstream"),
         ),
         transmission_note="原油、PX经PTA传导至聚酯短纤及瓶片，乙二醇提供另一条成本腿。纯苯和棉纱分别作为芳烃与织造的关联参照。",
     ),
@@ -258,6 +284,10 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("000786", "北新建材", "石膏板及配套建材", "downstream"),
             EquityAnchor("002271", "东方雨虹", "建筑防水材料供需", "downstream"),
             EquityAnchor("002372", "伟星新材", "建筑管道与室内安装", "downstream"),
+            EquityAnchor("603260", "合盛硅业", "工业硅与建筑有机硅密封胶原料", "upstream"),
+            EquityAnchor("601865", "福莱特", "光伏压延玻璃与浮法玻璃制造", "midstream"),
+            EquityAnchor("600876", "凯盛新能", "超白光伏玻璃与新能源玻璃生产", "midstream"),
+            EquityAnchor("002163", "海南发展", "建筑幕墙与特种玻璃深加工", "downstream"),
         ),
         transmission_note="纯碱是浮法玻璃主要原料之一，烧碱与PVC并看氯碱平衡。焦煤是煤系成本参照，两板用于交叉观察地产竣工需求。",
     ),
@@ -328,6 +358,9 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
             EquityAnchor("000930", "中粮科技", "玉米淀粉及发酵深加工", "midstream"),
             EquityAnchor("000726", "鲁泰A", "棉纺织造与色织面料", "downstream"),
             EquityAnchor("600737", "中粮糖业", "食糖生产、加工与流通", "downstream"),
+            EquityAnchor("600519", "贵州茅台", "酱香白酒酿造原粮与包材终端龙头", "downstream"),
+            EquityAnchor("000858", "五粮液", "多粮浓香酿造原粮消费龙头", "downstream"),
+            EquityAnchor("600276", "恒瑞医药", "生物发酵原料药与医药制剂下游龙头", "downstream"),
         ),
         transmission_note="分开观察稻谷与玉米政策、糖料榨季和棉花收获期，再用淀粉与纺织订单核验原料价格传导。",
     ),
@@ -722,3 +755,267 @@ def build_chain_canvas(
         "lead_lag": lead_lag,
         "stages": stages,
     }
+
+
+async def _supply_live_quotes(symbols: list[str]) -> dict:
+    from . import market_thermometer
+
+    try:
+        async with asyncio.timeout(0.9):
+            return await market_thermometer.fetch_autopilot_quotes(symbols)
+    except TimeoutError:
+        return {}
+
+
+def _supply_cached_quote(chain, symbol: str, now: datetime) -> dict:
+    from . import futures_workspace, market_thermometer
+
+    retained = {}
+    for provider in chain.providers:
+        key = chain._cache_key("quote", provider.name, symbol)
+        try:
+            quote, _ = chain.cache.get(key)
+            expired = not quote
+            if expired and not retained:
+                quote, _ = chain.cache.get_stale(key)
+            if not isinstance(quote, dict) or not quote:
+                continue
+            timestamp = quote.get("data_timestamp")
+            if not timestamp and quote.get("timestamp_kind") == "trade":
+                timestamp = quote.get("timestamp")
+            observed = datetime.fromtimestamp(timestamp, MARKET_TZ) if type(timestamp) is int else None
+        except (sqlite3.Error, ValueError, OverflowError, OSError):
+            continue
+        price = futures_workspace._l1_number(quote.get("price"))
+        previous = futures_workspace._l1_number(quote.get("prev_close"))
+        status = "unavailable"
+        if observed is not None and price is not None and price > 0:
+            stale = expired or market_thermometer._quote_is_stale(timestamp, now)
+            status = "stale" if stale else "available"
+        item = {
+            **quote,
+            "status": status,
+            "data_timestamp": timestamp if observed is not None else None,
+            "data_as_of": observed.isoformat(timespec="seconds") if observed is not None else None,
+            "change_pct": (price / previous - 1) * 100
+            if price is not None and price > 0 and previous is not None and previous > 0
+            else None,
+        }
+        if status == "available":
+            return item
+        if not retained or retained["status"] == "unavailable":
+            retained = item
+    return retained
+
+
+def _supply_lead_lag(futures_quotes: list[dict], equities: list[dict]) -> dict:
+    def changes(quotes):
+        return [
+            quote["change_pct"]
+            for quote in quotes
+            if quote["status"] == "available" and quote["change_pct"] is not None
+        ]
+
+    futures_changes, equity_changes = changes(futures_quotes), changes(equities)
+    futures_avg = round(sum(futures_changes) / len(futures_changes), 2) if futures_changes else None
+    equity_avg = round(sum(equity_changes) / len(equity_changes), 2) if equity_changes else None
+    spread = (
+        round(futures_avg - equity_avg, 2) if futures_avg is not None and equity_avg is not None else None
+    )
+    if spread is None:
+        status, label = "awaiting_quotes", "等待期股行情"
+    elif spread >= 1.5:
+        status, label = "futures_leading", "期强股弱"
+    elif spread <= -1.5:
+        status, label = "equity_leading", "股强期弱"
+    else:
+        status, label = "aligned", "期股同频"
+    return {
+        "status": status,
+        "label": label,
+        "futures_avg_change_pct": futures_avg,
+        "equity_avg_change_pct": equity_avg,
+        "spread_pct_points": spread,
+        "futures_quote_count": len(futures_changes),
+        "equity_quote_count": len(equity_changes),
+        "futures_data_as_of": sorted(
+            {
+                quote["data_as_of"]
+                for quote in futures_quotes
+                if quote["status"] == "available" and quote["change_pct"] is not None and quote["data_as_of"]
+            }
+        ),
+    }
+
+
+def _supply_chain_summaries(chains, symbols: list[str], overview: dict, live: dict) -> list[dict]:
+    from . import futures_workspace
+
+    market = None
+    now = datetime.now(MARKET_TZ)
+    today = now.date()
+
+    def equity_quote(code):
+        nonlocal market
+        quote = live.get(code) or {}
+        if not quote or quote.get("status") in {"stale", "unavailable"}:
+            if market is None:
+                market = get_chain()
+            cached = _supply_cached_quote(market, code, now)
+            if cached and (quote.get("status") != "stale" or cached["status"] == "available"):
+                quote = cached
+        status = quote.get("status", "available" if quote else "unavailable")
+        return {
+            "status": status,
+            "price": futures_workspace._l1_number(quote.get("price")) if status != "unavailable" else None,
+            "change_pct": futures_workspace._l1_number(quote.get("change_pct"))
+            if status != "unavailable"
+            else None,
+            "data_timestamp": quote.get("data_timestamp"),
+            "data_as_of": quote.get("data_as_of"),
+            "source": quote.get("source"),
+            "source_url": public_source_url(quote.get("source_url")),
+        }
+
+    equity_quotes = {code: equity_quote(code) for code in symbols}
+    previews = {}
+    for row in overview["products"]:
+        preview = row.get("quote_preview") or {}
+        day = futures._evidence_day(preview.get("data_as_of"))
+        age = (today - date.fromisoformat(day)).days if day else None
+        status = "unavailable"
+        if age is not None and age >= 0:
+            status = "stale" if age > futures_workspace.FRESH_DAYS else "available"
+        previews[row["symbol"]] = {
+            "status": status,
+            "price": futures_workspace._l1_number(preview.get("close")),
+            "change_pct": futures_workspace._l1_number(preview.get("change_pct")),
+            "data_as_of": day,
+        }
+    specs = futures_margins.SPECS_BY_ID
+    legs = {leg for chain in chains for margin in chain.midstream_margins for leg in specs[margin].legs}
+    histories = {leg: futures.series_history(leg) for leg in legs}
+    unavailable = {"status": "unavailable", "price": None, "change_pct": None, "data_as_of": None}
+
+    items = []
+    for chain in chains:
+        chain_futures = list(dict.fromkeys((*chain.upstream_futures, *chain.downstream_futures)))
+        downstream_future = chain.downstream_futures[0] if chain.downstream_futures else chain_futures[0]
+        margins = []
+        for margin in chain.midstream_margins:
+            spec = specs[margin]
+            item = futures_margins.compute_margin(
+                spec, histories, today=today, fresh_days=futures_workspace.FRESH_DAYS
+            )
+            if item["status"] == "unavailable":
+                item = {**item, "leg_previews": {leg: previews.get(leg, unavailable) for leg in spec.legs}}
+            margins.append(item)
+        seen_tickers = set()
+        equities = []
+        for eq in chain.equities:
+            if eq.ticker in seen_tickers:
+                continue
+            seen_tickers.add(eq.ticker)
+            quote = equity_quotes[eq.ticker]
+            price = quote["price"]
+            equities.append(
+                {
+                    "symbol": eq.ticker,
+                    "name": eq.name,
+                    "role": eq.role,
+                    "stage": eq.stage,
+                    **quote,
+                    "chain_id": chain.id,
+                    "chain_name": chain.name,
+                    "linked_future": chain.upstream_futures[0]
+                    if eq.stage == "upstream" and chain.upstream_futures
+                    else downstream_future,
+                    "linked_futures": chain_futures,
+                    "midcap_elastic_candidate": 5.0 <= price <= 80.0
+                    if quote["status"] != "unavailable" and price is not None
+                    else None,
+                }
+            )
+        quotes = [previews.get(code, unavailable) for code in chain_futures]
+        items.append(
+            {
+                "chain_id": chain.id,
+                "chain_name": chain.name,
+                "industry_category": chain.industry_category,
+                "transmission_note": chain.transmission_note,
+                "upstream_futures": list(chain.upstream_futures),
+                "downstream_futures": list(chain.downstream_futures),
+                "linked_futures": chain_futures,
+                "midcap_price_band_cny": [5.0, 80.0],
+                "source": "Prism 跨市场产业链图谱",
+                "margins": margins,
+                "equities": equities,
+                "lead_lag": _supply_lead_lag(quotes, equities),
+            }
+        )
+    return items
+
+
+async def _read_supply_chain_bridge(chain_id: str | None, symbol: str | None) -> dict:
+    from . import futures_workspace
+
+    chains = [chain for chain in SUPPLY_CHAINS.values() if chain_id is None or chain.id == chain_id]
+    if symbol is not None:
+        if re.fullmatch(r"[0-9]{6}", symbol):
+            chains = [chain for chain in chains if any(eq.ticker == symbol for eq in chain.equities)]
+        else:
+            chains = [
+                chain for chain in chains if symbol in (*chain.upstream_futures, *chain.downstream_futures)
+            ]
+            if product := futures_ontology.get(symbol):
+                chains.sort(key=lambda chain: chain.id != product.chain_id)
+    if not chains:
+        return {"status": "not_found", "chains": []}
+
+    symbols = list(dict.fromkeys(eq.ticker for chain in chains for eq in chain.equities))
+    manager = get_manager()
+    overview, live = await asyncio.gather(
+        manager.run_blocking("market", futures_workspace.cached_universe_with_basis),
+        _supply_live_quotes(symbols),
+    )
+    summaries = await manager.run_blocking("market", _supply_chain_summaries, chains, symbols, overview, live)
+    return {"status": "available", "chains": summaries}
+
+
+def _cacheable_bridge(result: dict) -> bool:
+    return result["status"] == "not_found" or any(
+        chain["lead_lag"]["futures_quote_count"]
+        or any(equity["price"] is not None for equity in chain["equities"])
+        or any(margin["status"] in {"collected", "stale"} for margin in chain["margins"])
+        for chain in result["chains"]
+    )
+
+
+async def fetch_supply_chain_bridge(chain_id: str | None = None, symbol: str | None = None) -> dict:
+    from . import futures_workspace, market_thermometer
+
+    now = datetime.now(MARKET_TZ)
+    intraday = in_market_hours(now)
+    fresh_ttl, swr_ttl = (_SUPPLY_CHAIN_CACHE_SECONDS, 110.0) if intraday else (300.0, 1800.0)
+    if not _SUPPLY_CHAIN_CACHE_SECONDS:
+        return await _read_supply_chain_bridge(chain_id, symbol)
+    key = (
+        chain_id,
+        symbol,
+        now.date(),
+        id(SUPPLY_CHAINS),
+        id(_read_supply_chain_bridge),
+        id(_supply_live_quotes),
+        id(market_thermometer.fetch_autopilot_quotes),
+        id(futures_workspace.universe),
+        id(futures.series_history),
+        id(get_chain),
+    )
+    return await _SUPPLY_CHAIN_SWR.get_or_fetch(
+        key,
+        fresh_ttl=fresh_ttl,
+        swr_ttl=swr_ttl,
+        loader=partial(_read_supply_chain_bridge, chain_id, symbol),
+        mark_cached=False,
+        can_cache=_cacheable_bridge,
+    )

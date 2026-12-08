@@ -11,6 +11,7 @@ import pytest
 from server import (
     event_radar,
     futures,
+    futures_equity_bridge,
     futures_inventory,
     internal_tokens,
     market_breadth,
@@ -20,7 +21,7 @@ from server import (
     warehouse_receipts,
 )
 from server.database import get_db
-from server.market import tencent_provider
+from server.market import chain, factory, swr_cache, tencent_provider
 from server.market.clock import MARKET_TZ
 from server.market.models import KLine
 
@@ -78,9 +79,10 @@ async def test_etf_iopv_is_populated_only_from_its_quote_field(client, headers, 
 
     monkeypatch.setattr(market_thermometer, "_fetch_public", lambda *args, **kwargs: raw)
     monkeypatch.setattr(tencent_provider.TencentProvider, "get_kline", no_bars)
+    monkeypatch.setattr(factory, "MARKET_PROVIDERS", ["tencent"])
+    monkeypatch.setattr(factory, "_chain", None)
     monkeypatch.setattr(market_thermometer, "_linked_futures", lambda: {})
     monkeypatch.setattr(market_thermometer, "_cached_etf_flows", lambda: {})
-    monkeypatch.setattr(market_thermometer, "_CACHE", {})
     symbols = [alias[2:] if alias != "sh000001" else alias for alias in quotes]
     by_symbol = await _call(client, headers, "ashare_quotes", symbols=symbols)
     for symbol in symbols:
@@ -124,6 +126,7 @@ async def test_intraday_pace_and_divergence(client, headers, monkeypatch, hour, 
     async def bars(*args, **kwargs):
         return [
             KLine(
+                adjustment="none",
                 timestamp=int((when - timedelta(days=offset)).timestamp()),
                 open=10,
                 high=10,
@@ -173,6 +176,84 @@ async def test_intraday_pace_and_divergence(client, headers, monkeypatch, hour, 
     assert observation["vol_ratio_5d"] == pace
     assert breadth["total_turnover_cny"] == 600_000_000
     assert breadth["advancers"] == 2 and breadth["decliners"] == 0
+
+
+async def test_repeat_thirty_symbol_observations_reuse_kline_cache(monkeypatch):
+    when = datetime(2026, 10, 19, 10, tzinfo=MARKET_TZ)
+    symbols = [f"{600000 + offset}" for offset in range(30)]
+    calls = []
+    price, volume = 10, 10
+
+    async def quotes(codes):
+        return {
+            code: {
+                "price": price,
+                "change_pct": (price / 10 - 1) * 100,
+                "volume": volume,
+                "status": "available",
+                "data_as_of": when.isoformat(),
+                "data_timestamp": when.timestamp(),
+            }
+            for code in codes
+        }
+
+    async def bars(_self, symbol, *, period, limit, adjustment):
+        calls.append((symbol, period, limit, adjustment))
+        return [
+            KLine(
+                adjustment=adjustment,
+                timestamp=int((when - timedelta(days=offset)).timestamp()),
+                open=10,
+                high=10,
+                low=10,
+                close=10,
+                volume=100,
+            )
+            for offset in range(limit - 1, -1, -1)
+        ]
+
+    monkeypatch.setattr(factory, "MARKET_PROVIDERS", ["tencent"])
+    monkeypatch.setattr(factory, "_chain", None)
+    monkeypatch.setattr(chain, "market_now", lambda: when)
+    monkeypatch.setattr(tencent_provider.TencentProvider, "get_kline", bars)
+    monkeypatch.setattr(market_thermometer, "fetch_autopilot_quotes", quotes)
+
+    cold = await market_thermometer.fetch_symbol_observations(symbols)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("settled observations must be read from the prior-day RAM cache")
+
+    monkeypatch.setattr(chain.SeriesStore, "read_bars", unexpected_read)
+    warm = await market_thermometer.fetch_symbol_observations(symbols)
+
+    assert cold == warm and all(row["ma20"] == 10 for row in warm)
+    price, volume = 11, 25
+    updated = await market_thermometer.fetch_symbol_observations(symbols)
+    assert all(row["ma20_dist_pct"] == 10 and row["intraday_vol_pace_ratio"] == 2 for row in updated)
+    assert all(row["volume_price_divergence"] == "volume_price_confirm_up" for row in updated)
+    assert calls == [(symbol, "1d", 22, "none") for symbol in symbols]
+
+
+async def test_live_quotes_fetch_only_missing_codes_and_expire(monkeypatch):
+    stamp = 100.0
+    calls = []
+
+    def quotes(symbols):
+        calls.append(tuple(symbols))
+        return {code: {"status": "available", "price": 10} for code in symbols}
+
+    monkeypatch.setattr(market_thermometer, "_fetch_quotes", quotes)
+    monkeypatch.setattr(market_thermometer, "in_market_hours", lambda _: True)
+    monkeypatch.setattr(market_thermometer, "time", SimpleNamespace(monotonic=lambda: stamp))
+    first = await market_thermometer.fetch_autopilot_quotes(["600000"])
+    first["600000"]["price"] = 99
+    stamp += 2.0
+    warm = await market_thermometer.fetch_autopilot_quotes(["600000", "600001"])
+    assert warm["600000"]["price"] == 10
+    assert calls == [("600000",), ("600001",)]
+    stamp += 2.0
+    await market_thermometer.fetch_autopilot_quotes(["600000", "600001"])
+    assert calls[-1] == ("600000",)
 
 
 def _report(period, deducted, **fields):
@@ -366,22 +447,39 @@ async def test_supply_chain_bridge_coalesces_and_expires_results(headers, monkey
         calls.append((chain_id, symbol))
         entered.set()
         await release.wait()
-        return {"status": "available", "chains": []}
+        return {"status": "available", "chains": [{"lead_lag": {"futures_quote_count": 1}}]}
 
-    monkeypatch.setattr(mcp_provider, "_read_supply_chain_bridge", read)
-    monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    first = asyncio.create_task(mcp_provider.supply_chain_bridge(symbol="LC"))
+    monkeypatch.setattr(futures_equity_bridge, "_read_supply_chain_bridge", read)
+    monkeypatch.setattr(futures_equity_bridge, "in_market_hours", lambda _: True)
+    monkeypatch.setattr(swr_cache, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    bridge = futures_equity_bridge.fetch_supply_chain_bridge
+    first = asyncio.create_task(bridge(symbol="LC"))
     await entered.wait()
-    second = asyncio.create_task(mcp_provider.supply_chain_bridge(symbol="LC"))
+    second = asyncio.create_task(bridge(symbol="LC"))
     release.set()
     assert await first == await second
     clock.now += 29.99
-    await mcp_provider.supply_chain_bridge(symbol="LC")
-    await mcp_provider.supply_chain_bridge(chain_id="new_energy", symbol="LC")
+    await bridge(symbol="LC")
+    await bridge(chain_id="new_energy", symbol="LC")
     assert calls == [(None, "LC"), ("new_energy", "LC")]
 
-    clock.now = 130.0
-    await mcp_provider.supply_chain_bridge(symbol="LC")
+    clock.now = 210.01
+    await bridge(symbol="LC")
     mcp_provider.reset_tool_telemetry_for_tests()
-    await mcp_provider.supply_chain_bridge(symbol="LC")
+    await bridge(symbol="LC")
     assert calls[2:] == [(None, "LC"), (None, "LC")]
+
+
+async def test_supply_chain_with_only_unavailable_quotes_retries(headers, monkeypatch):
+    missing = {"lead_lag": {"futures_quote_count": 0}, "equities": [{"price": None}], "margins": []}
+    recovered = {**missing, "equities": [{"price": 10}]}
+    snapshots = iter([missing, recovered])
+
+    async def read(chain_id, symbol):
+        return {"status": "available", "chains": [next(snapshots)]}
+
+    monkeypatch.setattr(futures_equity_bridge, "_read_supply_chain_bridge", read)
+    bridge = futures_equity_bridge.fetch_supply_chain_bridge
+    assert (await bridge(symbol="LC"))["chains"] == [missing]
+    assert (await bridge(symbol="LC"))["chains"] == [recovered]
+    assert (await bridge(symbol="LC"))["chains"] == [recovered]

@@ -20,6 +20,7 @@ import httpx
 from . import market_thermometer, public_network
 from .market.clock import MARKET_TZ
 from .market.sensor_args import EtfShareFlowArgs
+from .market.swr_cache import AsyncSWRCache
 from .market.tencent_provider import _SINA_KLINE_URL
 from .source_urls import public_source_url, redact_source_text
 
@@ -67,27 +68,18 @@ _MONEY_FUNDS = {
     "159003",
     "159005",
 }
-_TTL = 180
-_NEGATIVE_TTL = 30
+_PREVIEW_TTL = 900
 _CACHE_LIMIT = 96
 _RESULT_CHAR_LIMIT = 115_000
+_SOURCE_BATCH_SECONDS = 4.0
+_HISTORY_HEAD_START_SECONDS = 0.05
 _CACHE: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 _CACHE_LOCK = Lock()
+_RESULT_CACHE = AsyncSWRCache()
+_PUBLIC_ASYNC_CLIENT = public_network.async_client
 
 
-def _cached(key: tuple):
-    with _CACHE_LOCK:
-        entry = _CACHE.get(key)
-        if entry is None:
-            return None
-        if time.monotonic() >= entry[0]:
-            del _CACHE[key]
-            return None
-        _CACHE.move_to_end(key)
-        return deepcopy(entry[1])
-
-
-def _cache(key: tuple, value, ttl=_TTL):
+def _cache(key: tuple, value, ttl=_PREVIEW_TTL):
     with _CACHE_LOCK:
         _CACHE[key] = (time.monotonic() + ttl, deepcopy(value))
         _CACHE.move_to_end(key)
@@ -307,7 +299,7 @@ async def _sse_shares(client, slots, days, symbols):
         return result
 
     result = {symbol: {} for symbol in symbols}
-    responses = await _gather_bounded((daily(day) for day in days), 12, {})
+    responses = await _gather_bounded((daily(day) for day in days), _SOURCE_BATCH_SECONDS, {})
     for day, rows in zip(days, responses, strict=True):
         for symbol, row in rows.items():
             result[symbol][day] = row
@@ -504,10 +496,30 @@ async def fetch_etf_share_flows(
     anchor = min(date.fromisoformat(end_date), today) if end_date else today
     end = anchor.isoformat()
     start = start_date or _earlier(anchor, limit * 2 + 40).isoformat()
-    cache_key = ("result", tuple(codes), start_date, end_date, end, limit)
-    if (cached := _cached(cache_key)) is not None:
-        return {**cached, "cached": True}
+    sources = (
+        public_network.async_client,
+        httpx.AsyncClient,
+        market_thermometer.fetch_autopilot_quotes,
+        market_thermometer.classify_ashare_instrument,
+        _nav_history,
+        _price_history,
+        _sse_shares,
+        _szse_shares,
+    )
+    return await _RESULT_CACHE.get_or_fetch(
+        (tuple(codes), start_date, start, end, today, limit, sources),
+        fresh_ttl=900.0,
+        swr_ttl=7200.0,
+        loader=lambda: _collect_etf_share_flows(codes, names, start_date, start, end, anchor, today, limit),
+        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
+        can_cache=lambda result: all(
+            reason in {"not_etf_instrument", "unit_nav_unavailable_for_money_etf"}
+            for reason in result["unavailable_reasons"].values()
+        ),
+    )
 
+
+async def _collect_etf_share_flows(codes, names, start_date, start, end, anchor, today, limit):
     reasons = {}
     etfs = []
     for code in codes:
@@ -528,40 +540,73 @@ async def fetch_etf_share_flows(
         else:
             share_depth = price_depth = min(290, max(25, (anchor - start_day).days + 10, limit + 15))
         history_start = _earlier(start_day, 40).isoformat()
-        slots = asyncio.Semaphore(12)
-        async with public_network.async_client(
-            timeout=2.5, headers={"User-Agent": _USER_AGENT}, limits=httpx.Limits(max_connections=12)
-        ) as client:
+        candidate_days = [
+            day.isoformat()
+            for offset in range(min(anchor.toordinal(), share_depth * 2 + 12))
+            if (day := _earlier(anchor, offset)).weekday() < 5
+        ][:share_depth]
+        # A stalled endpoint must leave connections available for the other feeds.
+        nav_slots = asyncio.Semaphore(6)
+        price_slots = asyncio.Semaphore(6)
+        sse_slots = asyncio.Semaphore(8)
+        szse_slots = asyncio.Semaphore(4)
+        async with (
+            public_network.async_client(
+                timeout=2.5,
+                headers={"User-Agent": _USER_AGENT},
+            ) as client,
+            asyncio.TaskGroup() as readers,
+        ):
+            nav_reads = readers.create_task(
+                _gather_bounded(
+                    (_nav_history(client, nav_slots, code, history_start, end, share_depth) for code in etfs),
+                    _SOURCE_BATCH_SECONDS,
+                    {},
+                )
+            )
+            price_reads = readers.create_task(
+                _gather_bounded(
+                    (
+                        _price_history(client, price_slots, code, history_start, end, price_depth)
+                        for code in etfs
+                    ),
+                    _SOURCE_BATCH_SECONDS,
+                    {},
+                )
+            )
+
+            async def exchange_shares():
+                # Quickly resolved histories can avoid requests on holidays or before listing.
+                _, pending = await asyncio.wait((nav_reads, price_reads), timeout=_HISTORY_HEAD_START_SECONDS)
+                share_days = dict.fromkeys(etfs, candidate_days)
+                if not pending:
+                    for code, nav, prices in zip(etfs, nav_reads.result(), price_reads.result(), strict=True):
+                        days = set(prices)
+                        days.update(day for day in nav if date.fromisoformat(day).weekday() < 5)
+                        share_days[code] = sorted(days, reverse=True)[:share_depth]
+                sse_codes = {code for code in etfs if code.startswith("5")}
+                szse_codes = [code for code in etfs if code.startswith("15")]
+                sse_days = sorted({day for code in sse_codes for day in share_days[code]}, reverse=True)
+                async with asyncio.TaskGroup() as exchanges:
+                    sse = exchanges.create_task(
+                        _sse_shares(client, sse_slots, sse_days[:share_depth], sse_codes)
+                    )
+                    szse = exchanges.create_task(
+                        _gather_bounded(
+                            (_szse_shares(client, szse_slots, code, share_days[code]) for code in szse_codes),
+                            _SOURCE_BATCH_SECONDS,
+                            {},
+                        )
+                    )
+                return {**sse.result(), **dict(zip(szse_codes, szse.result(), strict=True))}
+
             quote_tasks = [market_thermometer.fetch_autopilot_quotes(etfs)] if anchor == today else []
-            navs, price_series, quotes_by_batch = await asyncio.gather(
-                _gather_bounded(
-                    (_nav_history(client, slots, code, history_start, end, share_depth) for code in etfs),
-                    9,
-                    {},
-                ),
-                _gather_bounded(
-                    (_price_history(client, slots, code, history_start, end, price_depth) for code in etfs),
-                    9,
-                    {},
-                ),
-                _gather_bounded(quote_tasks, 5, {}),
+            quote_reads = readers.create_task(_gather_bounded(quote_tasks, _SOURCE_BATCH_SECONDS, {}))
+            share_reads = readers.create_task(exchange_shares())
+            navs, price_series, quotes_by_batch, shares = await asyncio.gather(
+                nav_reads, price_reads, quote_reads, share_reads
             )
             quotes = quotes_by_batch[0] if quotes_by_batch else {}
-            share_days = {}
-            for code, nav, prices in zip(etfs, navs, price_series, strict=True):
-                days = set(prices)
-                days.update(day for day in nav if date.fromisoformat(day).weekday() < 5)
-                share_days[code] = sorted(days, reverse=True)[:share_depth]
-            sse_codes = {code for code in etfs if code.startswith("5")}
-            szse_codes = [code for code in etfs if code.startswith("15")]
-            sse_days = sorted({day for code in sse_codes for day in share_days[code]}, reverse=True)
-            sh, sz = await asyncio.gather(
-                _sse_shares(client, slots, sse_days[:share_depth], sse_codes),
-                _gather_bounded(
-                    (_szse_shares(client, slots, code, share_days[code]) for code in szse_codes), 12, {}
-                ),
-            )
-            shares = {**sh, **dict(zip(szse_codes, sz, strict=True))}
         for code, nav, prices in zip(etfs, navs, price_series, strict=True):
             rows, reason = _flow_rows(
                 code,
@@ -603,5 +648,4 @@ async def fetch_etf_share_flows(
     result["items"] = _public_rows(series, limit, budget)
     if len(result["items"]) < min(limit, sum(map(len, series))):
         result["truncated"] = True
-    _cache(cache_key, result, _TTL if series else _NEGATIVE_TTL)
     return result

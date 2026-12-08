@@ -127,6 +127,74 @@ async def test_exact_flow_bullish_signal_and_global_limit(provider):
     assert record["cached"] is True and len(calls) == existing_calls
 
 
+async def test_share_reads_start_while_nav_prices_and_quotes_are_pending(provider, monkeypatch):
+    _, _, _, _, calls = provider
+    started = set()
+    both_exchanges_started = asyncio.Event()
+
+    def wait_for_exchange(read_history):
+        async def read(*args, **kwargs):
+            await both_exchanges_started.wait()
+            return await read_history(*args, **kwargs)
+
+        return read
+
+    def track_exchange(name, read_shares):
+        async def read(*args, **kwargs):
+            started.add(name)
+            if len(started) == 2:
+                both_exchanges_started.set()
+            return await read_shares(*args, **kwargs)
+
+        return read
+
+    for name in ("_nav_history", "_price_history"):
+        monkeypatch.setattr(etf_flows, name, wait_for_exchange(getattr(etf_flows, name)))
+    for name in ("_sse_shares", "_szse_shares"):
+        monkeypatch.setattr(etf_flows, name, track_exchange(name, getattr(etf_flows, name)))
+    monkeypatch.setattr(
+        market_thermometer,
+        "fetch_autopilot_quotes",
+        wait_for_exchange(market_thermometer.fetch_autopilot_quotes),
+    )
+
+    async with asyncio.timeout(1.0):
+        result = await etf_flows.fetch_etf_share_flows(["510300", "159985"], limit=2)
+
+    assert result["status"] == "available"
+    assert {item["symbol"] for item in result["items"]} == {"510300", "159985"}
+    assert [req.url.params["STAT_DATE"] for req in calls if req.url.host == "query.sse.com.cn"] == [
+        "2026-02-12",
+        *DAYS[::-1],
+    ]
+
+
+async def test_panorama_reserves_exchange_connections_during_history_stalls(provider, monkeypatch):
+    both_exchanges_started = asyncio.Event()
+    exchanges = set()
+
+    async def respond(request):
+        host = request.url.host
+        if host in {"api.fund.eastmoney.com", "push2his.eastmoney.com"}:
+            await both_exchanges_started.wait()
+        elif host in {"query.sse.com.cn", "fund.szse.cn"}:
+            exchanges.add(host)
+            if len(exchanges) == 2:
+                both_exchanges_started.set()
+        return httpx.Response(503)
+
+    monkeypatch.setattr(
+        public_network,
+        "async_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), trust_env=False, **kwargs),
+    )
+    async with asyncio.timeout(1.0):
+        result = await etf_flows.fetch_etf_share_flows(limit=8)
+
+    assert both_exchanges_started.is_set()
+    assert result["status"] == "unavailable"
+
+
 @pytest.mark.parametrize("provider", ["2025-10-20"], indirect=True)
 async def test_panorama_bounds_share_requests_and_keeps_price_lookback(provider):
     share_values, _, _, _, calls = provider
@@ -250,21 +318,21 @@ async def test_thermometer_only_reads_live_etf_previews_from_cache(monkeypatch, 
     def unavailable(*args, **kwargs):
         raise AssertionError("thermometer must not call the share flow feed")
 
+    async def thermometer():
+        return {"status": "available"}
+
+    async def curated():
+        return [{"symbol": "510300", "status": "available", "zero_stamp_duty": True}]
+
     await etf_flows.fetch_etf_share_flows(["510300"], limit=1)
     monkeypatch.setattr(etf_flows, "fetch_etf_share_flows", unavailable)
-    monkeypatch.setattr(
-        market_thermometer,
-        "_CACHE",
-        {
-            "thermometer": (market_thermometer.time.monotonic(), {"status": "available"}),
-            "etf": (market_thermometer.time.monotonic(), [{"symbol": "510300", "zero_stamp_duty": True}]),
-        },
-    )
-    thermometer = await market_thermometer.fetch_market_thermometer()
-    curated = await market_thermometer.fetch_curated_etf_pool()
-    assert thermometer["smart_money_divergences"][0]["symbol"] == "510300"
-    assert curated[0]["share_flow"]["nav_per_share"] == 2.34567
-    assert curated[0]["zero_stamp_duty"] is True
+    monkeypatch.setattr(market_thermometer, "_load_market_thermometer", thermometer)
+    monkeypatch.setattr(market_thermometer, "_load_curated_etf_pool", curated)
+    summary = await market_thermometer.fetch_market_thermometer()
+    pool = await market_thermometer.fetch_curated_etf_pool()
+    assert summary["smart_money_divergences"][0]["symbol"] == "510300"
+    assert pool[0]["share_flow"]["nav_per_share"] == 2.34567
+    assert pool[0]["zero_stamp_duty"] is True
     etf_flows._CACHE.clear()
     assert (await market_thermometer.fetch_market_thermometer())["smart_money_divergences"] == []
     assert "share_flow" not in (await market_thermometer.fetch_curated_etf_pool())[0]
