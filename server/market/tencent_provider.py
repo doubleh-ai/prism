@@ -18,7 +18,7 @@ from collections import OrderedDict
 from datetime import date, datetime
 
 from .. import public_network
-from ..work_lifecycle import get_manager
+from ..work_lifecycle import LifecycleError, get_manager
 from .clock import MARKET_TZ, market_timestamp
 from .models import Fundamentals, KLine, KLineProvenance, PriceAdjustment, Quote, SearchHit
 from .provider import ProviderNotFound, ProviderUnavailable
@@ -28,6 +28,14 @@ log = logging.getLogger("stock-app")
 
 _STDLIB_URLOPEN = urllib.request.urlopen
 _TENCENT_URL = "https://qt.gtimg.cn/q="
+_TENCENT_SEARCH_URL = "https://smartbox.gtimg.cn/s3/?v=2&t=all&c=1&q="
+_TENCENT_SEARCH_TIMEOUT = 2.5
+_TENCENT_SEARCH_MAX_BYTES = 64 * 1024
+_TENCENT_SEARCH_HINT = re.compile(
+    r'^[ \t]*(?:var[ \t]+)?v_hint[ \t]*=[ \t]*"((?:[^"\\\r\n]|\\.)*)"[ \t]*(?:;[ \t]*)?\r?$',
+    re.MULTILINE,
+)
+_TENCENT_SEARCH_KINDS = {"GP-A", "ETF", "LOF", "KJ-LOF", "FJ", "ZS"}
 _SINA_INDICATORS_URL = "https://hq.sinajs.cn/list="
 _SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"([^"\r\n]*)"')
 _EASTMONEY_FINANCIALS_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
@@ -138,6 +146,49 @@ def _decode_gbk(raw: bytes) -> str:
         return raw.decode("gbk")
     except Exception:
         return raw.decode("utf-8", errors="replace")
+
+
+def _fetch_tencent_search(query: str, market: str | None, limit: int) -> list[SearchHit]:
+    url = _TENCENT_SEARCH_URL + urllib.parse.quote(query, safe="")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    raw = _fetch_public(req, _TENCENT_SEARCH_TIMEOUT, _TENCENT_SEARCH_MAX_BYTES)
+    try:
+        body = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        body = _decode_gbk(raw)
+    hint = _TENCENT_SEARCH_HINT.search(body)
+    if not hint:
+        return []
+
+    hits: dict[str, tuple[bool, SearchHit]] = {}
+    for row in hint[1].split("^"):
+        fields = row.split("~")
+        if len(fields) != 5:
+            continue
+        exchange, code, raw_name, _, kind = fields
+        if (
+            exchange not in {"sh", "sz", "bj"}
+            or (market is not None and exchange != market)
+            or not re.fullmatch(r"[0-9]{6}", code)
+            or kind not in _TENCENT_SEARCH_KINDS
+        ):
+            continue
+        try:
+            # Decode the name as a JSON string only, including Unicode escapes.
+            name = json.loads(f'"{raw_name}"').strip()
+        except json.JSONDecodeError:
+            continue
+        if not 1 <= len(name) <= 128 or re.search(r"[\ud800-\udfff]", name):
+            continue
+        is_index = kind == "ZS"
+        # An index and a stock can share a six-digit code (e.g. 000001).
+        if code not in hits or (hits[code][0] and not is_index):
+            hits[code] = is_index, SearchHit(ticker=code, name=name, market=exchange.upper())
+
+    exact = hits.pop(query, None)
+    ranked = [exact[1]] if exact is not None else []
+    ranked.extend(hit for _, hit in hits.values())
+    return ranked[:limit]
 
 
 def _fetch_tencent_quotes(codes: list[str], timeout: float = 8) -> dict:
@@ -782,7 +833,28 @@ class TencentProvider:
         )
 
     async def search(self, query: str, limit: int = 10) -> list[SearchHit]:
-        return []  # fall through to akshare for search
+        q = query.strip()
+        if not q or limit < 1:
+            return []
+        # Smartbox expects the numeric code without an exchange prefix/suffix.
+        code = re.fullmatch(r"(sh|sz|bj)?([0-9]{6})(?:\.(sh|sz|bj))?", q, re.I)
+        market = None
+        if code:
+            prefix, q, suffix = code.groups()
+            market = (prefix or suffix or "").lower() or None
+        try:
+            hits = await asyncio.wait_for(
+                get_manager().run_blocking("market", _fetch_tencent_search, q, market, limit),
+                timeout=_TENCENT_SEARCH_TIMEOUT,
+            )
+        except LifecycleError:
+            raise
+        except Exception as exc:
+            log.debug("Tencent search request failed: %s", type(exc).__name__)
+            return []
+        if not hits:
+            log.debug("Tencent search returned no supported results")
+        return hits
 
     async def health(self) -> bool:
         return True

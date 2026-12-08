@@ -1,9 +1,11 @@
 """ProviderChain — failover order, dead-provider skip, stale fallback."""
 
 import asyncio
+from unittest.mock import AsyncMock
 
 import pytest
 
+from server.market import chain as chain_module
 from server.market.cache import MarketCache
 from server.market.chain import ProviderChain
 from server.market.models import Fundamentals, KLine, Quote
@@ -137,6 +139,48 @@ async def test_batch_quotes_keep_fresh_hits_and_single_quote_fallbacks():
     assert quotes["600003"]["source"] == "single" and not quotes["600003"]["stale"]
     assert quotes["600004"]["price"] == 10 and quotes["600004"]["stale"]
     assert quotes["600005"] == {"error": "unavailable"}
+
+
+@pytest.mark.parametrize("batch_failed", [False, True])
+async def test_batch_quotes_bound_single_quote_wait_after_batch_attempt(monkeypatch, batch_failed):
+    batch_quote = Quote(ticker="600002", price=2, timestamp=1, source="batch")
+
+    class Batch(FakeProvider):
+        async def get_quotes_batch(self, tickers):
+            if batch_failed:
+                raise ProviderUnavailable("batch failure")
+            return {batch_quote.ticker: batch_quote}
+
+    slow_quote_started = asyncio.Event()
+
+    async def single_quote(ticker):
+        if ticker == "600001":
+            slow_quote_started.set()
+            await asyncio.Future()
+        return batch_quote, False
+
+    monkeypatch.setattr(chain_module, "_QUOTE_BATCH_FALLBACK_TIMEOUT", 0.02)
+    chain = ProviderChain([Batch("batch")], cache=MarketCache())
+    fetch_one = AsyncMock(side_effect=single_quote)
+    monkeypatch.setattr(chain, "get_quote", fetch_one)
+
+    results = await asyncio.wait_for(chain.get_quotes_batch(["600001", "600002"]), timeout=1)
+
+    assert slow_quote_started.is_set()
+    assert results["600001"] == {"error": "unavailable"}
+    assert results["600002"] == batch_quote.model_dump()
+    assert fetch_one.await_count == (2 if batch_failed else 1)
+
+
+async def test_batch_quotes_without_batch_provider_keep_single_quote_behavior(monkeypatch):
+    monkeypatch.setattr(chain_module, "_QUOTE_BATCH_FALLBACK_TIMEOUT", 0)
+    provider = FakeProvider("single")
+    chain = ProviderChain([provider], cache=MarketCache())
+
+    results = await chain.get_quotes_batch(["600001"])
+
+    assert results["600001"]["source"] == "single"
+    assert provider.calls == 1
 
 
 async def test_batch_fundamentals_mix_fresh_cache_provider_and_single_fallback():

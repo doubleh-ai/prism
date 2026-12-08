@@ -319,16 +319,44 @@ async def test_dce_sina_curve_uses_one_date_and_one_price_kind(
 async def test_uncovered_dce_contracts_use_sina_directly(monkeypatch):
     def serve(request):
         assert request.url.host == "hq.sinajs.cn"
+        assert "nf_BZ2611,nf_BZ2612,nf_BZ2701" in str(request.url)
+        body = "\n".join(
+            [sina_quote("BZ2612", DAY, 7200, 7220, 5, 20), sina_quote("BZ2701", DAY, 7300, 7300, 10, 40)]
+        )
+        return httpx.Response(200, text=body)
+
+    mock_network(monkeypatch, serve)
+    (item,) = (await term.snapshot(["BZ"]))["items"]
+    assert item["status"] == "available" and item["quote_unit"] == "元/吨"
+    assert item["dominant_open_interest_tonnage"] == 1200
+    assert item["warehouse_receipts"]["status"] == "unavailable"
+
+
+async def test_covered_dce_egg_contracts_preserve_quote_unit_and_lot_receipts(monkeypatch):
+    def serve(request):
+        assert request.url.host == "hq.sinajs.cn"
         assert "nf_JD2611,nf_JD2612,nf_JD2701" in str(request.url)
         body = "\n".join(
             [sina_quote("JD2612", DAY, 3200, 3220, 5, 20), sina_quote("JD2701", DAY, 3300, 3300, 10, 40)]
         )
         return httpx.Response(200, text=body)
 
+    async def receipts(client, requested_symbol, day, deadline):
+        assert requested_symbol == "JD"
+        return {
+            "status": "collected",
+            "data_as_of": day.isoformat(),
+            "quantity": 4,
+            "unit": "手",
+            "source_name": "99期货",
+        }
+
     mock_network(monkeypatch, serve)
+    monkeypatch.setattr(inventory, "read_inventory", receipts)
     (item,) = (await term.snapshot(["JD"]))["items"]
     assert item["status"] == "available" and item["quote_unit"] == "元/500千克"
     assert item["dominant_open_interest_tonnage"] == 200
+    assert item["receipt_to_dominant_oi_ratio"] == 0.1
 
 
 async def test_sina_czce_contract_request_uses_four_digits(monkeypatch):

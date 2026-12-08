@@ -24,6 +24,7 @@ import re
 import time
 import zipfile
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from xml.etree import ElementTree
 from zoneinfo import ZoneInfo
 
@@ -141,26 +142,7 @@ UNCOVERED_REASONS = {
     "TS": "中国金融期货交易所国债期货不设交易所仓单库存",
     "AP": "郑州商品交易所现行仓单日报表只披露苹果预报仓单，未披露实际仓单，无官方仓单库存数据源",
     **dict.fromkeys(
-        (
-            "J",
-            "CS",
-            "LH",
-            "JD",
-            "RR",
-            "L",
-            "PP",
-            "V",
-            "EG",
-            "EB",
-            "BZ",
-            "PG",
-            "A",
-            "B",
-            "Y",
-            "LG",
-            "FB",
-            "BB",
-        ),
+        ("BZ", "LG", "BB"),
         "该品种尚未接入可核验的大商所仓单数据",
     ),
     **dict.fromkeys(
@@ -199,6 +181,7 @@ _CACHE_PARTIAL_TTL = 30
 _STATIC_TTL = 3600
 _STREAM_LIMIT = 2 * 1024 * 1024
 _LOOKBACK_DAYS = 8
+_DCE_LOOKBACK_DAYS = max(_LOOKBACK_DAYS, 30)
 _SOURCE_SYMBOLS = {symbol: exchange for symbol, exchange in COVERED.items()}
 _CACHE: dict[tuple[str, str], tuple[float, int, dict]] = {}
 _SLOTS = asyncio.Semaphore(2)
@@ -725,7 +708,7 @@ async def latest_exchange_tables(symbols, today):
         requested = [symbol for symbol in dict.fromkeys(symbols) if symbol in dce_alt.PRODUCTS]
         if not requested:
             return {}
-        earliest = today - timedelta(days=_LOOKBACK_DAYS - 1)
+        earliest = today - timedelta(days=_DCE_LOOKBACK_DAYS)
         try:
             async with public_network.async_client(timeout=8) as client:
                 deadline = asyncio.get_running_loop().time() + 6
@@ -829,9 +812,15 @@ async def snapshot(symbol: str, observed: str | None = None) -> dict:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 15
     today = _today()
-    candidates = (
-        [day] if day is not None else [today - timedelta(days=offset) for offset in range(_LOOKBACK_DAYS)]
-    )
+    reader = read_inventory
+    if day is not None:
+        candidates = [day]
+    elif source == "99QH":
+        # One dated series request covers the lookback, including cancelled warrants.
+        candidates = [today]
+        reader = partial(dce_alt.read_inventory, earliest=today - timedelta(days=_DCE_LOOKBACK_DAYS))
+    else:
+        candidates = [today - timedelta(days=offset) for offset in range(_LOOKBACK_DAYS)]
     attempts: list[dict] = []
     observation = None
     try:
@@ -840,7 +829,7 @@ async def snapshot(symbol: str, observed: str | None = None) -> dict:
                 for candidate in candidates:
                     if loop.time() >= deadline:
                         break
-                    result = await read_inventory(client, symbol, candidate, min(deadline, loop.time() + 6))
+                    result = await reader(client, symbol, candidate, min(deadline, loop.time() + 6))
                     attempts.append(
                         {
                             "source": _SOURCE_NAMES[source],
@@ -912,6 +901,8 @@ async def snapshot(symbol: str, observed: str | None = None) -> dict:
         "cache_ttl_seconds": _CACHE_TTL,
         "cached": False,
     }
+    if "date_provenance" in observation:
+        value["date_provenance"] = observation["date_provenance"]
     _remember(key, _CACHE_TTL, value)
     return value
 

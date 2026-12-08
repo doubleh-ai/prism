@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "v0.30.7"
+APP_VERSION = "v0.30.8"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CHANGELOG_PATH = ROOT_DIR / "CHANGELOG.md"
 DEPLOY_REVISION_PATH = ROOT_DIR / ".deploy-revision"

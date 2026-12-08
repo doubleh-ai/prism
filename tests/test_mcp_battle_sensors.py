@@ -393,6 +393,117 @@ def test_radar_uses_specific_theme_evidence_and_affirmative_actions(
         assert tags["related_assets"] == []
 
 
+@pytest.mark.parametrize(
+    ("title", "details", "tier", "has_hard_numbers"),
+    [
+        ("中央政治局会议研究2027年经济工作", {}, "top_leadership", False),
+        ("国常会部署五千亿元专项债额度", {}, "top_leadership", True),
+        ("国常会部署五千亿政策资金规模", {}, "top_leadership", True),
+        (
+            "财政部和国家发改委联合印发通知",
+            {"body": "安排3,000亿元超长期特别国债支持设备更新。"},
+            "ministry_official",
+            True,
+        ),
+        ("央行宣布降准0.5个百分点", {}, "ministry_official", True),
+        ("央行宣布降准５０个基点", {}, "ministry_official", True),
+        (
+            "关税税率提高到２５％",
+            {"source": "国务院关税税则委员会", "url": "https://gss.mof.gov.cn/example"},
+            "ministry_official",
+            True,
+        ),
+        ("财政部发布政策文件", {"body": "财政补贴上限为每辆五万元。"}, "ministry_official", True),
+        ("财政部印发通知", {"body": "财政补贴上限100000元。"}, "ministry_official", True),
+        (
+            "Federal Reserve issues monetary policy statement",
+            {"body": "The policy rate was lowered by 25 basis points."},
+            "ministry_official",
+            True,
+        ),
+        (
+            "FOMC hikes 25 basis points",
+            {"url": "https://federalreserve.gov/example"},
+            "ministry_official",
+            True,
+        ),
+        ("央行负责人在论坛重申保持流动性合理充裕", {}, "other_public", False),
+        ("经济日报评论：稳步推进市值管理", {}, "other_public", False),
+        ("公开快讯：进一步优化政策执行", {"theme": "产业扶持"}, "other_public", False),
+        (
+            "市场传闻某部门拟下调税率5%，出处待核实",
+            {"url": "https://mof.gov.cn.example.com/report"},
+            None,
+            False,
+        ),
+        (
+            "央行回应网传调息传言，宣布降准50基点",
+            {"url": "https://www.pbc.gov.cn/example"},
+            "ministry_official",
+            True,
+        ),
+        (
+            "财政部回应网传关税提高到25%：消息不实",
+            {"url": "https://mof.gov.cn/example"},
+            "ministry_official",
+            False,
+        ),
+        (
+            "关税动态",
+            {"body": "外媒援引未具名消息人士称美国拟提高关税至20%。"},
+            None,
+            False,
+        ),
+        ("2026年12月8日沪指涨1.5%，成交额1.8万亿元，600519涨3.2%", {}, None, False),
+        ("沪铜主力午后上涨1.5%", {"theme": "资源品、关税与大宗涨价"}, None, False),
+        (
+            "关税政策与专项债动态",
+            {
+                "body": "2026年12月8日15:30，沪指上涨幅度为1.5%，收跌0.8%，报3350点，"
+                "两市成交额1.6万亿元，主力净流入20亿元，股价涨停10%。"
+            },
+            "other_public",
+            False,
+        ),
+        (
+            "财政政策解读：十五五、2027年、三季度、Q3、近5年、未来3年、第3批、第一阶段",
+            {"body": "新国九条、301调查、Section 301、232调查、8-K、T+0、T+1、7×24、RB2605、CU2701、600519"},
+            "other_public",
+            False,
+        ),
+        (
+            "NVIDIA files Form 8-K on executive appointment",
+            {"source": "SEC 8-K 官方披露", "url": "https://www.sec.gov/Archives/example"},
+            None,
+            False,
+        ),
+    ],
+)
+def test_radar_policy_authority_and_hard_numbers(title, details, tier, has_hard_numbers):
+    assert event_radar.extract_policy_authority_tags(title, **details) == {
+        "policy_authority_tier": tier,
+        "has_hard_numbers": has_hard_numbers,
+    }
+
+
+async def test_radar_recent_events_projects_policy_tags_from_body(client, headers):
+    event_radar.init_event_radar_db()
+    with get_db() as db:
+        db.execute(
+            """INSERT INTO radar_events
+               (id, source, tier, score, title, body, created_at, url, published_at, cluster_key)
+               VALUES ('policy', '国务院关税税则委员会', 'T0', 90, '进出口税则公告', ?, 200,
+                       'https://gss.mof.gov.cn/example', '2026-10-19', 'policy')""",
+            ("公告明确关税税率提高到２５％。",),
+        )
+
+    (row,) = await _call(client, headers, "radar_recent_events", min_tier="T0")
+    assert row["title"] == "进出口税则公告"
+    assert row["policy_authority_tier"] == "ministry_official"
+    assert row["has_hard_numbers"] is True
+    assert "body" not in row
+
+
 async def test_gfex_placeholder_reports_walk_back_to_published_day(monkeypatch):
     day, previous = date(2026, 12, 8), date(2026, 12, 7)
     placeholder = {"variety": "总计", "varietyOrder": ""}

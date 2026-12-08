@@ -16,6 +16,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import require_auth
 from ..source_urls import source_display_payload
+from ..work_adapters import MAINTENANCE_HOLD_DETAIL
+from ..work_lifecycle import LifecycleError
 from .factory import get_chain
 from .models import PriceAdjustment, SearchHit
 from .provider import NoProviderAvailable, ProviderNotFound
@@ -191,6 +193,8 @@ async def _read_sensor(read, contract, query, ticker=None):
     try:
         arguments = contract.model_validate(values)
         result = await read(**arguments.model_dump())
+    except LifecycleError:
+        raise HTTPException(503, MAINTENANCE_HOLD_DETAIL) from None
     except ValueError:
         raise HTTPException(422, "市场数据参数无效") from None
     return source_display_payload(result)
@@ -214,7 +218,11 @@ async def api_etf_share_flows(query: Annotated[_EtfFlowQuery, Query()]):
 async def api_market_thermometer(query: Annotated[_MarketThermometerQuery, Query()]):
     from ..market_breadth import fetch_breadth_summary
 
-    return source_display_payload({"breadth_summary": await fetch_breadth_summary()})
+    try:
+        summary = await fetch_breadth_summary()
+    except LifecycleError:
+        raise HTTPException(503, MAINTENANCE_HOLD_DETAIL) from None
+    return source_display_payload({"breadth_summary": summary})
 
 
 @router.get("/valuation-percentiles")

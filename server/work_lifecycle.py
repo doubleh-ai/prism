@@ -267,7 +267,7 @@ class WorkHandle:
 
 
 class Manager:
-    def __init__(self, identity=None, *, max_workers=8):
+    def __init__(self, identity=None, *, max_workers=16):
         if identity is not None and type(identity) is not RuntimeIdentity:
             fail("runtime_identity_rejected")
         if not _uint(max_workers, 1) or max_workers > 64:

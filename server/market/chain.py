@@ -43,6 +43,7 @@ log = logging.getLogger("stock-app")
 _DAILY_SESSION_START = clock_time(9, 30)
 _DAILY_SESSION_SETTLED = clock_time(15, 35)
 _ADJUSTMENT_DRIFT = 0.0005
+_QUOTE_BATCH_FALLBACK_TIMEOUT = 2.5
 
 
 def _check_kline(bars: list[KLine], adjustment: PriceAdjustment, require_amount) -> list[KLine]:
@@ -218,12 +219,14 @@ class ProviderChain:
 
         remaining = [symbol for symbol in symbols if symbol not in results]
         ttl = self.ttls.get("quote", 60)
+        batch_attempted = False
         for p in self.providers:
             if not remaining:
                 break
             fetch_batch = getattr(p, "get_quotes_batch", None)
             if not callable(fetch_batch):
                 continue
+            batch_attempted = True
             try:
                 quotes = await fetch_batch(remaining)
             except Exception as e:
@@ -246,7 +249,12 @@ class ProviderChain:
 
         async def _one(symbol: str) -> tuple[str, dict]:
             try:
-                quote, _ = await self.get_quote(symbol)
+                if batch_attempted:
+                    quote, _ = await asyncio.wait_for(
+                        self.get_quote(symbol), timeout=_QUOTE_BATCH_FALLBACK_TIMEOUT
+                    )
+                else:
+                    quote, _ = await self.get_quote(symbol)
                 return symbol, quote.model_dump()
             except Exception:
                 return symbol, {"error": "unavailable"}

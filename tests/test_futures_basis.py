@@ -492,6 +492,7 @@ async def test_added_products_read_the_published_spot_futures_rows(monkeypatch):
         "RM": (2362.0, "2701", 2203.0, 159.0),
         "OI": (10474.0, "2701", 9872.0, 602.0),
         "PF": (8878.08, "2701", 7580.0, 1298.08),
+        "J": (2070.0, "2701", 1950.5, 119.5),
     }
     for symbol, (spot, contract, price, computed) in expected.items():
         value = await basis.snapshot(symbol, "2026-11-20")
@@ -507,3 +508,7 @@ async def test_added_products_read_the_published_spot_futures_rows(monkeypatch):
     assert silver["quote_unit"] == "元/千克"
     document = basis.snapshot_document(silver)
     assert "元/千克" in document["pages"][0]["text"]
+    coke = await basis.snapshot("J", "2026-11-20")
+    assert coke["notice"] == basis.COKE_SPECIFICATION_NOTICE
+    assert coke["source_published_basis"] == 119
+    assert coke["notice"] in basis.snapshot_document(coke)["pages"][0]["text"]

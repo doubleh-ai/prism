@@ -803,6 +803,8 @@ async def test_radar_filters_event_tier_before_limit_and_projects_safe_verdict(c
                 {"symbol": "AU", "name": "黄金", "asset_kind": "futures", "impact": "tailwind"},
             ],
             "tape_verdict": "Cross-asset confirmation",
+            "policy_authority_tier": None,
+            "has_hard_numbers": False,
         }
     ]
     tier_one = await call_tool(client, mcp_headers, "radar_recent_events", {"min_tier": "T1"})
@@ -832,6 +834,8 @@ async def test_radar_preserves_legacy_event_rows(client, mcp_headers):
             "url": "https://example.com/events/legacy",
             "source": "fixture",
             "created_at": 10,
+            "policy_authority_tier": None,
+            "has_hard_numbers": False,
             "macro_theme": None,
             "direction": "neutral",
             "related_assets": [],
@@ -1138,6 +1142,57 @@ async def test_sensor_warmer_requires_a_token_and_enabled_config(monkeypatch, di
         await mcp_provider.run_mcp_sensor_warmer_loop(None)
 
 
+async def test_sensor_warmer_prioritizes_health_probe_samples(monkeypatch):
+    monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "0")
+    monkeypatch.setattr(mcp_provider, "load_tokens", lambda: {"mcp_read": TOKEN})
+    etfs = [symbol for symbol, _, _ in market_thermometer.ETF_POOL][:12]
+    equities = ["600001", etfs[0], "600000", "600000", *(f"{code:06}" for code in range(600002, 600030))]
+    bridge = {"chains": [{"equities": [{"symbol": symbol} for symbol in equities]}]}
+    stages = []
+    budgets = []
+
+    async def stage(manager, *readers, timeout=12):
+        stages.append(readers)
+        budgets.append(timeout)
+        return [None, None, bridge] if len(stages) == 1 else []
+
+    async def sleep(_):
+        if stages:
+            monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "1")
+
+    monkeypatch.setattr(mcp_provider, "_warm_sensor_stage", stage)
+    monkeypatch.setattr(mcp_provider, "asyncio", SimpleNamespace(sleep=sleep))
+    manager = SimpleNamespace(observe=lambda: {"state": "running"})
+    await mcp_provider.run_mcp_sensor_warmer_loop(manager)
+
+    _, equity_reads, futures_reads = stages
+    assert budgets == [12, 12, mcp_provider._CALL_TIMEOUT]
+    samples = equity_reads[0].keywords["symbols"]
+    assert samples[0] == "600000"
+    assert len(set(samples)) == len(samples) == 25
+    for tool in (
+        market_thermometer.fetch_symbol_observations,
+        mcp_provider.ashare_fundamentals,
+        mcp_provider.ashare_calendar_read,
+        mcp_provider.equity_valuation_percentiles_read,
+        mcp_provider.fetch_margin_and_capital_flows,
+    ):
+        assert any(read.func is tool and read.keywords["symbols"][0] == "600000" for read in equity_reads)
+    assert any(
+        read.func is mcp_provider.fetch_margin_and_capital_flows and read.keywords == {"symbols": ["600000"]}
+        for read in equity_reads
+    )
+    assert any(
+        read.func is mcp_provider.futures_snapshot_read and read.args == ("CU",) for read in futures_reads
+    )
+    assert any(
+        read.func is mcp_provider.ashare_kline_batch
+        and read.keywords
+        == {"symbols": ["600000", "sh000300"], "period": "daily", "limit": 30, "adjustment": "qfq"}
+        for read in futures_reads
+    )
+
+
 async def test_sensor_warmer_cancels_active_reads_and_starts_no_more_during_drain():
     manager = Manager()
     cancelled = asyncio.Event()
@@ -1246,6 +1301,53 @@ async def test_health_probe_distinguishes_cold_latency_and_cache_hit(client, mcp
     assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == 10
     assert health["latency_ms"] == 10 and health["avg_latency_ms"] == 180
     assert health["retryable"] is None
+
+
+@pytest.mark.parametrize(
+    ("fields", "status", "error_code", "last_success_at"),
+    [
+        ({"latest": {"date": "2026-12-07", "close": 92400}}, "healthy", None, 100),
+        ({"warehouse_receipt": {"status": "collected", "quantity": 0}}, "healthy", None, 100),
+        ({"items": []}, "no_data", "partial_unavailable", None),
+        ({"items": [], "latest": {"date": None, "close": None}}, "no_data", "partial_unavailable", None),
+        ({"items": [], "cache_hit": True}, "cache_hit", None, 100),
+    ],
+)
+async def test_health_probe_classifies_partial_futures_snapshots(
+    client, mcp_headers, monkeypatch, fields, status, error_code, last_success_at
+):
+    monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=time.monotonic, time=lambda: 100))
+    payload = {"symbol": "CU", "status": "partial", **fields}
+
+    async def read(symbol):
+        assert symbol == "CU"
+        return payload
+
+    monkeypatch.setattr(mcp_provider, "_read_futures_snapshot", read)
+    assert await call_tool(client, mcp_headers, "futures_snapshot", {"symbol": "CU"}) == payload
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    health = next(row for row in probe["tools"] if row["name"] == "futures_snapshot")
+    assert (health["status"], health["error_code"], health["last_success_at"]) == (
+        status,
+        error_code,
+        last_success_at,
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"observations": [{"price": 10}]},
+        {"quotes": {"600000": {"price": 10}}},
+        {"market_margin": {"margin_balance_cny": 0}},
+        {"futures_wind_vane": [{"symbol": "CU"}]},
+        {"advance_count": 0},
+        {"advancers": 0},
+        {"sentiment_score": 0},
+    ],
+)
+def test_probe_recognizes_partial_business_payloads(fields):
+    assert mcp_provider._observe_result({"status": "partial", **fields}) == ("healthy", None)
 
 
 def test_probe_keeps_quiet_calendar_and_health_payloads_healthy():

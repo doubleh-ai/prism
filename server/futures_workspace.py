@@ -499,6 +499,14 @@ def universe(*, include_basis: bool = False):
                 "data_as_of": w_row.get("data_as_of"),
                 "source_url": public_source_url(w_row.get("source_url")),
             }
+            if "change_basis" in w_row:
+                row["warehouse_receipt"].update(
+                    {
+                        field: w_row[field]
+                        for field in ("change_basis", "date_provenance", "source_name")
+                        if field in w_row
+                    }
+                )
         if include_basis:
             row["basis_preview"] = _basis_preview(symbol, observed, now.date())
         products.append(row)

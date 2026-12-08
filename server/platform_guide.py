@@ -71,7 +71,8 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             (
                 "只读 MCP 传感器网关 (/api/internal/mcp/*)：开放 22 项只读市场与事件工具，覆盖 ETF 盘中参考净值（IOPV）与折溢价率、"
                 "盘中分时量能节奏与量价背离、单季扣非净利润同比与 ROE 拐点（ashare_fundamentals 标记超 210 天过期报告期并保留真实零值）、"
-                "风向雷达宏观主题与关联期货/ETF 映射，以及期货仓单（futures_snapshot 保留零仓单与 report_date）和可回放现货基差序列。"
+                "风向雷达宏观主题映射及政策发布层级与正式量化条款（policy_authority_tier / has_hard_numbers），"
+                "以及上期所/郑商所/广期所/大商所多品种期货仓单（futures_snapshot 保留零仓单与 report_date）和可回放现货基差序列。"
                 "高频查询启用内存 SWR 缓存合并后台刷新，配置只读令牌后按交易时段自动预热（PRISM_DISABLE_MCP_WARMER=1 可关闭，维护排空时暂停）并保留原始观测日期与缺数状态；"
                 "platform_health_probe 区分空结果（no_data）、缓存命中（cache_hit）与故障恢复（recovered），返回冷热延迟、800ms 告警与错误可重试标记。"
             ),

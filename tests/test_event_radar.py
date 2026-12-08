@@ -1,6 +1,8 @@
 """Prism V4.1 tests: Event Radar classifier, dedup, SSRF-proof Bark push, topbar chrome & Option C brand."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -12,21 +14,57 @@ from server import event_radar, public_network
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 
-def test_sec_8k_poll_uses_current_feed_query_and_headers(monkeypatch):
-    sec_requests = []
+def test_poll_uses_source_timeouts_and_current_sec_feed_query_and_headers(monkeypatch):
+    requests = {}
+    futures = {}
 
     def fetch_bytes(url, *, timeout, headers=None):
-        if urlsplit(url).hostname == "www.sec.gov":
-            sec_requests.append((url, headers))
+        requests[url] = (timeout, headers)
+        if url == event_radar._CNBC_TECH_RSS_URL:
+            return b"<rss><channel /></rss>"
+        return None
 
+    def fetch_tape(**_):
+        return []
+
+    class RecordingExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            future = super().submit(fn, *args, **kwargs)
+            if fn is fetch_bytes:
+                return future
+            futures[fn.__name__] = Mock(wraps=future)
+            return futures[fn.__name__]
+
+    monkeypatch.setattr(event_radar, "ThreadPoolExecutor", RecordingExecutor)
     monkeypatch.setattr(event_radar, "_fetch_bytes_public", fetch_bytes)
-    monkeypatch.setattr(event_radar, "fetch_cross_market_tape", lambda **_: [])
+    monkeypatch.setattr(event_radar, "fetch_cross_market_tape", fetch_tape)
     monkeypatch.setattr(event_radar, "_auto_enrich_fresh_alerts", lambda _: None)
     monkeypatch.setattr(event_radar, "_maybe_run_scheduled_briefing", lambda: None)
     monkeypatch.setattr(event_radar, "_last_poll_meta", {})
-    event_radar.poll_once()
+    result = event_radar.poll_once()
 
-    [(url, headers)] = sec_requests
+    assert result["sources_ok"] == ["cnbc"]
+    assert {url: timeout for url, (timeout, _) in requests.items()} == {
+        event_radar._CLS_URL: 4.5,
+        event_radar._SINA_URL: 4.5,
+        event_radar._EASTMONEY_URL: 4.5,
+        event_radar._FED_RSS_URL: 8.5,
+        event_radar._CNBC_WORLD_RSS_URL: 8.5,
+        event_radar._CNBC_TECH_RSS_URL: 8.5,
+        event_radar._SEC_8K_ATOM_URL: 8.5,
+    }
+    assert {name: f.result.call_args.kwargs["timeout"] for name, f in futures.items()} == {
+        "_job_cls": 6.0,
+        "_job_sina": 6.0,
+        "_job_em": 6.0,
+        "_job_fed": 10.0,
+        "_job_cnbc": 10.0,
+        "_job_sec": 10.0,
+        "fetch_tape": 4.5,
+    }
+
+    url = next(url for url in requests if urlsplit(url).hostname == "www.sec.gov")
+    _, headers = requests[url]
     assert parse_qs(urlsplit(url).query, keep_blank_values=True) == {
         "action": ["getcurrent"],
         "type": ["8-K"],
