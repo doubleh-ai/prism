@@ -157,6 +157,115 @@ async function actualChartOrder() {
     assert.match(tooltip({dataIndex}), /2026-10-22.*涨跌 \+11\.11%/);
   }
 }
+
+function klineAnnotationsFollowViewport() {
+  const paneAtInit = [], updates = [];
+  const {app, charts} = env(ctx => {
+    const init = ctx.echarts.init;
+    ctx.echarts.init = container => {
+      paneAtInit.push(container.classList.contains('has-sub-oscillator'));
+      assert(!container.classList.contains('has-four-panes'));
+      assert(!container.classList.contains('has-indicator-track'));
+      const handlers = {};
+      return Object.assign(init(), {
+        on(name, handler) { handlers[name] = handler; },
+        setOption(option) {
+          if (option.dataZoom) this.option = option;
+          else updates.push(option);
+        },
+        getOption() { return {dataZoom: [this.zoom]}; },
+        dispatchAction(action) {
+          this.zoom = action;
+          handlers.datazoom(action);
+        }
+      });
+    };
+  });
+  const container = element();
+  container.classList.add('has-four-panes', 'has-indicator-track');
+  const start = bar(20).ts;
+  const kline = Array.from({length: 500}, (_, i) => {
+    const ts = start + i * 86400;
+    if (i < 380) return {...bar(20), ts, volume: 10000};
+    const price = 51 + (i - 380) * 28 / 119;
+    return {...bar(price), ts, high: price + 1, low: price - 1};
+  });
+  app._currentTicker = '600000';
+  app._currentPeriod = '1d';
+  app._klineViewBars = 120;
+  app._indicatorMarkers = [{t: kline[410].ts, label: 'B'}];
+  app._indicatorZones = [{start: kline[400].ts, end: kline[419].ts}];
+  app.renderKlineChart(container, kline);
+
+  const [chart] = charts;
+  const candles = chart.option.series[0];
+  const vpocLine = series => series.markLine.data.find(line => line.name.startsWith('筹码峰 '));
+  const extremes = series => Array.from(series.markPoint.data.filter(mark => mark.value !== 'B'));
+  const vpoc = vpocLine(candles);
+  assert.equal(chart.option.dataZoom[0].startValue, 380);
+  assert(vpoc.yAxis >= 50 && vpoc.yAxis <= 80);
+  assert.deepEqual(extremes(candles).map(mark => [mark.coord[1], mark.label.position]), [[80, 'left'], [50, 'right']]);
+  assert(candles.markPoint.data.some(mark => mark.value === 'B'));
+  const valueArea = candles.markArea.data.find(area => area[0].yAxis != null);
+  assert(valueArea[0].yAxis >= 50 && valueArea[1].yAxis <= 80);
+  assert(app._lastQuantCheckup.chip.sub.startsWith(vpoc.name));
+
+  assert(app._setKlineViewportBars(60));
+  const recent = updates.at(-1).series[0];
+  assert.equal(recent.name, candles.name);
+  assert.equal(extremes(recent)[1].coord[1], kline[440].low);
+  assert(recent.markArea.data.some(area => area[0].xAxis != null));
+  assert(app._lastQuantCheckup.chip.sub.startsWith(vpocLine(recent).name));
+  app._stepKlineZoom(1.4);
+  assert.equal(extremes(updates.at(-1).series[0])[1].coord[1], kline[416].low);
+  app._resetKlineZoom();
+  assert.equal(extremes(updates.at(-1).series[0])[1].coord[1], kline[440].low);
+
+  const percentZoom = {type: 'dataZoom', start: -10, end: 40};
+  chart.dispatchAction(percentZoom);
+  assert.equal(app._klineZoomBounds.startValue, 0);
+  assert.equal(app._klineZoomBounds.endValue, 200);
+  const older = updates.at(-1).series[0];
+  assert.deepEqual(extremes(older).map(mark => mark.coord[1]), [20, 20]);
+  assert.equal(vpocLine(older), undefined);
+  assert(!older.markArea.data.some(area => area[0].yAxis != null));
+  const updateCount = updates.length;
+  chart.dispatchAction(percentZoom);
+  assert.equal(updates.length, updateCount);
+
+  app._klineSubPane = 'vol';
+  app.renderKlineChart(container, kline);
+  assert.deepEqual(paneAtInit, [true, false]);
+  assert.equal(charts[1].option.grid.length, 2);
+}
+
+function klineResizeFollowsCanvasHeight() {
+  let observeSize;
+  const frames = [];
+  const {app} = env(ctx => {
+    ctx.ResizeObserver = class {
+      constructor(callback) { observeSize = callback; }
+      observe() {}
+      disconnect() {}
+    };
+    ctx.requestAnimationFrame = fn => frames.push(fn);
+  });
+  const container = {...element(), clientWidth: 600, clientHeight: 448};
+  const resize = height => observeSize([{contentRect: {width: 600, height}}]);
+  let resizes = 0;
+  app._klineChart = {resize() { resizes++; }};
+  app._observeKlineWidth(container);
+  resize(0);
+  assert.equal(frames.length, 0);
+  resize(396);
+  resize(356);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(resizes, 1);
+  resize(356);
+  assert.equal(frames.length, 0);
+}
+
 async function klineIdentityAndReverseResponses() {
   const {app}=env();app._currentTicker='AAA';app._lastKline=[bar(111)];app._klineIdentity={ticker:'AAA',period:'1d'};
   app._showMarketWorkspace=()=>{};app._renderQuoteCard=()=>{};app._renderFundamentals=()=>{};app._renderStockIndustryAnchor=()=>{};
@@ -1368,4 +1477,4 @@ async function dualModeGuidedCursorAndChangeManifest() {
   assert.deepEqual(effects, []);
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,copilotSuspendsDesktopSplitOnNarrowViewports,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineAnnotationsFollowViewport,klineResizeFollowsCanvasHeight,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,copilotSuspendsDesktopSplitOnNarrowViewports,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});

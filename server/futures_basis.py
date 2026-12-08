@@ -92,7 +92,24 @@ BASIS_PRODUCTS = {
     "A": ("大连商品交易所", "豆一"),
     "Y": ("大连商品交易所", "豆油"),
     "PG": ("大连商品交易所", "液化石油气"),
+    "PB": ("上海期货交易所", "铅"),
+    "WR": ("上海期货交易所", "线材"),
+    "BR": ("上海期货交易所", "丁二烯橡胶"),
+    "SF": ("郑州商品交易所", "硅铁"),
+    "SM": ("郑州商品交易所", "锰硅"),
+    "CY": ("郑州商品交易所", "棉纱"),
+    "PX": ("郑州商品交易所", "PX"),
+    "PR": ("郑州商品交易所", "瓶片"),
+    "L": ("大连商品交易所", "聚乙烯"),
+    "EG": ("大连商品交易所", "乙二醇"),
+    "EB": ("大连商品交易所", "苯乙烯"),
+    "BZ": ("大连商品交易所", "纯苯"),
+    "LH": ("大连商品交易所", "生猪"),
+    "JD": ("大连商品交易所", "鸡蛋"),
 }
+
+# These spot quotes use a different unit from the paired futures quote.
+_MIXED_SPOT_UNITS = {"FG": "元/平方米", "LH": "元/公斤", "JD": "元/公斤"}
 
 UNCOVERED_REASONS = {
     "SC": "生意社现期表不含上海国际能源交易中心品种，原油基差数据源尚未接入",
@@ -109,8 +126,6 @@ UNCOVERED_REASONS = {
     "B": "豆二尚无已核对的同品种现期报价",
     "CJ": "红枣尚无已核对的同品种现期报价",
     "PK": "花生尚无已核对的同品种现期报价",
-    "JD": "来源现货按元/公斤、期货按元/500千克披露；尚未接入同单位鸡蛋基差",
-    "LH": "生猪现货与期货的重量单位需核对",
     "SH": "来源现货为32%液碱，期货为折百价；尚未接入相同浓度口径的烧碱基差",
     "EC": "集运指数（欧线）以运价指数现金交割，未接入对应的现货指数比较。",
     "BC": "生意社现期表不含上海国际能源交易中心品种，国际铜不含税基差数据源尚未接入",
@@ -119,24 +134,12 @@ UNCOVERED_REASONS = {
     "TL": "中国金融期货交易所国债期货不在生意社现期表中",
     "PT": "广州期货交易所铂期货同规格现货基差尚未接入",
     "PD": "广州期货交易所钯期货同规格现货基差尚未接入",
-    "PB": "沪铅同日同规格现期报价映射尚未接入核验",
-    "WR": "线材同日同规格现期报价映射尚未接入核验",
     "FU": "高硫燃料油保税船燃现货与内盘现期报价映射尚未接入核验",
-    "BR": "丁二烯橡胶同日同规格现期报价映射尚未接入核验",
     "AD": "铸造铝合金同日同规格现期报价映射尚未接入核验",
     "RR": "粳米同日同规格现期报价映射尚未接入核验",
-    "L": "聚乙烯LLDPE同日同规格现期报价映射尚未接入核验",
-    "EG": "乙二醇同日同规格现期报价映射尚未接入核验",
-    "EB": "苯乙烯同日同规格现期报价映射尚未接入核验",
-    "BZ": "纯苯同日同规格现期报价映射尚未接入核验",
     "LG": "原木同日同规格现期报价映射尚未接入核验",
     "FB": "纤维板同日同规格现期报价映射尚未接入核验",
     "BB": "胶合板同日同规格现期报价映射尚未接入核验",
-    "CY": "棉纱同日同规格现期报价映射尚未接入核验",
-    "PX": "对二甲苯CFR外盘折算与内盘现期报价映射尚未接入核验",
-    "PR": "聚酯瓶片同日同规格现期报价映射尚未接入核验",
-    "SF": "硅铁同日同规格现期报价映射尚未接入核验",
-    "SM": "锰硅同日同规格现期报价映射尚未接入核验",
     "RS": "油菜籽同日同规格现期报价映射尚未接入核验",
 }
 
@@ -360,6 +363,22 @@ def _consistent(basis: float, published: float) -> bool:
     return not (basis > 0 > published or basis < 0 < published)
 
 
+def _collected_basis_row(row: dict, observed: str, url: str, *, spot_price: float, basis: float) -> dict:
+    return {
+        "status": "collected",
+        "data_as_of": observed,
+        "source_url": url,
+        "group": row["group"],
+        "source_name": SOURCE_NAME,
+        "spot_price": spot_price,
+        "futures_contract": row["main_contract"],
+        "futures_price": row["main_price"],
+        "basis": basis,
+        "basis_direction": _direction(basis),
+        "source_published_basis": row["published_basis"],
+    }
+
+
 def _basis_row(parsed, symbol, day, url):
     group, name = BASIS_PRODUCTS[symbol]
     row = parsed["products"].get(name)
@@ -372,26 +391,16 @@ def _basis_row(parsed, symbol, day, url):
         }
     if row["group"] != group:
         raise ValueError("unexpected exchange group")
-    if not _consistent(row["basis"], row["published_basis"]):
+    if symbol in _MIXED_SPOT_UNITS or not _consistent(row["basis"], row["published_basis"]):
         return {
             "status": "basis_unavailable",
             "requested_date": day.isoformat(),
             "source_url": url,
             "error_code": "source_price_mismatch",
         }
-    return {
-        "status": "collected",
-        "data_as_of": parsed["data_as_of"],
-        "source_url": url,
-        "group": row["group"],
-        "source_name": SOURCE_NAME,
-        "spot_price": row["spot_price"],
-        "futures_contract": row["main_contract"],
-        "futures_price": row["main_price"],
-        "basis": row["basis"],
-        "basis_direction": row["basis_direction"],
-        "source_published_basis": row["published_basis"],
-    }
+    return _collected_basis_row(
+        row, parsed["data_as_of"], url, spot_price=row["spot_price"], basis=row["basis"]
+    )
 
 
 async def read_basis(client, symbol: str, day: date, deadline: float) -> dict:
@@ -438,6 +447,8 @@ def _today() -> date:
 
 async def latest_table(symbols, today):
     """Check one dated table for the overview, shared across all mapped products."""
+    from .futures_spot_history import unit_aligned_basis_row
+
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TOTAL_SECONDS
     try:
@@ -461,7 +472,10 @@ async def latest_table(symbols, today):
                     for symbol in symbols:
                         if symbol in BASIS_PRODUCTS:
                             try:
-                                rows[symbol] = _basis_row(parsed, symbol, day, url)
+                                row = _basis_row(parsed, symbol, day, url)
+                                if row.get("error_code") == "source_price_mismatch":
+                                    row = unit_aligned_basis_row(parsed, symbol, day, url) or row
+                                rows[symbol] = row
                             except ValueError:
                                 continue
                     return rows

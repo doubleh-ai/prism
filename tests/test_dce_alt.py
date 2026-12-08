@@ -81,6 +81,27 @@ async def test_token_is_reused_until_its_expiry():
     assert sum(request.url.path == "/app/common/v.js" for request in seen) == 1
 
 
+async def test_parallel_inventory_reads_share_a_token_refresh():
+    token_requests = 0
+
+    async def handler(request):
+        nonlocal token_requests
+        if request.url.path == "/app/common/v.js":
+            token_requests += 1
+            await asyncio.sleep(0)
+            return httpx.Response(200, headers={"_pcc": TOKEN})
+        assert request.headers["_pcc"] == TOKEN
+        return httpx.Response(200, json=_series([["2026-11-20", None, 12]]))
+
+    async with _client(handler) as client:
+        deadline = asyncio.get_running_loop().time() + 2
+        reports = await asyncio.gather(
+            *(dce_alt.read_inventory(client, symbol, DAY, deadline) for symbol in ("C", "M", "I", "JM", "J"))
+        )
+    assert token_requests == 1
+    assert all(report["status"] == "collected" and report["quantity"] == 12 for report in reports)
+
+
 async def test_missing_requested_day_is_reported_and_never_filled():
     seen = []
     rows = [["2026-11-19", "3119", 46193]]

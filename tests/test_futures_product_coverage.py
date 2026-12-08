@@ -119,6 +119,9 @@ async def test_new_basis_rows_agree_with_source_without_mixing_products(monkeypa
     for symbol, number in expected.items():
         row = await futures_basis.read_basis(None, symbol, DAY, 0)
         assert (row["status"], row["basis"]) == ("collected", number)
-    for symbol in ("B", "LH", "SH", "JD", "EC"):
+    for symbol in ("B", "SH", "EC"):
         result = await futures_basis.read_basis(None, symbol, DAY, 0)
         assert result["error_code"] == "symbol_not_covered" and "basis" not in result
+    for symbol in ("LH", "JD"):
+        result = await futures_basis.read_basis(None, symbol, DAY, 0)
+        assert result["error_code"] == "source_price_mismatch" and "basis" not in result

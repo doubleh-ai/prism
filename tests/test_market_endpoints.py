@@ -93,7 +93,9 @@ async def test_quotes_batch_fetches_twenty_tickers_upstream_once(market_client, 
 
     def fetch(request, timeout):
         calls.append(request.full_url)
-        return "\n".join(f'v_sh{ticker}="1~样本~{ticker}~2~1~1.5~100";' for ticker in tickers).encode("gbk")
+        return "\n".join(f'v_sh{ticker}="1~样本~{ticker}~2~1.95~1.98~100";' for ticker in tickers).encode(
+            "gbk"
+        )
 
     monkeypatch.setattr(tencent_provider, "_fetch_public", fetch)
     chain = ProviderChain([tencent_provider.TencentProvider()], cache=MarketCache())

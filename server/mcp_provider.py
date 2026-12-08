@@ -41,11 +41,12 @@ from .capabilities import FuturesSymbol, FuturesTermStructureArgs, safe_result
 from .database import get_db
 from .event_radar import extract_macro_transmission_tags, extract_policy_authority_tags
 from .internal_tokens import load_tokens
-from .market.clock import MARKET_TZ, in_market_hours
+from .market.clock import MARKET_TZ, adaptive_swr_ttls, in_market_hours
 from .market.factory import get_chain
 from .market.kline_reads import ashare_kline, ashare_kline_batch
 from .market.margin_flows import fetch_margin_and_capital_flows
 from .market.models import Fundamentals, PriceAdjustment
+from .market.pit_disclosure import fetch_pit_fundamentals, is_report_visible_as_of
 from .market.provider import NoProviderAvailable, ProviderError
 from .market.sensor_args import (
     AShareCalendarArgs,
@@ -74,7 +75,7 @@ _CALL_TIMEOUT = 30
 _LATENCY_WARNING_MS = 800.0
 _DIAGNOSTIC_COUNT_TTL = 2.0
 _MAX_RPC_BODY = 32768
-_CALLS_PER_MINUTE = 120
+_CALLS_PER_MINUTE = 360
 _RATE_WINDOW_SECONDS = 60
 _SPOT_HISTORY_MAX = 600
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -84,6 +85,7 @@ _rate_limited_since_boot: int = 0
 _DRAGON_TIGER_SWR = AsyncSWRCache()
 _GLOBAL_MACRO_SWR = AsyncSWRCache()
 _FUTURES_SNAPSHOT_SWR = AsyncSWRCache()
+_SPOT_HISTORY_SWR = AsyncSWRCache()
 
 
 def _authorize(request: Request) -> None:
@@ -131,6 +133,7 @@ class KlineArgs(ClosedModel):
 
 class FundamentalsArgs(ClosedModel):
     symbols: list[AShareCode] = Field(min_length=1, max_length=20)
+    as_of: CalendarDate | None = None
 
 
 class DragonTigerArgs(ClosedModel):
@@ -205,7 +208,22 @@ class CallRequest(ToolCall):
     request_id: str = Field(default="", max_length=128)
 
 
-async def ashare_fundamentals(symbols: list[str]) -> dict:
+def _fundamentals_cutoff(fund: Fundamentals, anchor: date) -> tuple[bool, str | None]:
+    reporting_period = fund.reporting_period if fund.reporting_period != "实时滚动估值" else None
+    period = fund.report_period or reporting_period
+    if not is_report_visible_as_of(period, anchor, notice_date=fund.notice_date):
+        return False, period
+    # A provider may combine statement fields from two different reporting periods.
+    if (
+        reporting_period
+        and reporting_period != period
+        and not is_report_visible_as_of(reporting_period, anchor)
+    ):
+        return False, reporting_period
+    return True, None
+
+
+async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> dict:
     chain = get_chain()
     codes = list(dict.fromkeys(symbols))
 
@@ -225,14 +243,29 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
         results = await asyncio.gather(*(read(code) for code in codes))
         funds = {code: fund for code, fund in zip(codes, results, strict=True) if fund is not None}
 
-    items = []
-    unavailable = []
-    today = datetime.now(MARKET_TZ).date()
+    anchor = date.fromisoformat(as_of) if as_of is not None else None
+    excluded = {}
+    historical = {}
+    if anchor is not None:
+        for code, (fund, _) in funds.items():
+            visible, period = _fundamentals_cutoff(fund, anchor)
+            if not visible:
+                excluded[code] = period
+        historical = await fetch_pit_fundamentals(
+            [code for code in codes if code not in funds or code in excluded], anchor
+        )
+
+    items, unavailable = [], []
+    reference_day = anchor or datetime.now(MARKET_TZ).date()
     for code in codes:
-        if code not in funds:
+        summary = historical.get(code)
+        if summary is not None:
+            fund, chain_stale = summary, False
+        elif code in funds:
+            fund, chain_stale = funds[code]
+        else:
             unavailable.append(code)
             continue
-        fund, chain_stale = funds[code]
         period = (fund.reporting_period or "").strip()
         reporting_period = period if period and period != "实时滚动估值" else None
         reporting_period_expired = None
@@ -243,7 +276,7 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
                 pass
             else:
                 if reported_on.isoformat() == reporting_period:
-                    reporting_period_expired = (today - reported_on).days > 210
+                    reporting_period_expired = (reference_day - reported_on).days > 210
         fields = {
             "pe_ttm": fund.pe_ttm,
             "pe_static": fund.pe_static,
@@ -261,9 +294,23 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "profit_turnaround": fund.profit_turnaround,
             "roe_ttm": fund.roe_ttm,
         }
+        status = "available"
+        data_timestamp = fund.data_timestamp or fund.timestamp
+        if anchor is not None:
+            if code in excluded and summary is None:
+                fields = dict.fromkeys(fields)
+                status = "pit_filtered_unavailable"
+                data_timestamp = reporting_period_expired = None
+                unavailable.append(code)
+            elif summary is not None:
+                data_timestamp = summary.data_timestamp
+            elif datetime.fromtimestamp(data_timestamp, MARKET_TZ).date() > anchor:
+                # Statement visibility alone cannot date current-market multiples.
+                fields.update(dict.fromkeys(("pe_ttm", "pe_static", "pb", "ps_ttm", "market_cap")))
+                data_timestamp = None
         row = {
             "symbol": code,
-            "status": "available",
+            "status": status,
             "name": fund.name,
             **fields,
             "reporting_period_expired": reporting_period_expired,
@@ -272,12 +319,21 @@ async def ashare_fundamentals(symbols: list[str]) -> dict:
             "source": fund.source,
             "source_url": public_source_url(fund.original_source_url),
             "stale": bool(fund.stale or chain_stale or reporting_period_expired),
-            "data_timestamp": fund.data_timestamp or fund.timestamp,
+            "data_timestamp": data_timestamp,
         }
         if fund.monetary_unit:
             row["monetary_unit"] = fund.monetary_unit
+        if anchor is not None:
+            row.update(as_of=as_of, pit_verified=status == "available")
+            if status == "available" and fund.notice_date:
+                row["notice_date"] = fund.notice_date
+            if excluded.get(code) and (summary is None or summary.report_period != excluded[code]):
+                row["pit_excluded_report_period"] = excluded[code]
         items.append(row)
-    return {"items": items, "unavailable_symbols": unavailable}
+    result = {"items": items, "unavailable_symbols": unavailable}
+    if anchor is not None:
+        result["as_of"] = as_of
+    return result
 
 
 async def ashare_calendar_read(**arguments) -> dict:
@@ -385,8 +441,13 @@ async def global_macro_parity(symbol: str | None) -> dict:
         id(futures_global.cross_market_spreads),
         id(public_network.async_client),
     )
+    fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
     return await _GLOBAL_MACRO_SWR.get_or_fetch(
-        key, fresh_ttl=30.0, swr_ttl=300.0, loader=partial(_read_global_macro, symbol), mark_cached=False
+        key,
+        fresh_ttl=fresh_ttl,
+        swr_ttl=swr_ttl,
+        loader=partial(_read_global_macro, symbol),
+        mark_cached=False,
     )
 
 
@@ -481,13 +542,37 @@ async def futures_snapshot_read(symbol: str) -> dict:
         id(futures._reports),
         id(public_network.async_client),
     )
+    fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
     return await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
-        key, fresh_ttl=30.0, swr_ttl=180.0, loader=partial(_read_futures_snapshot, symbol)
+        key, fresh_ttl=fresh_ttl, swr_ttl=swr_ttl, loader=partial(_read_futures_snapshot, symbol)
     )
 
 
 @async_work("market")
 async def futures_spot_history_read(
+    symbol: str, start_date: str | None, end_date: str | None, limit: int
+) -> dict:
+    key = (
+        database.DB_PATH,
+        symbol,
+        start_date,
+        end_date,
+        limit,
+        id(futures_spot_history.history),
+        id(futures_spot_history._read_day),
+        id(public_network.async_client),
+    )
+    return await _SPOT_HISTORY_SWR.get_or_fetch(
+        key,
+        fresh_ttl=600.0,
+        swr_ttl=7200.0,
+        loader=partial(_read_futures_spot_history, symbol, start_date, end_date, limit),
+        mark_cached=False,
+        can_cache=lambda result: result.get("status") == "collected",
+    )
+
+
+async def _read_futures_spot_history(
     symbol: str, start_date: str | None, end_date: str | None, limit: int
 ) -> dict:
     series = await futures_spot_history.history(symbol, start_date, end_date)
@@ -560,7 +645,6 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
     if os.environ.get("PRISM_DISABLE_MCP_WARMER") == "1" or not load_tokens()["mcp_read"]:
         return
     await asyncio.sleep(1.5)
-    last_spot = float("-inf")
     etfs = [symbol for symbol, _, _ in market_thermometer.ETF_POOL][:12]
     while os.environ.get("PRISM_DISABLE_MCP_WARMER") != "1" and load_tokens()["mcp_read"]:
         if manager.observe()["state"] != "running":
@@ -583,10 +667,10 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
             for equity in chain["equities"]
             if equity["symbol"] not in etfs
         )
-        stocks = list(dict.fromkeys((probe_stock, *bridge_symbols)))[: 25 - len(etfs)]
-        symbols = stocks + etfs
-        await _warm_sensor_stage(
-            manager,
+        stocks = list(dict.fromkeys((probe_stock, *bridge_symbols)))
+        sample_stock_count = 25 - len(etfs)
+        symbols = stocks[:sample_stock_count] + etfs
+        equity_reads = [
             partial(market_thermometer.fetch_symbol_observations, symbols=symbols),
             partial(ashare_fundamentals, symbols=symbols[:20]),
             partial(ashare_calendar_read, symbols=symbols),
@@ -595,7 +679,22 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
             partial(fetch_margin_and_capital_flows, symbols=[probe_stock]),
             partial(etf_share_flows_read, symbols=etfs),
             partial(fetch_margin_and_capital_flows, symbols=symbols[:12]),
-        )
+        ]
+        batch_size = 20
+        extra_stocks = stocks[sample_stock_count : sample_stock_count + 2 * batch_size]
+        for offset in range(0, len(extra_stocks), batch_size):
+            batch = extra_stocks[offset : offset + batch_size]
+            equity_reads.extend(
+                (
+                    partial(market_thermometer.fetch_symbol_observations, symbols=batch),
+                    partial(ashare_fundamentals, symbols=batch),
+                    partial(ashare_calendar_read, symbols=batch),
+                    partial(equity_valuation_percentiles_read, symbols=batch),
+                    partial(fetch_margin_and_capital_flows, symbols=batch),
+                )
+            )
+        await _warm_sensor_stage(manager, *equity_reads)
+
         futures_reads = [
             partial(futures_snapshot_read, "CU"),
             partial(
@@ -605,11 +704,13 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
                 limit=30,
                 adjustment="qfq",
             ),
+            partial(futures_spot_history_read, "CU", None, None, 30),
             *(partial(futures_term_structure.snapshot, [symbol]) for symbol in ("CU", "RB", "AU")),
+            *(
+                partial(futures_snapshot_read, symbol)
+                for symbol in ("AL", "AU", "AG", "RB", "JM", "TA", "SA", "FG", "SP", "M", "LC", "SC")
+            ),
         ]
-        if manager.observe()["state"] == "running" and cycle_start - last_spot >= 3600:
-            futures_reads.append(partial(futures_spot_history.history, "CU"))
-            last_spot = cycle_start
         await _warm_sensor_stage(manager, *futures_reads, timeout=_CALL_TIMEOUT)
         cadence = 75 if in_market_hours(datetime.now(MARKET_TZ)) else 900
         await asyncio.sleep(max(0, cadence - (time.monotonic() - cycle_start)))
@@ -771,6 +872,7 @@ class _ToolTelemetry:
 _telemetry: dict[str, _ToolTelemetry] = {}
 _telemetry_lock = Lock()
 _diagnostic_count_cache: tuple[Path, float, int] | None = None
+_diagnostic_revision = ""
 _diagnostic_count_lock = Lock()
 
 
@@ -843,6 +945,8 @@ def _has_partial_payload(data: dict) -> bool:
 
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
     if isinstance(data, list) and not data:
+        if tool_name == "circle_public_intel":
+            return "healthy", None
         return "no_data", "no_data"
     if isinstance(data, dict):
         status = data.get("status")
@@ -885,18 +989,20 @@ def _record_telemetry(name: str, started: float, status: str, error_code: str | 
     rounded = round(latency, 3)
     with _telemetry_lock:
         record = _telemetry.setdefault(name, _ToolTelemetry())
-        was_called = record.calls > 0
         record.last_call_at = int(time.time())
-        if status == "healthy" and record.status in _RECOVERABLE_STATES:
+        cache_hit = status == "cache_hit"
+        if record.status in _RECOVERABLE_STATES and (
+            status == "healthy" or (cache_hit and record.error_code == "rate_limited")
+        ):
             status = "recovered"
-        if status in {"healthy", "recovered", "cache_hit", "degraded"}:
-            record.last_success_at = record.last_call_at
-        if status == "cache_hit":
-            record.warm_latency_ms = rounded
-        else:
-            if record.cold_latency_ms is None or not was_called:
+        # A rejected request has latency and a status but no sensor read.
+        if error_code != "rate_limited":
+            was_read = record.cold_latency_ms is not None or record.warm_latency_ms is not None
+            if status in {"healthy", "recovered", "cache_hit", "degraded"}:
+                record.last_success_at = record.last_call_at
+            if not cache_hit and record.cold_latency_ms is None:
                 record.cold_latency_ms = rounded
-            if was_called and status in {"healthy", "recovered"}:
+            if cache_hit or (was_read and status in {"healthy", "recovered", "degraded"}):
                 record.warm_latency_ms = rounded
         record.calls += 1
         record.total_latency_ms += latency
@@ -905,14 +1011,21 @@ def _record_telemetry(name: str, started: float, status: str, error_code: str | 
         record.error_code = error_code
 
 
+def _peek_cached_diagnostics_24h_errors() -> int | None:
+    cached = _diagnostic_count_cache
+    if cached is not None:
+        path, expires_at, count = cached
+        if path == database.DB_PATH and time.monotonic() < expires_at:
+            return count
+    return None
+
+
 def _diagnostics_24h_errors(now: int) -> int:
-    global _diagnostic_count_cache
+    global _diagnostic_count_cache, _diagnostic_revision
     path = database.DB_PATH
     with _diagnostic_count_lock:
-        if _diagnostic_count_cache is not None:
-            cached_path, expires_at, count = _diagnostic_count_cache
-            if path == cached_path and time.monotonic() < expires_at:
-                return count
+        if (count := _peek_cached_diagnostics_24h_errors()) is not None:
+            return count
         with get_db() as db:
             errors = (
                 db.execute(
@@ -923,14 +1036,13 @@ def _diagnostics_24h_errors(now: int) -> int:
                 if _has_table(db, "diagnostic_events")
                 else 0
             )
+        _diagnostic_revision = _read_deployed_revision()
         _diagnostic_count_cache = (path, time.monotonic() + _DIAGNOSTIC_COUNT_TTL, errors)
         return errors
 
 
-def platform_health_probe() -> dict:
-    now = int(time.time())
-    errors = _diagnostics_24h_errors(now)
-    revision = _read_deployed_revision()
+def _build_platform_health_probe(now: int, errors: int) -> dict:
+    revision = _diagnostic_revision
     with _telemetry_lock:
         tools = [_telemetry.get(name, _ToolTelemetry()).snapshot(name) for name in _TOOLS]
     return {
@@ -944,8 +1056,20 @@ def platform_health_probe() -> dict:
     }
 
 
+def platform_health_probe() -> dict:
+    now = int(time.time())
+    return _build_platform_health_probe(now, _diagnostics_24h_errors(now))
+
+
 async def _read_database(reader, **kwargs):
     return await get_manager().run_blocking("request", reader, **kwargs)
+
+
+async def _platform_health_probe_read() -> dict:
+    errors = _peek_cached_diagnostics_24h_errors()
+    if errors is None:
+        return await _read_database(platform_health_probe)
+    return _build_platform_health_probe(int(time.time()), errors)
 
 
 @dataclass(frozen=True)
@@ -993,7 +1117,11 @@ _TOOLS = {
         FuturesTermStructureArgs,
         futures_term_structure.snapshot,
     ),
-    "ashare_fundamentals": Tool("批量读取 A 股估值及财务指标。", FundamentalsArgs, ashare_fundamentals),
+    "ashare_fundamentals": Tool(
+        "批量读取 A 股估值及财务指标。指定 as_of 时限定为该日已可见的数据。",
+        FundamentalsArgs,
+        ashare_fundamentals,
+    ),
     "ashare_calendar": Tool(
         "读取财报预约、限售解禁及除权除息披露。", AShareCalendarArgs, ashare_calendar_read
     ),
@@ -1001,7 +1129,9 @@ _TOOLS = {
         "读取 ETF 份额净申赎、单位净值与背离信号。", EtfShareFlowArgs, etf_share_flows_read
     ),
     "equity_valuation_percentiles": Tool(
-        "读取 A 股与 ETF 的五年估值和股息率分位。", EquityValuationArgs, equity_valuation_percentiles_read
+        "读取 A 股与 ETF 的五年估值和股息率分位，可附近期逐日时点分位。",
+        EquityValuationArgs,
+        equity_valuation_percentiles_read,
     ),
     "futures_wind_vane": Tool("读取代表性期货行情、现货基差和仓单预览。", WindVaneArgs, futures_wind_vane),
     "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures_snapshot_read),
@@ -1028,7 +1158,7 @@ _TOOLS = {
     "platform_health_probe": Tool(
         "读取服务版本、过去 24 小时错误数量和各只读工具的运行状态。",
         ClosedModel,
-        partial(_read_database, platform_health_probe),
+        _platform_health_probe_read,
         timeout=3,
     ),
 }
@@ -1207,9 +1337,10 @@ async def _execute(call: ToolCall) -> dict:
         arguments = tool.arguments.model_validate(call.arguments).model_dump()
     except ValidationError:
         return _tool_error("invalid_arguments", "MCP 工具参数无效")
-    if not _admit_call():
-        return _tool_error("rate_limited", "MCP 工具请求过于频繁")
     started = time.monotonic()
+    if call.name != "platform_health_probe" and not _admit_call():
+        _record_telemetry(call.name, started, "degraded", "rate_limited")
+        return _tool_error("rate_limited", "MCP 工具请求过于频繁")
     try:
         async with asyncio.timeout(tool.timeout if tool.timeout is not None else _CALL_TIMEOUT):
             result = await tool.read(**arguments)

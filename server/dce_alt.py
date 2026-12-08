@@ -70,6 +70,7 @@ STREAM_LIMIT = 512 * 1024
 TOKEN_SECONDS = 300
 TOKEN_MARGIN = 30
 _TOKEN: dict[str, object] = {"value": "", "expires": 0.0}
+_TOKEN_LOCKS: WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = WeakValueDictionary()
 _SERIES_TTL = 120
 _SERIES_CACHE_LIMIT = 64
 _SERIES_CACHE: OrderedDict[tuple[str, date], tuple[float, list[tuple[date, int]], str]] = OrderedDict()
@@ -122,29 +123,42 @@ async def _read_body(response: httpx.Response) -> bytes:
     return bytes(body)
 
 
+def _cached_token(now: float) -> str | None:
+    value = _TOKEN["value"]
+    if isinstance(value, str) and value and float(_TOKEN["expires"]) > now + TOKEN_MARGIN:
+        return value
+    return None
+
+
 async def _token(client: httpx.AsyncClient, deadline: float) -> str:
     """Return a cached ``_pcc`` token, refreshing it shortly before expiry."""
-    now = time.time()
-    expires = float(_TOKEN["expires"])
-    if isinstance(_TOKEN["value"], str) and _TOKEN["value"] and expires > now + TOKEN_MARGIN:
-        return str(_TOKEN["value"])
-    if deadline <= asyncio.get_running_loop().time():
+    if cached := _cached_token(time.time()):
+        return cached
+    loop = asyncio.get_running_loop()
+    if deadline <= loop.time():
         raise TimeoutError
-    async with asyncio.timeout_at(deadline):
+    lock = _TOKEN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TOKEN_LOCKS[loop] = lock
+    async with asyncio.timeout_at(deadline), lock:
+        now = time.time()
+        if cached := _cached_token(now):
+            return cached
         async with client.stream("GET", TOKEN_URL, headers=_headers(), follow_redirects=False) as response:
             if response.status_code == 412:
                 raise _AccessDenied
             response.raise_for_status()
             value = str(response.headers.get("_pcc", "")).strip()
             expire = str(response.headers.get("_pcc_expire", "")).strip()
-    if not 20 <= len(value) <= 1024 or any(character.isspace() for character in value):
-        raise ValueError("source token")
-    try:
-        expiry = int(expire) / 1000
-    except ValueError:
-        expiry = now + TOKEN_SECONDS
-    _TOKEN.update(value=value, expires=min(max(expiry, now), now + 3600))
-    return value
+        if not 20 <= len(value) <= 1024 or any(character.isspace() for character in value):
+            raise ValueError("source token")
+        try:
+            expiry = int(expire) / 1000
+        except ValueError:
+            expiry = now + TOKEN_SECONDS
+        _TOKEN.update(value=value, expires=min(max(expiry, now), now + 3600))
+        return value
 
 
 def _document(body: bytes) -> dict:

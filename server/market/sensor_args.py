@@ -102,3 +102,4 @@ class EtfShareFlowArgs(SensorDateRange):
 class EquityValuationArgs(ClosedModel):
     symbols: AShareSymbols
     as_of: CalendarDate | None = None
+    history_days: int = Field(default=0, ge=0, le=120)

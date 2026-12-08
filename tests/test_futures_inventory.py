@@ -7,6 +7,7 @@ share one observation or document.
 """
 
 import asyncio
+import json
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -121,7 +122,7 @@ def test_current_shfe_report_parses_exact_segments():
     assert segments["白银"]["totals"]["总计"] == (1262431, -15095)
     assert segments["中质含硫原油"]["unit"] == "桶"
     assert segments["中质含硫原油"]["totals"]["总计"] == (3666000, 0)
-    assert "铜(BC)" in segments
+    assert segments["铜(BC)"]["totals"]["总计"] == (427, 0)
     assert segments["铝"]["totals"]["总计"] == (32470, -3294)
     assert segments["锌"]["totals"]["总计"] == (52060, -1948)
     assert segments["镍"]["totals"]["总计"] == (87493, -505)
@@ -160,7 +161,9 @@ def test_legacy_shfe_json_parses_exact_segments():
     assert segments["黄金"]["rows"] == {"上期所交割库": (90426, 0)}
     assert segments["黄金"]["totals"] == {}
     assert segments["中质含硫原油"]["totals"]["总计"] == (3464000, 0)
-    assert "铜(BC)" in segments
+    assert segments["铜(BC)"]["totals"] == {}
+    assert segments["铜(BC)"]["subtotals"] == {"上海": (13081, -252)}
+    assert "合计" not in segments["铜(BC)"]["rows"]
     assert segments["铝"]["totals"]["总计"] == (69484, 4742)
     assert segments["铝"]["totals"]["完税商品总计"] == (69484, 4742)
     assert segments["锌"]["totals"]["总计"] == (76861, 5108)
@@ -200,11 +203,11 @@ async def test_shfe_reads_route_by_publication_era_and_keep_exact_segments():
     async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as client:
         current = {
             symbol: await inventory.read_shfe(client, symbol, SHFE_DAY, _deadline())
-            for symbol in ("CU", "AU", "RB", "SC")
+            for symbol in ("CU", "AU", "RB", "SC", "BC")
         }
         legacy = {
             symbol: await inventory.read_shfe(client, symbol, SHFE_LEGACY_DAY, _deadline())
-            for symbol in ("CU", "AU", "RB", "SC")
+            for symbol in ("CU", "AU", "RB", "SC", "BC")
         }
     assert (current["CU"]["quantity"], current["CU"]["change"]) == (6053, -448)
     assert current["CU"]["segment"] == "铜"
@@ -216,12 +219,30 @@ async def test_shfe_reads_route_by_publication_era_and_keep_exact_segments():
     )
     assert (current["RB"]["quantity"], current["RB"]["segment"]) == (10058, "螺纹钢(仓库)")
     assert current["SC"]["unit"] == "桶"
+    assert (current["BC"]["quantity"], current["BC"]["basis"], current["BC"]["unit"]) == (427, "总计", "吨")
+    assert current["BC"]["data_as_of"] == SHFE_DAY.isoformat()
     assert all(item["status"] == "collected" for item in current.values())
     assert (legacy["CU"]["quantity"], legacy["CU"]["change"]) == (56965, 7135)
     assert legacy["CU"]["source_url"].endswith("20251117dailystock.dat")
     assert (legacy["AU"]["quantity"], legacy["AU"]["basis"]) == (90426, "上期所交割库")
     assert (legacy["RB"]["quantity"], legacy["RB"]["segment"]) == (86672, "螺纹钢仓库")
+    assert (legacy["BC"]["quantity"], legacy["BC"]["change"], legacy["BC"]["basis"]) == (13081, -252, "合计")
+    assert legacy["BC"]["data_as_of"] == SHFE_LEGACY_DAY.isoformat()
     assert all(item["status"] == "collected" for item in legacy.values())
+
+
+async def test_legacy_bonded_copper_never_picks_among_multiple_regional_subtotals():
+    report = json.loads(_fixture("shfe_dailystock_20251117.dat"))
+    rows = report["o_cursor"]
+    subtotal = next(
+        row for row in rows if row["VARNAME"].startswith("铜(BC)") and row["WHABBRNAME"].startswith("合计")
+    )
+    rows.append({**subtotal, "REGNAME": "广东$$Guangdong"})
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=report))
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await inventory.read_inventory(client, "BC", SHFE_LEGACY_DAY, _deadline())
+    assert result["status"] == "inventory_unavailable" and result["error_code"] == "invalid_source_data"
+    assert "quantity" not in result
 
 
 async def test_shfe_unit_mismatch_is_unavailable_without_a_quantity():
@@ -296,6 +317,28 @@ async def test_czce_non_trading_day_page_is_report_not_found():
         result = await inventory.read_czce(client, "SR", CZCE_DAY, _deadline())
     assert result["status"] == "inventory_unavailable"
     assert result["error_code"] == "report_not_found"
+
+
+async def test_czce_latest_tables_cover_new_registered_warrant_products(monkeypatch):
+    expected = {"PX": (0, 0), "PR": (168, 0), "SF": (5568, -21), "SM": (16302, -141), "RS": (23, 0)}
+    requested_urls = []
+
+    def serve(request):
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, content=_fixture("czce_whsheet_20261120.xlsx"))
+
+    transport = httpx.MockTransport(serve)
+    monkeypatch.setattr(
+        public_network, "async_client", lambda **kwargs: httpx.AsyncClient(transport=transport)
+    )
+
+    rows = await inventory.latest_exchange_tables(expected, CZCE_DAY)
+
+    assert requested_urls == [inventory.czce_report_url(CZCE_DAY)]
+    assert {symbol: (row["quantity"], row["change"]) for symbol, row in rows.items()} == expected
+    for row in rows.values():
+        assert (row["status"], row["unit"], row["data_as_of"]) == ("collected", "张", CZCE_DAY.isoformat())
+        assert row["source_url"] == requested_urls[0]
 
 
 async def test_uncovered_products_never_fetch_and_never_estimate(monkeypatch):
@@ -749,6 +792,7 @@ async def test_legacy_shfe_json_resolves_the_documented_segment_aliases():
 
 def test_warrant_registries_cover_exactly_the_public_catalog():
     assert set(inventory.SHFE_SEGMENTS) == set(inventory.SHFE_UNITS) == set(inventory.SHFE_JSON_SEGMENTS)
+    assert set(inventory.SHFE_SEGMENTS) == set(warehouse_receipts.TABLES)
     assert set(inventory.CZCE_SEGMENTS) <= set(PRODUCTS)
     assert set(inventory.COVERED).isdisjoint(inventory.UNCOVERED_REASONS)
     assert set(inventory.COVERED) | set(inventory.UNCOVERED_REASONS) == set(PRODUCTS)

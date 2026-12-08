@@ -14,7 +14,7 @@ from threading import Lock
 
 from . import config, futures_workspace, public_network
 from .market.chain import ProviderChain
-from .market.clock import MARKET_TZ, in_market_hours, market_timestamp
+from .market.clock import MARKET_TZ, adaptive_swr_ttls, in_market_hours, market_timestamp
 from .market.factory import get_chain
 from .market.models import KLine
 from .market.swr_cache import AsyncSWRCache
@@ -523,6 +523,9 @@ def extract_futures_wind_vane(linked: dict | None = None, limit: int = 8) -> lis
             "name": row.get("name") or symbol,
             "price": preview.get("close"),
             "change_pct": preview.get("change_pct"),
+            "roll_adjusted_change_pct": preview.get("roll_adjusted_change_pct"),
+            "roll_adjusted_ret_20d_pct": preview.get("roll_adjusted_ret_20d_pct"),
+            "roll_event_detected": preview.get("roll_event_detected", False),
             "pct_5y": preview.get("pct_5y"),
             "data_as_of": preview.get("data_as_of"),
             "basis_preview": basis,
@@ -587,7 +590,7 @@ async def fetch_market_thermometer():
         return {**await _load_market_thermometer(), "_cache_started": started}
 
     sources = _snapshot_sources()
-    fresh, swr = (25.0, 110.0) if in_market_hours(datetime.now(MARKET_TZ)) else (300.0, 1800.0)
+    fresh, swr = adaptive_swr_ttls(25.0, 110.0, now=datetime.now(MARKET_TZ))
     thermometer = await _THERMOMETER_SWR.get_or_fetch(
         (
             config.DATA_DIR,
@@ -610,7 +613,7 @@ async def fetch_market_thermometer():
 
 async def fetch_curated_etf_pool():
     sources = _snapshot_sources()
-    fresh, swr = (30.0, 110.0) if in_market_hours(datetime.now(MARKET_TZ)) else (300.0, 1800.0)
+    fresh, swr = adaptive_swr_ttls(30.0, 110.0, now=datetime.now(MARKET_TZ))
     result = await _ETF_POOL_SWR.get_or_fetch(
         (config.DATA_DIR, sources, _load_curated_etf_pool),
         fresh_ttl=fresh,

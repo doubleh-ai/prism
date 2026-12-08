@@ -1362,6 +1362,7 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
         elif name == "market_fundamentals":
             value, stale = await chain.get_fundamentals(data["ticker"])
         else:
+            from .market.kline_reads import _serialize_bar
             from .market.models import describe_kline
             from .market.provider import NoProviderAvailable
             from .market.tencent_provider import is_futures_continuous_ticker
@@ -1383,7 +1384,7 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
             value = {
                 "ticker": data["ticker"],
                 "period": data["period"],
-                "bars": [b.model_dump(exclude={"provenance"}) for b in bars],
+                "bars": [_serialize_bar(b, include_provenance=False) for b in bars],
                 **describe_kline(bars, stale=stale),
             }
             if is_futures_continuous_ticker(data["ticker"]):

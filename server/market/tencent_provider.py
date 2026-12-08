@@ -41,7 +41,7 @@ _SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"
 _EASTMONEY_FINANCIALS_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _EASTMONEY_FINANCIALS_COLUMNS = (
     "SECURITY_CODE,REPORT_DATE,REPORT_YEAR,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
-    "DJD_DEDUCTDPNP_YOY,PARENTNETPROFIT,ROEJQ,TOTAL_EQUITY_PK"
+    "DJD_DEDUCTDPNP_YOY,PARENTNETPROFIT,ROEJQ,TOTAL_EQUITY_PK,TOTALOPERATEREVE"
 )
 _QUARTER_BY_END = {(3, 31): 1, (6, 30): 2, (9, 30): 3, (12, 31): 4}
 _FINANCIALS_TIMEOUT = 2.5
@@ -306,7 +306,7 @@ def _fetch_sina_financial_indicators(tickers: list[str], timeout: float = 2.5) -
 
 
 def _compute_quarterly_inflection(rows: list[dict]) -> dict:
-    """Calculate quarterly profit comparisons and trailing ROE from cumulative disclosures."""
+    """Calculate quarterly profit comparisons, trailing ROE and trailing revenue."""
     quarters = {}
     for row in rows:
         try:
@@ -331,6 +331,16 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
 
     year, quarter = max(quarters)
     period, latest = quarters[year, quarter]
+
+    def trailing_total(field: str, current: float | None) -> float | None:
+        if current is None or quarter == 4:
+            return current
+        prior_annual = amount(year - 1, 4, field)
+        prior_ytd = amount(year - 1, quarter, field)
+        if prior_annual is None or prior_ytd is None:
+            return None
+        return _finite_float(current + prior_annual - prior_ytd)
+
     current = single_quarter(year, quarter)
     previous = single_quarter(year, quarter - 1) if quarter > 1 else single_quarter(year - 1, 4)
     prior_year = single_quarter(year - 1, quarter)
@@ -343,12 +353,9 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
 
     net_profit = _finite_float(latest.get("PARENTNETPROFIT"))
     roe = _finite_float(latest.get("ROEJQ"))
-    ttm_profit = net_profit if quarter == 4 else None
-    if quarter != 4 and net_profit is not None:
-        prior_annual_profit = amount(year - 1, 4, "PARENTNETPROFIT")
-        prior_ytd_profit = amount(year - 1, quarter, "PARENTNETPROFIT")
-        if prior_annual_profit is not None and prior_ytd_profit is not None:
-            ttm_profit = _finite_float(net_profit + prior_annual_profit - prior_ytd_profit)
+    ttm_profit = trailing_total("PARENTNETPROFIT", net_profit)
+    revenue = _finite_float(latest.get("TOTALOPERATEREVE"))
+    ttm_revenue = trailing_total("TOTALOPERATEREVE", revenue)
 
     equity = _finite_float(latest.get("TOTAL_EQUITY_PK"))
     if (equity is None or equity <= 0) and net_profit is not None and roe is not None:
@@ -361,7 +368,7 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
     )
     if roe_ttm is None and quarter == 4:
         roe_ttm = roe
-    return {
+    computed = {
         "latest_quarter": f"{year}Q{quarter}",
         "report_period": period,
         "deducted_net_profit_yoy_pct": round(yoy, 4) if yoy is not None else None,
@@ -371,6 +378,11 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
         "net_profit": net_profit,
         "roe": roe,
     }
+    if revenue is not None:
+        computed["revenue"] = revenue
+    if ttm_revenue is not None and ttm_revenue > 0:
+        computed["_ttm_revenue"] = ttm_revenue
+    return computed
 
 
 def _fetch_eastmoney_quarterly_batch(batch: list[str], timeout: float) -> dict[str, dict]:
@@ -815,12 +827,19 @@ class TencentProvider:
         retrieved_at = int(time.time())
         data_timestamp = market_timestamp(fields[30], "%Y%m%d%H%M%S") if len(fields) > 30 else None
         currency = fields[82].strip() if len(fields) > 82 and fields[82].strip() else "CNY"
+        ttm_revenue = financials.pop("_ttm_revenue", None)
+        ps_ttm = (
+            _finite_float(market_cap / ttm_revenue)
+            if market_cap is not None and market_cap > 0 and ttm_revenue is not None and ttm_revenue > 0
+            else None
+        )
         return Fundamentals(
             ticker=ticker,
             name=name,
             pe_ttm=pe_ttm,
             pe_static=pe_static,
             pb=pb,
+            ps_ttm=round(ps_ttm, 4) if ps_ttm is not None else None,
             market_cap=market_cap,
             timestamp=data_timestamp or retrieved_at,
             data_timestamp=data_timestamp,

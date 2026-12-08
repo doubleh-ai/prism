@@ -37,6 +37,8 @@ class Quote(BaseModel):
     data_kind: Literal["quote", "daily_close", "unknown"] = "unknown"
     source: str = Field(..., min_length=1, max_length=32)
     stale: bool = False  # True when served from expired cache after provider failure
+    suspect_tick: bool = False
+    anomaly_flags: list[str] = Field(default_factory=list)
 
 
 class KLineProvenance(BaseModel):
@@ -60,6 +62,11 @@ class KLine(BaseModel):
     turnover: float | None = Field(default=None, ge=0)  # traded CNY amount; None means unavailable
     adjustment: Literal["none", "qfq", "hfq", "unknown"] = "unknown"
     provenance: KLineProvenance | None = None
+    raw_open: float | None = None
+    raw_high: float | None = None
+    raw_low: float | None = None
+    raw_close: float | None = None
+    adj_factor: float | None = None
 
 
 def describe_kline(bars: list[KLine], *, stale: bool) -> dict:
@@ -125,6 +132,7 @@ class Fundamentals(BaseModel):
     original_source_url: str | None = None
     stale: bool = False
     source: str = Field(..., min_length=1, max_length=32)
+    notice_date: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SearchHit(BaseModel):

@@ -241,6 +241,12 @@
   App.renderKlineChart = function(container, kline) {
     if (typeof echarts === 'undefined') { container.innerHTML = '图表库未加载'; return; }
     if (this._klineChart) { try { this._klineChart.dispose(); } catch (e) {} this._klineChart = null; }
+    var subMode = this._klineSubPane || 'macd';
+    var hasOscPane = (subMode === 'macd' || subMode === 'kdj' || subMode === 'rsi');
+    if (container && container.classList) {
+      container.classList.remove('has-indicator-track', 'has-four-panes');
+      container.classList.toggle('has-sub-oscillator', hasOscPane);
+    }
     var chart = echarts.init(container, null, {renderer: 'canvas'});
     this._klineChart = chart;
     this._lastKline = kline;
@@ -261,16 +267,24 @@
       closes.push(+k.close);
     }
 
+    // ECharts measures minValueSpan as the distance between the two endpoint indices.
+    var minValueSpan = Math.min(16, Math.max(0, dates.length - 1));
+    var viewSpan = Math.min(dates.length, Math.max(minValueSpan + 1, Number(this._klineViewBars || this._currentKlineLimit || 120)));
+    var zStartVal = _clampKlineIdx(dates.length - viewSpan, dates.length);
+    var zEndVal = Math.max(0, dates.length - 1);
+    this._klineZoomBounds = {startValue: zStartVal, endValue: zEndVal, total: dates.length};
+
     var ma5 = _ma(closes, 5), ma10 = _ma(closes, 10), ma20 = _ma(closes, 20), ma60 = _ma(closes, 60);
     var vma5 = _ma(vols, 5), vma10 = _ma(vols, 10);
     var bollObj = _boll(closes, 20, 2);
     var macdObj = _macd(closes);
     var kdjObj = _kdj(kline);
     var rsi6 = _rsi(closes, 6), rsi12 = _rsi(closes, 12), rsi14 = _rsi(closes, 14), rsi24 = _rsi(closes, 24);
-    var chip = _chipProfile(kline);
-
-    this._lastQuantCheckup = _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, vma5, vma10, macdObj, rsi14, chip);
-    if (this._renderQuantCheckupDom) this._renderQuantCheckupDom();
+    var selfApp = this;
+    function updateQuantCheckup(chip) {
+      selfApp._lastQuantCheckup = _buildQuantCheckup(kline, closes, vols, ma5, ma10, ma20, ma60, vma5, vma10, macdObj, rsi14, chip);
+      if (selfApp._renderQuantCheckupDom) selfApp._renderQuantCheckupDom();
+    }
 
     var P = this._chartPalette();
     var overlays = this._indicatorOverlays || [];
@@ -354,7 +368,7 @@
       });
     }
 
-    var eventByIdx = {}, markData = [];
+    var eventByIdx = {}, eventMarks = [];
     var totalMarkers = markers.length;
     function addEvent(ev, fallbackName, fallbackColor) {
       var idx = tsIdx[ev.t];
@@ -367,7 +381,7 @@
       var tagTxt = ev.label || (isAbove ? 'S' : 'B');
       if (tagTxt === '▲') tagTxt = 'B';
       if (tagTxt === '▼') tagTxt = 'S';
-      markData.push({
+      eventMarks.push({
         name: '指标信号',
         coord: [dates[idx], anchorY],
         value: tagTxt,
@@ -403,29 +417,15 @@
       }
     }
 
-    var zoneData = [];
+    var indicatorZones = [];
     for (var zi = 0; zi < zones.length; zi++) {
       var zs = tsIdx[zones[zi].start], ze = tsIdx[zones[zi].end];
       if (zs != null && ze != null) {
         var zCol = zones[zi].bear ? 'rgba(38,166,154,0.085)' : 'rgba(245,158,11,0.085)';
-        zoneData.push([{xAxis: dates[zs], itemStyle: {color: zCol}}, {xAxis: dates[ze]}]);
+        indicatorZones.push([{xAxis: dates[zs], itemStyle: {color: zCol}}, {xAxis: dates[ze]}]);
       }
     }
-    if (this._klineVpocVisible !== false && chip) {
-      zoneData.push([
-        {yAxis: chip.vaLow, itemStyle: {color: 'rgba(139,92,246,0.055)'}},
-        {yAxis: chip.vaHigh}
-      ]);
-    }
 
-    var subMode = this._klineSubPane || 'macd';
-    var hasOscPane = (subMode === 'macd' || subMode === 'kdj' || subMode === 'rsi');
-    if (container && container.classList) {
-      container.classList.remove('has-indicator-track', 'has-four-panes');
-      container.classList.toggle('has-sub-oscillator', hasOscPane);
-    }
-
-    var selfApp = this;
     function barVolStats(idx) {
       idx = _clampKlineIdx(idx, kline.length);
       var liveQ = selfApp._currentQuote || null;
@@ -552,41 +552,33 @@
       return lines.join('<br>');
     }
 
-    var upHollowFill = document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('dark')
-      ? 'rgba(239,83,80,0.12)'
-      : 'rgba(214,51,47,0.10)';
-    var candleSeries = {
-      name: periodName,
-      type: 'candlestick',
-      barWidth: '66%',
-      barMinWidth: 2,
-      barMaxWidth: 13,
-      data: ohlc,
-      itemStyle: {
-        color: upHollowFill,
-        color0: P.fall,
-        borderColor: P.rise,
-        borderColor0: P.fall,
-        borderWidth: 1.35,
-        borderWidth0: 1.2
-      }
-    };
-    if (kline.length) {
-      var highIndex = 0, lowIndex = 0;
-      for (var hi = 1; hi < kline.length; hi++) {
+    function buildCandleAnnotations(startIdx, endIdx) {
+      var markData = eventMarks.slice(), markLines = [], zoneData = indicatorZones.slice();
+      if (!kline.length) return {chip: null, markData: markData, markLines: markLines, zoneData: zoneData};
+      startIdx = _clampKlineIdx(startIdx, kline.length);
+      endIdx = Math.max(startIdx, _clampKlineIdx(endIdx, kline.length));
+      var chip = _chipProfile(kline.slice(startIdx, endIdx + 1));
+      var highIndex = startIdx, lowIndex = startIdx;
+      for (var hi = startIdx + 1; hi <= endIdx; hi++) {
         if (Number(kline[hi].high) > Number(kline[highIndex].high)) highIndex = hi;
         if (Number(kline[hi].low) < Number(kline[lowIndex].low)) lowIndex = hi;
       }
-      var hiPos = highIndex > kline.length * 0.82 ? 'left' : (highIndex < kline.length * 0.12 ? 'right' : 'top');
-      var loPos = lowIndex > kline.length * 0.82 ? 'left' : (lowIndex < kline.length * 0.12 ? 'right' : 'bottom');
+      var span = Math.max(1, endIdx - startIdx);
+      var hiRatio = (highIndex - startIdx) / span, loRatio = (lowIndex - startIdx) / span;
+      var hiPos = hiRatio > 0.82 ? 'left' : (hiRatio < 0.12 ? 'right' : 'top');
+      var loPos = loRatio > 0.82 ? 'left' : (loRatio < 0.12 ? 'right' : 'bottom');
       markData.push({coord:[dates[highIndex], Number(kline[highIndex].high)], value:'高 ' + _num(kline[highIndex].high), symbol:'circle', symbolSize:4, itemStyle:{color:P.txt}, label:{show:true, position:hiPos, distance:4, fontSize:9.5, color:P.txt, formatter:'{c}'}});
       markData.push({coord:[dates[lowIndex], Number(kline[lowIndex].low)], value:'低 ' + _num(kline[lowIndex].low), symbol:'circle', symbolSize:4, itemStyle:{color:P.txt}, label:{show:true, position:loPos, distance:4, fontSize:9.5, color:P.txt, formatter:'{c}'}});
       var latestClose = Number(kline[kline.length - 1].close);
       var priorClose = kline.length > 1 ? Number(kline[kline.length - 2].close) : Number(kline[0].open);
-      var markLines = [
+      markLines.push(
         {name:'最新 ' + _num(latestClose), yAxis:latestClose, lineStyle:{color:latestClose >= priorClose ? P.rise : P.fall, opacity:.75}}
-      ];
-      if (this._klineVpocVisible !== false && chip && chip.vpoc) {
+      );
+      if (selfApp._klineVpocVisible !== false && chip) {
+        zoneData.push([
+          {yAxis: chip.vaLow, itemStyle: {color: 'rgba(139,92,246,0.055)'}},
+          {yAxis: chip.vaHigh}
+        ]);
         markLines.push({
           name: '筹码峰 ' + _num(chip.vpoc),
           yAxis: chip.vpoc,
@@ -594,8 +586,8 @@
           label: {position: 'insideStartTop', color: '#a78bfa', fontSize: 9.5, formatter: '{b}'}
         });
       }
-      var priv = this._privateStockAnnotations;
-      if (priv && this._normalizeTicker && priv.ticker === this._normalizeTicker(this._currentTicker)) {
+      var priv = selfApp._privateStockAnnotations;
+      if (priv && selfApp._normalizeTicker && priv.ticker === selfApp._normalizeTicker(selfApp._currentTicker)) {
         if (priv.costPrice > 0) {
           var pnlPct = ((latestClose - priv.costPrice) / priv.costPrice * 100);
           markLines.push({
@@ -622,28 +614,51 @@
           });
         }
       }
-      candleSeries.markLine = {
+      return {chip: chip, markData: markData, markLines: markLines, zoneData: zoneData};
+    }
+
+    var annotations = buildCandleAnnotations(zStartVal, zEndVal);
+    updateQuantCheckup(annotations.chip);
+    var upHollowFill = document.documentElement && document.documentElement.classList && document.documentElement.classList.contains('dark')
+      ? 'rgba(239,83,80,0.12)'
+      : 'rgba(214,51,47,0.10)';
+    var candleSeries = {
+      name: periodName,
+      type: 'candlestick',
+      barWidth: '66%',
+      barMinWidth: 2,
+      barMaxWidth: 13,
+      data: ohlc,
+      itemStyle: {
+        color: upHollowFill,
+        color0: P.fall,
+        borderColor: P.rise,
+        borderColor0: P.fall,
+        borderWidth: 1.35,
+        borderWidth0: 1.2
+      },
+      markPoint: {data: annotations.markData},
+      markLine: {
         symbol:['none','none'], silent:true,
         lineStyle:{type:'dashed', width:1},
         label:{show:true, position:'insideEndTop', color:P.txt, fontSize:9.5, formatter:'{b}'},
-        data: markLines
-      };
-    }
-    if (markData.length) candleSeries.markPoint = {data: markData};
-    if (zoneData.length) candleSeries.markArea = {silent: true, itemStyle: {color: 'rgba(96,165,250,.08)'}, data: zoneData};
+        data: annotations.markLines
+      },
+      markArea: {silent: true, itemStyle: {color: 'rgba(96,165,250,.08)'}, data: annotations.zoneData}
+    };
 
     var grids, xAxes, yAxes, zoomAxis;
     if (hasOscPane) {
       grids = [
-        {left: 16, right: 56, top: 8, height: '57%'},
-        {left: 16, right: 56, top: '68%', height: '12%'},
-        {left: 16, right: 56, top: '83%', height: '11%'}
+        {left: 16, right: 56, top: 8, height: '55%'},
+        {left: 16, right: 56, top: '66%', height: '11%'},
+        {left: 16, right: 56, top: '80%', height: '11%'}
       ];
       zoomAxis = [0, 1, 2];
     } else {
       grids = [
-        {left: 16, right: 56, top: 8, height: '72%'},
-        {left: 16, right: 56, top: '83%', height: '11%'}
+        {left: 16, right: 56, top: 8, height: '69%'},
+        {left: 16, right: 56, top: '80%', height: '11%'}
       ];
       zoomAxis = [0, 1];
     }
@@ -718,11 +733,6 @@
       }
     }
 
-    var viewSpan = Math.min(dates.length, Math.max(12, Number(this._klineViewBars || this._currentKlineLimit || 120)));
-    var zStartVal = Math.max(0, dates.length - viewSpan);
-    var zEndVal = Math.max(0, dates.length - 1);
-    this._klineZoomBounds = {startValue: zStartVal, endValue: zEndVal, total: dates.length};
-
     chart.setOption({
       animation: false,
       backgroundColor: 'transparent',
@@ -751,7 +761,7 @@
           xAxisIndex: zoomAxis,
           startValue: zStartVal,
           endValue: zEndVal,
-          minValueSpan: Math.min(16, Math.max(2, dates.length)),
+          minValueSpan: minValueSpan,
           zoomOnMouseWheel: true,
           moveOnMouseMove: true,
           moveOnMouseWheel: false
@@ -762,6 +772,11 @@
 
     updateKlineHud(dates.length - 1);
     this._refreshKlineHudLatest = function() { updateKlineHud(dates.length - 1); };
+    function zoomIndex(value, percent, fallback) {
+      var index = typeof value === 'string' ? dateIdx[value] : value;
+      if (!Number.isFinite(index) && Number.isFinite(percent)) index = percent * (dates.length - 1) / 100;
+      return Number.isFinite(index) ? _clampKlineIdx(index, dates.length) : fallback;
+    }
     if (typeof chart.on === 'function') {
       chart.on('updateAxisPointer', function(ev) {
         var ai = ev && ev.axesInfo && ev.axesInfo[0];
@@ -773,17 +788,26 @@
       chart.on('globalout', function() {
         updateKlineHud(dates.length - 1);
       });
-      chart.on('datazoom', function() {
-        try {
-          var opt = chart.getOption();
-          if (opt && opt.dataZoom && opt.dataZoom[0]) {
-            selfApp._klineZoomBounds = {
-              startValue: opt.dataZoom[0].startValue,
-              endValue: opt.dataZoom[0].endValue,
-              total: dates.length
-            };
-          }
-        } catch (e) {}
+      chart.on('datazoom', function(ev) {
+        if (selfApp._klineChart !== chart || !dates.length) return;
+        var opt = typeof chart.getOption === 'function' ? chart.getOption() : null;
+        var zoom = (opt && opt.dataZoom && opt.dataZoom[0]) || (ev && ev.batch ? ev.batch[0] : ev);
+        if (!zoom) return;
+        var startIdx = zoomIndex(zoom.startValue, zoom.start, zStartVal);
+        var endIdx = Math.max(startIdx, zoomIndex(zoom.endValue, zoom.end, zEndVal));
+        selfApp._klineZoomBounds = {startValue: startIdx, endValue: endIdx, total: dates.length};
+        // Toolbar actions can update the shared bounds before ECharts emits datazoom.
+        if (startIdx === zStartVal && endIdx === zEndVal) return;
+        var next = buildCandleAnnotations(startIdx, endIdx);
+        chart.setOption({series: [{
+          name: periodName,
+          markPoint: {data: next.markData},
+          markLine: {data: next.markLines},
+          markArea: {data: next.zoneData}
+        }]});
+        zStartVal = startIdx;
+        zEndVal = endIdx;
+        updateQuantCheckup(next.chip);
       });
     }
 

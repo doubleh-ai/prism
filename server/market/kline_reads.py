@@ -10,9 +10,11 @@ from .clock import MARKET_TZ
 from .factory import get_chain
 from .models import KLine, PriceAdjustment, describe_kline
 from .provider import NoProviderAvailable, ProviderError
-from .series_store import effective_kline_adjustment
+from .series_store import bar_date, effective_kline_adjustment, is_index_symbol
 
 _BATCH_SECONDS = 24
+_RAW_PRICE_TIMEOUT = 4.0
+_RAW_FIELDS = ("raw_open", "raw_high", "raw_low", "raw_close", "adj_factor")
 
 
 def _valid_bar(bar: KLine) -> bool:
@@ -23,16 +25,83 @@ def _valid_bar(bar: KLine) -> bool:
     )
 
 
-async def ashare_kline(symbol: str, period: str, limit: int, adjustment: PriceAdjustment = "none") -> dict:
+def _serialize_bar(bar: KLine, *, include_provenance: bool = True) -> dict:
+    payload = bar.model_dump(mode="json", exclude=None if include_provenance else {"provenance"})
+    if payload["raw_close"] is None and payload["adj_factor"] is None:
+        for field in _RAW_FIELDS:
+            if payload[field] is None:
+                del payload[field]
+    return payload
+
+
+async def _attach_unadjusted_prices(
+    chain,
+    symbol: str,
+    mcp_period: str,
+    limit: int,
+    bars: list[KLine],
+    effective_adjustment: PriceAdjustment,
+    *,
+    deadline: float | None = None,
+) -> list[KLine]:
+    if effective_adjustment not in {"qfq", "hfq"} or not bars or is_index_symbol(symbol):
+        return bars
+    now = asyncio.get_running_loop().time()
+    raw_deadline = now + _RAW_PRICE_TIMEOUT
+    if deadline is not None:
+        raw_deadline = min(deadline, raw_deadline)
+    if raw_deadline <= now:
+        return bars
+    try:
+        async with asyncio.timeout_at(raw_deadline):
+            raw_bars, _, _ = await chain.get_kline_with_cache(
+                symbol, period=mcp_period, limit=limit, adjustment="none"
+            )
+        by_date = {
+            bar_date(bar): bar for bar in raw_bars if bar.adjustment not in {"qfq", "hfq"} and _valid_bar(bar)
+        }
+    except Exception:
+        return bars
+
+    paired = []
+    for bar in bars:
+        raw = by_date.get(bar_date(bar))
+        if raw is not None:
+            bar = bar.model_copy(
+                update={
+                    "raw_open": raw.open,
+                    "raw_high": raw.high,
+                    "raw_low": raw.low,
+                    "raw_close": raw.close,
+                    "adj_factor": round(bar.close / raw.close, 6),
+                }
+            )
+        paired.append(bar)
+    return paired
+
+
+async def ashare_kline(
+    symbol: str,
+    period: str,
+    limit: int,
+    adjustment: PriceAdjustment = "none",
+    *,
+    deadline: float | None = None,
+) -> dict:
     provider_period = {"daily": "1d", "weekly": "1w", "monthly": "1m"}[period]
     effective_adjustment = effective_kline_adjustment(symbol, adjustment)
+    chain = get_chain()
     try:
-        raw, stale, cache_hit = await get_chain().get_kline_with_cache(
-            symbol, period=provider_period, limit=limit, adjustment=effective_adjustment
-        )
+        async with asyncio.timeout_at(deadline):
+            raw, stale, cache_hit = await chain.get_kline_with_cache(
+                symbol, period=provider_period, limit=limit, adjustment=effective_adjustment
+            )
     except (NoProviderAvailable, ProviderError):
         raw, stale, cache_hit = [], False, False
     bars = sorted((bar for bar in raw if _valid_bar(bar)), key=lambda bar: bar.timestamp)[-limit:]
+    bars = await _attach_unadjusted_prices(
+        chain, symbol, provider_period, limit, bars, effective_adjustment, deadline=deadline
+    )
     return _kline_payload(symbol, period, adjustment, effective_adjustment, bars, stale, cache_hit)
 
 
@@ -51,7 +120,7 @@ def _kline_payload(symbol, period, adjustment, effective_adjustment, bars, stale
             "data_as_of": data_as_of,
             "timezone": "Asia/Shanghai",
             "units": {"price": "CNY", "volume": "shares", "turnover": "CNY"},
-            "bars": [bar.model_dump(mode="json") for bar in bars],
+            "bars": [_serialize_bar(bar) for bar in bars],
             "provenance": provenance,
         }
     )
@@ -65,8 +134,8 @@ async def ashare_kline_batch(
 
     async def read(symbol: str) -> dict:
         try:
-            async with asyncio.timeout_at(deadline), slots:
-                return await ashare_kline(symbol, period, limit, adjustment)
+            async with slots:
+                return await ashare_kline(symbol, period, limit, adjustment, deadline=deadline)
         except TimeoutError:
             return {
                 **_kline_payload(

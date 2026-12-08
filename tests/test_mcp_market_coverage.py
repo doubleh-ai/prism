@@ -1,20 +1,36 @@
 """Offline coverage at the web, Native Agent and read-only MCP interfaces."""
 
 import json
+from collections import OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from server import capabilities, futures_spot_history, internal_tokens, mcp_provider
+from server import (
+    capabilities,
+    futures_basis,
+    futures_inventory,
+    futures_spot_history,
+    internal_tokens,
+    mcp_provider,
+    warehouse_receipts,
+)
 from server.agent.tools import PLATFORM_TOOLS
 from server.database import get_db
+from server.market import tencent_provider
+from server.market.cache import MarketCache
+from server.market.chain import ProviderChain
 from server.market.clock import MARKET_TZ
 from server.market.models import Fundamentals
 from server.market.provider import ProviderNotFound
 from server.work_lifecycle import Manager
+
+FIXTURES = Path(__file__).with_name("fixtures")
 
 
 @pytest.fixture
@@ -317,6 +333,70 @@ async def test_fundamentals_preserve_zero_reporting_period_and_chain_freshness(
     ]
 
 
+async def test_mcp_fundamentals_calculates_ps_ttm_from_cumulative_revenue(client, mcp_headers, monkeypatch):
+    year = datetime.now(MARKET_TZ).year - 2
+    financials = {
+        "600519": [
+            (f"{year}-09-30", 600_000_000),
+            (f"{year - 1}-12-31", 900_000_000),
+            (f"{year - 1}-09-30", 500_000_000),
+        ],
+        "600000": [(f"{year}-12-31", 500_000_000)],
+        "600030": [(f"{year}-12-31", 0)],
+        "601288": [(f"{year}-03-31", 200_000_000), (f"{year - 1}-12-31", 900_000_000)],
+        "600036": [(f"{year}-12-31", 400_000_000)],
+    }
+
+    def quotes(symbols, timeout):
+        market_cap_yi = {
+            "600519": "23.456789",
+            "600000": "20",
+            "600030": "20",
+            "601288": "20",
+            "600036": "",
+        }
+        result = {}
+        for code in symbols:
+            if code in market_cap_yi:
+                fields = [""] * 46
+                fields[1], fields[39], fields[45] = code, "20", market_cap_yi[code]
+                result[code] = fields
+        return result
+
+    def eastmoney(request, timeout):
+        params = parse_qs(urlsplit(request.full_url).query)
+        assert "TOTALOPERATEREVE" in params["columns"][0].split(",")
+        rows = [
+            {"SECURITY_CODE": code, "REPORT_DATE": period, "TOTALOPERATEREVE": revenue}
+            for code, quarters in financials.items()
+            if f'"{code}"' in params["filter"][0]
+            for period, revenue in quarters
+        ]
+        return json.dumps({"result": {"data": rows}}).encode()
+
+    monkeypatch.setattr(tencent_provider, "_FINANCIALS_CACHE", OrderedDict())
+    monkeypatch.setattr(tencent_provider, "_fetch_tencent_quotes", quotes)
+    monkeypatch.setattr(
+        tencent_provider, "_fetch_sina_financial_indicators", lambda *_: {"600000": {"revenue": 0.0}}
+    )
+    monkeypatch.setattr(tencent_provider, "_fetch_public", eastmoney)
+    chain = ProviderChain([tencent_provider.TencentProvider()], MarketCache())
+    monkeypatch.setattr(mcp_provider, "get_chain", lambda: chain)
+
+    result = await _mcp(client, mcp_headers, "ashare_fundamentals", {"symbols": [*financials, "600999"]})
+
+    assert result["ok"]
+    assert result["data"]["unavailable_symbols"] == ["600999"]
+    q3, q4, zero, incomplete, no_market_cap = result["data"]["items"]
+    assert (q3["revenue"], q3["ps_ttm"], q3["reporting_period"]) == (600_000_000, 2.3457, f"{year}-09-30")
+    assert q3["reporting_period_expired"] is q3["stale"] is True
+    assert (q4["revenue"], q4["ps_ttm"]) == (0, 4)
+    assert (zero["revenue"], incomplete["revenue"], no_market_cap["revenue"]) == (0, 200_000_000, 400_000_000)
+    assert all("revenue" not in row["unavailable_fields"] for row in result["data"]["items"])
+    for row in (zero, incomplete, no_market_cap):
+        assert row["ps_ttm"] is None and "ps_ttm" in row["unavailable_fields"]
+
+
 @pytest.mark.parametrize("collected", [True, False])
 async def test_spot_history_publishes_verified_glass_basis_and_missing_dates(monkeypatch, collected):
     monkeypatch.setattr(futures_spot_history, "_CACHE", {})
@@ -554,6 +634,90 @@ async def test_mcp_futures_snapshot_falls_back_to_collected_warehouse_receipt(
     else:
         assert data["observation_dates"] == [warehouse_date, market_date]
         assert data["date_alignment"] == "mixed"
+
+
+@pytest.mark.parametrize("symbol", ["BU", "PX"])
+async def test_mcp_snapshot_preserves_official_zero_quantities(client, mcp_headers, monkeypatch, symbol):
+    day = date(2026, 11, 20)
+    if symbol == "BU":
+        receipt = warehouse_receipts.parse_report(
+            (FIXTURES / "shfe_dailystock_20261120.html").read_bytes(), symbol, day
+        )
+        unit, source_url = "吨", warehouse_receipts.report_url(day)
+    else:
+        workbook = (FIXTURES / "czce_whsheet_20261120.xlsx").read_bytes()
+        monkeypatch.setattr(futures_inventory, "_CACHE", {})
+        monkeypatch.setattr(futures_inventory, "_today", lambda: day)
+        monkeypatch.setattr(futures_inventory, "_fetch", AsyncMock(return_value=workbook))
+        monkeypatch.setattr(mcp_provider.futures_workspace, "peek_cached_universe", lambda: None)
+        receipt = {"status": "not_covered"}
+        unit, source_url = "张", futures_inventory.czce_report_url(day)
+    monkeypatch.setattr(
+        mcp_provider.futures,
+        "snapshot",
+        AsyncMock(return_value={"symbol": symbol, "status": "partial", "warehouse_receipt": receipt}),
+    )
+
+    response = await _mcp(client, mcp_headers, "futures_snapshot", {"symbol": symbol})
+
+    assert response["ok"]
+    report = response["data"]["warehouse_receipt"]
+    assert report["status"] == "collected"
+    assert report["quantity"] == 0 and type(report["quantity"]) is int
+    assert report["report_date"] == report["data_as_of"] == day.isoformat()
+    assert report["unit"] == unit and report["source_url"] == source_url
+
+
+@pytest.mark.parametrize(
+    ("symbol", "price", "unit", "spread"),
+    [
+        ("FG", 980.0, "元/吨", 95.0),
+        ("LH", 9330.0, "元/吨", 115.0),
+        ("JD", 4250.0, "元/500千克", 1064.0),
+    ],
+)
+async def test_mcp_spot_history_replays_verified_unit_conversions(
+    client, mcp_headers, monkeypatch, symbol, price, unit, spread
+):
+    data_date, missing_date = "2026-11-20", "2026-11-19"
+    table = (FIXTURES / "ppi_sf_20261120.html").read_bytes()
+    empty = (
+        (FIXTURES / "ppi_sf_20261121_empty.html")
+        .read_text()
+        .replace("2026年11月21日", "2026年11月19日")
+        .encode()
+    )
+    pages = {
+        futures_basis.page_url(date.fromisoformat(data_date)): table,
+        futures_basis.page_url(date.fromisoformat(missing_date)): empty,
+    }
+
+    async def table_page(_client, url, _deadline):
+        return pages[url]
+
+    monkeypatch.setattr(futures_basis, "_table_page", table_page)
+    monkeypatch.setattr(futures_spot_history, "_CACHE", {})
+    result = await _mcp(
+        client,
+        mcp_headers,
+        "futures_spot_history",
+        {"symbol": symbol, "start_date": missing_date, "end_date": data_date, "limit": 10},
+    )
+
+    assert result["ok"]
+    data = result["data"]
+    (item,) = data["items"]
+    assert (item["date"], item["price"], item["unit"], item["source"]) == (
+        data_date,
+        price,
+        unit,
+        futures_spot_history.SOURCE_NAME,
+    )
+    (aligned,) = data["aligned_basis"]
+    assert (aligned["date"], aligned["basis"], aligned["unit"]) == (data_date, spread, unit)
+    assert [(row["date"], row["status"]) for row in data["missing_dates"]] == [
+        (missing_date, "no_publication")
+    ]
 
 
 async def test_mcp_spot_history_items_use_series_unit_and_source_defaults(client, mcp_headers, monkeypatch):

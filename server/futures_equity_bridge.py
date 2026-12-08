@@ -75,9 +75,9 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         id="nonferrous",
         name="有色金属冶炼与加工链",
         industry_category="有色金属",
-        upstream_futures=("AO",),
+        upstream_futures=("CU", "AO"),
         midstream_margins=("al_ao_margin",),
-        downstream_futures=("CU", "BC", "AL", "AD", "ZN", "PB", "NI", "SN", "SS"),
+        downstream_futures=("AL", "BC", "AD", "ZN", "PB", "NI", "SN", "SS"),
         equities=(
             EquityAnchor("601899", "紫金矿业", "全球铜金矿业龙头", "upstream"),
             EquityAnchor("600362", "江西铜业", "铜冶炼与加工龙头", "midstream"),
@@ -142,9 +142,9 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         upstream_futures=("SC", "PG", "MA", "PX", "BZ"),
         midstream_margins=("mto_spread", "px_ta_margin"),
         downstream_futures=(
+            "TA",
             "LU",
             "FU",
-            "TA",
             "PF",
             "PR",
             "EG",
@@ -295,7 +295,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         id="pulp_paper",
         name="林浆纸与特种纸包装链",
         industry_category="轻工制造",
-        upstream_futures=("LG", "SP"),
+        upstream_futures=("SP", "LG"),
         midstream_margins=(),
         downstream_futures=(),
         equities=(
@@ -350,7 +350,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         industry_category="农牧饲渔",
         upstream_futures=("C", "CF", "SR"),
         midstream_margins=(),
-        downstream_futures=("CS", "RR", "CY"),
+        downstream_futures=("CY", "CS", "RR"),
         equities=(
             EquityAnchor("000998", "隆平高科", "稻谷与玉米种业", "upstream"),
             EquityAnchor("600359", "新农开发", "棉种与棉花种植加工", "upstream"),

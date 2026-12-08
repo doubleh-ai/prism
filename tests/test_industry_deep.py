@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
 
 def test_f10_profile_parsing_and_60d_lead_lag_correlation(monkeypatch):
     from server import industry_deep, public_network
+    from server.database import get_db
+
+    industry_deep.init_industry_deep_db()
+    with get_db() as db:
+        db.execute(
+            "INSERT INTO stock_f10_profile_cache VALUES (?, ?, ?)",
+            ["000977", json.dumps({"fetched_v": 3, "report_date": "2025-12-31"}), time.time()],
+        )
 
     fake_biz = {
         "zygcfx": [
@@ -35,7 +44,7 @@ def test_f10_profile_parsing_and_60d_lead_lag_correlation(monkeypatch):
         ],
         "jyps": [{"BUSINESS_REVIEW": "报告期内AI服务器需求持续高增，液冷整机批量交付北美及国内互联网客户。"}],
     }
-    fake_surv = {"jbzl": [{"EM2016": "信息技术-计算机硬件-PC、服务器及硬件"}]}
+    fake_surv = {"jbzl": [{"EM2016": " 信息技术 - 计算机硬件 - - 计算机硬件 - PC、服务器及硬件 "}]}
     fake_conc = {
         "ssbk": [
             {"BOARD_NAME": "深股通"},
@@ -72,6 +81,7 @@ def test_f10_profile_parsing_and_60d_lead_lag_correlation(monkeypatch):
     monkeypatch.setattr(public_network, "sync_client", lambda **kw: _FakeClient())
     prof = industry_deep.fetch_f10_business_profile("000977")
     assert prof["fetched"] is True
+    assert prof["fetched_v"] == 4
     assert prof["report_date"] == "2026-06-30"
     assert prof["em_industry"] == "信息技术-计算机硬件-PC、服务器及硬件"
     assert prof["products"][0]["name"] == "服务器及部件"
@@ -98,6 +108,21 @@ def test_f10_profile_parsing_and_60d_lead_lag_correlation(monkeypatch):
     corr = industry_deep.compute_60d_chain_correlations("000977", ["002463", "601138"])
     assert corr["by_ticker"]["002463"]["leads_self"] is True
     assert corr["by_ticker"]["601138"]["corr_60d"] >= 0.95
+
+
+def test_f10_cached_industry_deduplicates_only_adjacent_levels():
+    from server import industry_deep
+    from server.database import get_db
+
+    cached = {"fetched_v": 4, "em_industry": " 电子设备 - 消费电子设备 -- 消费电子设备 - 电子设备 "}
+    industry_deep.init_industry_deep_db()
+    with get_db() as db:
+        db.execute(
+            "INSERT INTO stock_f10_profile_cache VALUES (?, ?, ?)",
+            ["000977", json.dumps(cached, ensure_ascii=False), time.time()],
+        )
+    profile = industry_deep.fetch_f10_business_profile("000977")
+    assert profile["em_industry"] == "电子设备-消费电子设备-电子设备"
 
 
 @pytest.mark.asyncio

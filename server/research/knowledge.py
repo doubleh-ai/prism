@@ -1,26 +1,99 @@
-"""A live, owned claim index with versioned human review and correction links.
-
-Every persisted research claim is discoverable; no latest-200 cutoff or copied
-private text index. Review never rewrites the historical report or certifies a
-model claim as fact. Retrieval checks permissions, expiry and correction state.
-"""
+"""Owner-scoped historical claims with search, review and correction links."""
 
 from __future__ import annotations
 
 import json
+import math
+import sqlite3
 import time
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import Field, model_validator
 
+from .. import config
 from ..auth import require_active_account, require_auth, verify_csrf
 from ..database import get_db
+from ..market.cache import MarketCache, provider_cache_key
 from ..request_validation import ClosedModel, canonical_instant, clean_text, read_model_body
+from .entity_aliases import expand_query_terms, resolve_entity_symbol
+from .ledger import _decimal
 
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 STATES = {"candidate", "reviewed", "disputed", "retracted"}
+_FTS_TABLE = "research_claims_fts"
+_FTS_COLUMNS = "rowid,claim_id,run_id,statement,entities_text,metric"
+_FTS_TRIGGERS = ("research_claim_fts_insert", "research_claim_fts_delete", "research_claim_fts_update")
+
+
+def _fts_values(alias):
+    payload = f"CASE WHEN json_valid({alias}.payload) THEN {alias}.payload ELSE '{{}}' END"
+    return (
+        f"{alias}.rowid,{alias}.claim_id,{alias}.run_id,"
+        f"coalesce(json_extract({payload},'$.statement'),''),"
+        f"coalesce((SELECT group_concat(value,' ') FROM json_each({payload},'$.entities') WHERE type='text'),''),"
+        f"coalesce(json_extract({payload},'$.metric'),'')"
+    )
+
+
+def _init_claim_fts(db) -> bool:
+    installed = (
+        db.execute(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN (?,?,?,?)",
+            (_FTS_TABLE, *_FTS_TRIGGERS),
+        ).fetchone()[0]
+        == 4
+    )
+    try:
+        if installed:
+            db.execute("SELECT rowid FROM research_claims_fts LIMIT 0")
+            return True
+        db.execute("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS research_claims_fts
+            USING fts5(claim_id UNINDEXED, run_id UNINDEXED, statement, entities_text, metric, tokenize='unicode61')
+        """)
+    except sqlite3.OperationalError as error:
+        if "no such module: fts5" not in str(error).lower():
+            raise
+        if installed:
+            # The database may have been opened with a SQLite build without FTS5.
+            for trigger in _FTS_TRIGGERS:
+                db.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        return False
+
+    insert = f"INSERT INTO research_claims_fts({_FTS_COLUMNS}) VALUES ({_fts_values('NEW')})"
+    delete = "DELETE FROM research_claims_fts WHERE rowid=OLD.rowid"
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_claim_fts_insert AFTER INSERT ON research_claims BEGIN
+                {insert};
+            END
+        """)
+        db.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_claim_fts_delete AFTER DELETE ON research_claims BEGIN
+                {delete};
+            END
+        """)
+        db.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS research_claim_fts_update AFTER UPDATE ON research_claims BEGIN
+                {delete};
+                {insert};
+            END
+        """)
+        # Rebuild once on installation or after restoring missing triggers.
+        db.execute("DELETE FROM research_claims_fts")
+        db.execute(f"""
+            INSERT INTO research_claims_fts({_FTS_COLUMNS})
+            SELECT {_fts_values("c")} FROM research_claims c
+        """)
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    return True
 
 
 def init_knowledge_db():
@@ -47,6 +120,10 @@ def init_knowledge_db():
             DELETE FROM knowledge_uses WHERE owner=OLD.username;
         END;
         """)
+        claims_exist = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='research_claims'"
+        ).fetchone()
+        return bool(claims_exist and _init_claim_fts(db))
 
 
 def _owner(request):
@@ -57,14 +134,19 @@ def _owner(request):
     return owner
 
 
-_SELECT = (
-    "SELECT c.rowid AS sequence,c.claim_id,c.run_id,c.payload,r.payload AS run_payload,"
+_CLAIM_COLUMNS = (
+    "c.rowid AS sequence,c.claim_id,c.run_id,c.payload,r.payload AS run_payload,"
     "v.version,v.state,v.note,v.valid_until,v.superseded_by,v.updated_at "
+)
+_CLAIM_FROM = (
     "FROM research_claims c JOIN research_runs r ON r.run_id=c.run_id "
     "LEFT JOIN knowledge_reviews v ON v.claim_id=c.claim_id AND v.owner=r.username "
+)
+_CLAIM_VISIBLE = (
     "WHERE r.username=? AND (r.conv_id IS NULL OR EXISTS(SELECT 1 FROM conversations conv "
     "WHERE conv.id=r.conv_id AND conv.username=r.username AND conv.deleted_at IS NULL)) "
 )
+_SELECT = "SELECT " + _CLAIM_COLUMNS + _CLAIM_FROM + _CLAIM_VISIBLE
 
 
 def _row(db, owner, claim_id):
@@ -72,6 +154,66 @@ def _row(db, owner, claim_id):
     if row is None:
         raise HTTPException(404, "知识条目不存在或不可访问")
     return row
+
+
+def _cached_claim_observation(claim: dict, field: str) -> dict | None:
+    entities = claim.get("entities")
+    if not isinstance(entities, list):
+        return None
+    symbols = {
+        symbol for entity in entities if isinstance(entity, str) and (symbol := resolve_entity_symbol(entity))
+    }
+    if len(symbols) != 1:
+        return None
+    symbol = symbols.pop()
+    cache = MarketCache()
+    method = "quote" if field == "price" else "fundamentals"
+    snapshots = []
+    for provider in config.MARKET_PROVIDERS:
+        with suppress(sqlite3.Error, OSError, ValueError):
+            value, _ = cache.get_stale(provider_cache_key(method, provider, symbol))
+            if isinstance(value, dict) and value.get(field) is not None and not value.get("suspect_tick"):
+                snapshots.append(value)
+
+    def timestamp(value):
+        stamp = value.get("data_timestamp") or value.get("timestamp")
+        return stamp if type(stamp) is int else 0
+
+    return max(snapshots, key=timestamp, default=None)
+
+
+def evaluate_claim_observation_drift(claim: dict, latest_quote: dict | None = None) -> dict | None:
+    """Compare recorded values to an available observation without writing history."""
+    metric = claim.get("metric")
+    if metric not in ("price", "stop_price", "target_price", "pe_ttm"):
+        return None
+    recorded = _decimal(claim.get("value"))
+    if recorded is None:
+        return None
+    field = "pe_ttm" if metric == "pe_ttm" else "price"
+    observation = latest_quote if latest_quote is not None else _cached_claim_observation(claim, field)
+    if (
+        not isinstance(observation, dict)
+        or observation.get("suspect_tick")
+        or observation.get("anomaly_flags")
+    ):
+        return None
+    observed = _decimal(observation.get(field))
+    if observed is None or (field == "price" and observed <= 0):
+        return None
+    if field == "price" and claim.get("currency") and claim["currency"] != observation.get("currency", "CNY"):
+        return None
+    drift = float((observed - recorded) / abs(recorded) * 100) if recorded else None
+    breached = (metric == "stop_price" and observed <= recorded) or (
+        metric == "target_price" and observed >= recorded
+    )
+    return {
+        "observed_value": float(observed),
+        "recorded_value": float(recorded),
+        "drift_pct": round(drift, 4) if drift is not None and math.isfinite(drift) else None,
+        "threshold_breached": breached,
+        "advisory_only": True,
+    }
 
 
 def _present(row, *, now=None):
@@ -126,24 +268,72 @@ def _present(row, *, now=None):
         "target": {"view": "reports", "run_id": row["run_id"]},
         "semantic_status": "owner_reviewed" if effective == "reviewed" else "unreviewed",
         "model_review": advisory,
+        "market_drift_advisory": evaluate_claim_observation_drift(claim),
     }
+
+
+def _match_expression(terms):
+    return " OR ".join(
+        '"' + term.replace(chr(0), " ").replace('"', '""') + '"'
+        for term in terms
+        if any(char.isalnum() for char in term)
+    )
+
+
+def _indexed_rows(db, match, clause, params, before, limit):
+    cursor = ""
+    if before is not None:
+        cursor = (
+            "WHERE coalesce((score,-sequence) > (SELECT score,-sequence FROM ranked WHERE sequence=?), "
+            "sequence<?) "
+        )
+        params = [*params, before, before]
+    return db.execute(
+        f"""
+        WITH matches AS MATERIALIZED (
+            SELECT rowid, claim_id, bm25(research_claims_fts, 0, 0, 1, 2, 1) AS relevance
+            FROM research_claims_fts WHERE research_claims_fts MATCH ?
+        ), ranked AS (
+            SELECT {_CLAIM_COLUMNS}, matches.relevance * CASE
+                WHEN v.superseded_by IS NOT NULL OR v.state IN ('disputed','retracted') THEN 0.25
+                WHEN v.state='reviewed' AND (v.valid_until IS NULL OR julianday(v.valid_until)>julianday('now'))
+                    THEN 1.5
+                ELSE 1.0 END AS score
+            {_CLAIM_FROM}
+            JOIN matches ON matches.rowid=c.rowid AND matches.claim_id=c.claim_id
+            {_CLAIM_VISIBLE} {clause}
+        )
+        SELECT * FROM ranked {cursor}ORDER BY score, sequence DESC LIMIT ?
+        """,
+        [match, *params, limit],
+    ).fetchall()
+
+
+def _like_rows(db, terms, clause, params, before, limit):
+    if terms:
+        patterns = []
+        for term in terms:
+            for text in dict.fromkeys((term, json.dumps(term, ensure_ascii=True)[1:-1])):
+                escaped = text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                patterns.append("%" + escaped + "%")
+        predicates = ["c.payload LIKE ? ESCAPE '\\'"] * len(patterns)
+        clause += " AND (" + " OR ".join(predicates) + ")"
+        params = [*params, *patterns]
+    if before is not None:
+        clause += " AND c.rowid<?"
+        params = [*params, before]
+    return db.execute(_SELECT + clause + " ORDER BY c.rowid DESC LIMIT ?", [*params, limit]).fetchall()
 
 
 def search(owner, *, query="", before=None, limit=30, exclude_run_id=None, reusable_only=False):
     if type(query) is not str or len(query) > 160 or type(limit) is not int or not 1 <= limit <= 100:
         raise HTTPException(422, "知识检索参数无效")
-    init_knowledge_db()
+    if before is not None and (type(before) is not int or before < 1):
+        raise HTTPException(422, "分页参数无效")
+    indexed = init_knowledge_db()
+    terms = expand_query_terms(query)
     params = [owner]
     clause = ""
-    if query.strip():
-        escaped = query.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        clause += " AND c.payload LIKE ? ESCAPE '\\'"
-        params.append("%" + escaped + "%")
-    if before is not None:
-        if type(before) is not int or before < 1:
-            raise HTTPException(422, "分页参数无效")
-        clause += " AND c.rowid<?"
-        params.append(before)
     if exclude_run_id:
         clause += " AND c.run_id<>?"
         params.append(exclude_run_id)
@@ -155,9 +345,11 @@ def search(owner, *, query="", before=None, limit=30, exclude_run_id=None, reusa
         params.append(datetime.now(UTC).isoformat().replace("+00:00", "Z"))
     with get_db() as db:
         require_active_account(db, owner)
-        rows = db.execute(
-            _SELECT + clause + " ORDER BY c.rowid DESC LIMIT ?", [*params, limit + 1]
-        ).fetchall()
+        rows = []
+        if indexed and (match := _match_expression(terms)):
+            rows = _indexed_rows(db, match, clause, params, before, limit + 1)
+        if not rows:
+            rows = _like_rows(db, terms, clause, params, before, limit + 1)
     return {
         "items": [_present(row) for row in rows[:limit]],
         "next_cursor": rows[limit - 1]["sequence"] if len(rows) > limit else None,

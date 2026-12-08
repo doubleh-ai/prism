@@ -14,7 +14,7 @@ from pydantic import TypeAdapter
 from .. import config
 from ..database import sqlite_file_signature as _file_signature
 from .clock import MARKET_TZ
-from .models import KLine, PriceAdjustment
+from .models import Fundamentals, KLine, PriceAdjustment
 
 _KLINE_LIST = TypeAdapter(list[KLine])
 
@@ -32,6 +32,10 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS spot_days (
         symbol TEXT, trade_date TEXT, observation TEXT NOT NULL,
         PRIMARY KEY (symbol, trade_date)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS pit_fundamentals (
+        symbol TEXT, as_of TEXT, summary TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+        PRIMARY KEY (symbol, as_of)
     ) WITHOUT ROWID""",
 )
 _INITIALIZATION_LOCK = threading.Lock()
@@ -191,3 +195,22 @@ class SeriesStore:
         with _L1_LOCK:
             for cache_key in [entry for entry in _SPOT_L1 if entry[:2] == prefix]:
                 _SPOT_L1.pop(cache_key)
+
+    def read_pit_fundamentals(self, symbol: str, as_of: date, saved_after: int) -> Fundamentals | None:
+        with self._connection() as db:
+            row = db.execute(
+                """SELECT summary FROM pit_fundamentals WHERE symbol=? AND as_of=? AND fetched_at>=?""",
+                (symbol, as_of.isoformat(), saved_after),
+            ).fetchone()
+        return Fundamentals.model_validate_json(row[0]) if row else None
+
+    def write_pit_fundamentals(
+        self, symbol: str, as_of: date, summary: Fundamentals, fetched_at: int
+    ) -> None:
+        with self._connection() as db:
+            db.execute(
+                """INSERT INTO pit_fundamentals VALUES (?, ?, ?, ?)
+                   ON CONFLICT(symbol, as_of) DO UPDATE SET summary=excluded.summary, fetched_at=excluded.fetched_at
+                   WHERE excluded.fetched_at>=pit_fundamentals.fetched_at""",
+                (symbol, as_of.isoformat(), summary.model_dump_json(), fetched_at),
+            )

@@ -20,7 +20,7 @@ from weakref import WeakValueDictionary
 
 from ..work_adapters import async_work
 from ..work_lifecycle import WorkHandle, get_manager
-from .cache import MarketCache
+from .cache import MarketCache, provider_cache_key
 from .clock import MARKET_TZ
 from .models import Fundamentals, KLine, KLineProvenance, PriceAdjustment, Quote, SearchHit
 from .provider import (
@@ -38,6 +38,7 @@ from .series_store import (
     latest_settled_weekday,
     market_now,
 )
+from .tick_sanity import inspect_quote_sanity
 
 log = logging.getLogger("stock-app")
 _DAILY_SESSION_START = clock_time(9, 30)
@@ -81,16 +82,7 @@ class ProviderChain:
         self._inflight: dict[str, WorkHandle] = {}
         self._series_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
 
-    def _cache_key(self, method: str, provider_name: str, *parts: str) -> str:
-        # Pre-normalization Tencent quotes used lots / 10k CNY, including stale cache.
-        if method == "quote" and provider_name == "tencent":
-            method = "quote-shares-cny"
-        # Old AKShare bars may have silently dropped dates with missing amount.
-        if method == "kline-v3" and provider_name == "akshare":
-            method = "kline-v4"
-        if method == "fundamentals":
-            method = "fundamentals-v2"
-        return f"{method}:{provider_name}:" + ":".join(parts)
+    _cache_key = staticmethod(provider_cache_key)
 
     async def _coalesce(self, key: str, runner):
         """Run ``runner()``; if another caller is already running for ``key``,
@@ -132,6 +124,7 @@ class ProviderChain:
         ``invoke`` is called as ``await invoke(provider)``.
         """
         last_err: Exception | None = None
+        suspect = None
 
         for p in self.providers:
             try:
@@ -144,82 +137,96 @@ class ProviderChain:
                 log.warning(f"market provider {p.name} failed: {type(e).__name__}: {e}")
                 last_err = e
                 continue
-            # Success — cache the JSON-shaped value
             key = self._cache_key(method, p.name, *cache_parts)
             ttl = self.ttls.get(ttl_attr, 60)
+            if method == "quote" and isinstance(result, Quote):
+                quote = result.model_copy(update={"stale": False, "source": p.name})
+                if (quarantined := self._quarantine_quote(quote, key)) is not None:
+                    suspect = suspect or quarantined
+                    continue
+                self.cache.set(key, quote.model_dump(), ttl=ttl)
+                return quote, False
+
+            # Success — cache the JSON-shaped value
             try:
                 payload = json.loads(result.model_dump_json())
             except Exception:
                 payload = result
             self.cache.set(key, payload, ttl=ttl)
             # Pydantic re-validate so we return the typed model with stale=False
-            if isinstance(result, Quote):
-                return Quote(**{**payload, "stale": False, "source": p.name}), False
             if isinstance(result, Fundamentals):
                 return Fundamentals(**{**payload, "stale": False, "source": p.name}), False
             return result, False
 
+        if method == "quote":
+            if (cached := self._cached_quote(cache_parts[0], stale=True)) is not None:
+                return cached, True
+            if suspect is not None:
+                return suspect, False
+
         # All providers failed — try stale cache (any provider that had a value)
-        for p in self.providers:
-            key = self._cache_key(method, p.name, *cache_parts)
-            val, _ = self.cache.get_stale(key)
-            if val is not None:
-                if method == "quote":
-                    return Quote(**{**val, "stale": True}), True
-                if method == "fundamentals":
-                    return Fundamentals(**{**val, "stale": True}), True
-                return val, True
+        else:
+            for p in self.providers:
+                key = self._cache_key(method, p.name, *cache_parts)
+                val, _ = self.cache.get_stale(key)
+                if val is not None:
+                    if method == "fundamentals":
+                        return Fundamentals(**{**val, "stale": True}), True
+                    return val, True
         raise NoProviderAvailable(f"all providers failed: {[p.name for p in self.providers]}") from last_err
 
-    def _fresh_quote(self, ticker: str) -> Quote | None:
+    def _read_clean_quote(self, key: str, *, stale: bool) -> Quote | None:
+        read = self.cache.get_stale if stale else self.cache.get
+        try:
+            value, _ = read(key)
+            if value is not None:
+                quote = Quote.model_validate(value)
+                if not (quote.suspect_tick or quote.anomaly_flags or inspect_quote_sanity(quote)):
+                    return quote.model_copy(update={"stale": stale})
+        except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error) as error:
+            log.warning("market quote cache read failed for %s: %s", key, error)
+        return None
+
+    def _cached_quote(self, ticker: str, *, stale: bool) -> Quote | None:
         for p in self.providers:
             key = self._cache_key("quote", p.name, ticker)
-            val, _ = self.cache.get(key)
-            if val is not None:
-                return Quote(**{**val, "stale": False})
+            if (quote := self._read_clean_quote(key, stale=stale)) is not None:
+                return quote
         return None
+
+    def _quarantine_quote(self, quote: Quote, key: str) -> Quote | None:
+        previous = self._read_clean_quote(key, stale=True)
+        flags = list(dict.fromkeys([*quote.anomaly_flags, *inspect_quote_sanity(quote, prev_quote=previous)]))
+        if not (flags or quote.suspect_tick):
+            return None
+        log.warning("market quote quarantined from %s for %s: %s", quote.source, quote.ticker, flags)
+        return quote.model_copy(update={"suspect_tick": True, "anomaly_flags": flags})
 
     @async_work("market")
     async def get_quote(self, ticker: str) -> tuple[Quote, bool]:
-        quote = self._fresh_quote(ticker)
+        quote = self._cached_quote(ticker, stale=False)
         if quote is not None:
             return quote, False
         # Coalesce concurrent identical requests through one upstream call.
         co_key = f"quote:{ticker}"
-        try:
-            return await self._coalesce(
-                co_key,
-                lambda: self._with_failover(
-                    "quote",
-                    (ticker,),
-                    lambda p: p.get_quote(ticker),
-                    "quote",
-                ),
-            )
-        except NoProviderAvailable:
-            # All providers failed — try stale cache, marking stale=True
-            for p in self.providers:
-                key = self._cache_key("quote", p.name, ticker)
-                val, _ = self.cache.get_stale(key)
-                if val is not None:
-                    return Quote(**{**val, "stale": True}), True
-            raise
+        return await self._coalesce(
+            co_key,
+            lambda: self._with_failover("quote", (ticker,), lambda p: p.get_quote(ticker), "quote"),
+        )
 
     @async_work("market")
     async def get_quotes_batch(self, tickers: list[str]) -> dict[str, dict]:
         symbols = list(dict.fromkeys(tickers))
         results = {}
         for symbol in symbols:
-            try:
-                quote = self._fresh_quote(symbol)
-            except (ValueError, TypeError, sqlite3.Error):
-                continue
+            quote = self._cached_quote(symbol, stale=False)
             if quote is not None:
                 results[symbol] = quote.model_dump()
 
         remaining = [symbol for symbol in symbols if symbol not in results]
         ttl = self.ttls.get("quote", 60)
         batch_attempted = False
+        suspects = {}
         for p in self.providers:
             if not remaining:
                 break
@@ -238,8 +245,12 @@ class ProviderChain:
                 quote = quotes.get(symbol)
                 if not isinstance(quote, Quote):
                     continue
-                payload = quote.model_copy(update={"stale": False, "source": p.name}).model_dump()
+                quote = quote.model_copy(update={"stale": False, "source": p.name})
                 key = self._cache_key("quote", p.name, symbol)
+                if (quarantined := self._quarantine_quote(quote, key)) is not None:
+                    suspects.setdefault(symbol, quarantined)
+                    continue
+                payload = quote.model_dump()
                 try:
                     self.cache.set(key, payload, ttl=ttl)
                 except (ValueError, TypeError, sqlite3.Error) as e:
@@ -257,7 +268,8 @@ class ProviderChain:
                     quote, _ = await self.get_quote(symbol)
                 return symbol, quote.model_dump()
             except Exception:
-                return symbol, {"error": "unavailable"}
+                quote = self._cached_quote(symbol, stale=True) or suspects.get(symbol)
+                return symbol, quote.model_dump() if quote is not None else {"error": "unavailable"}
 
         results.update(await asyncio.gather(*(_one(symbol) for symbol in remaining)))
         return {symbol: results[symbol] for symbol in symbols}
