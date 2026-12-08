@@ -177,7 +177,7 @@ docker run -d --name prism \
 
 ### 启用只读 MCP
 
-自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 22 项只读工具。工具包括批量 K 线、ETF 实时 IOPV 与折溢价率、盘中分时量能节奏与市场情绪、单季扣非与 ROE 拐点财务摘要、融资与资金流、期货期限结构与仓单/现货基差、事件雷达宏观主题资产映射，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
+自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 22 项只读工具。工具包括批量 K 线、ETF 实时 IOPV 与折溢价率、盘中分时量能节奏与市场情绪、单季扣非与 ROE 拐点财务摘要、融资与资金流、期货期限结构与仓单/现货基差、事件雷达宏观主题资产映射，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。配置令牌后，高频查询默认启用有效期内内存 SWR 缓存并按交易时段定时预热常用传感器（上海交易日 09:15–15:15 每 75 秒、其余时段每 15 分钟，维护排空时自动暂停；设置 `PRISM_DISABLE_MCP_WARMER=1` 可关闭后台预热），缓存命中完整保留原始观测日期与缺数标记。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
 
 日 K 线与已定稿的现货历史保存在 `STOCK_DATA_DIR` 对应数据目录的 SQLite 缓存，可跨进程重启复用。指数复权请求按原始点位读取，结果标明请求与实际使用的复权方式。
 
@@ -200,6 +200,7 @@ docker run -d --name prism \
 | `STOCK_DATA_DIR` | SQLite 数据库与本地缓存目录 | 推荐设置 |
 | `ADMIN_USER` / `ADMIN_PASS` | 首次启动自动创建的初始登录账号（也可使用 `scripts/create_user.py`） | 首次启动 |
 | `PRISM_TUSHARE_TOKEN` | 可选 Tushare Pro Token，补充期货扩展量化数据复核 | 可选 |
+| `PRISM_MCP_READ_TOKEN` / `PRISM_DISABLE_MCP_WARMER` | 可选独立只读 MCP Bearer 令牌（32–512 位 ASCII）；配置后默认启用定时传感器预热，设 `PRISM_DISABLE_MCP_WARMER=1` 可关闭预热 | 可选 |
 | `PRISM_WECOM_CORP_ID` / `PRISM_WECOM_CALLBACK_TOKEN` / `PRISM_WECOM_ENCODING_AES_KEY` | 可选企业微信「微信插件」应用接收消息回调凭证，支持个人微信直接长按转发入库圈内情报池 | 可选（也可在管理台在线配置） |
 | `WECHAT_MP_APP_ID` / `WECHAT_MP_APP_SECRET` / `WECHAT_MP_TOKEN` / `WECHAT_MP_TEMPLATE_ID` | 微信公众号一对一模板消息凭证。`WECHAT_MP_CLICK_URL` 和 `WECHAT_MP_ACCOUNT_LABEL` 分别设置消息跳转链接和公众号名称 | 可选，管理配置优先 |
 | `PRISM_COOKIE_SECURE` / `PRISM_ALLOWED_ORIGINS` | 生产 HTTPS Cookie 保护与允许的浏览器 Origin 白名单 | 生产推荐 |

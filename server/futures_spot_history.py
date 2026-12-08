@@ -28,6 +28,7 @@ import sqlite3
 import time
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from threading import Lock
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -35,6 +36,7 @@ import httpx
 from . import futures, futures_basis, public_network
 from .data_availability import source_failure
 from .market.series_store import SeriesStore
+from .work_lifecycle import get_manager
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 log = logging.getLogger("stock-app")
@@ -54,7 +56,7 @@ DOC_PAGE_ROWS = 200
 TOTAL_SECONDS = 45
 REQUEST_SECONDS = 8
 CLIENT_TIMEOUT = 8
-_FETCH_SLOTS = 2
+_FETCH_SLOTS = 8
 _RATIO_TOLERANCE = (0.5, 2.0)
 _MISSING_DATE_REASONS = {
     "no_publication": "来源当日未发布现期表数据",
@@ -75,7 +77,8 @@ NOTICE = (
 _CACHE_TTL = futures_basis._CACHE_TTL
 _CACHE_PARTIAL_TTL = futures_basis._CACHE_PARTIAL_TTL
 _STATIC_TTL = futures_basis._STATIC_TTL
-_CACHE: dict[tuple[str, str, str, str], tuple[float, int, dict]] = {}
+_CACHE: dict[tuple, tuple[float, int, dict]] = {}
+_CACHE_LOCK = Lock()
 
 #: Spot unit printed for each mapped product. The daily table's ``单位:元/吨``
 #: banner is not reliable (gold is 元/克, silver 元/千克, glass 元/平方米), so
@@ -204,21 +207,34 @@ def _identity(symbol: str, requested: str) -> dict:
     }
 
 
-def _remember(key: tuple[str, str, str, str], ttl: int, value: dict) -> None:
-    if len(_CACHE) >= 128:
-        _CACHE.pop(next(iter(_CACHE)))
-    _CACHE[key] = (time.monotonic(), ttl, copy.deepcopy(value))
+def _remember(key: tuple, ttl: int, value: dict) -> dict:
+    entry = (time.monotonic(), ttl, copy.deepcopy(value))
+    with _CACHE_LOCK:
+        if key not in _CACHE and len(_CACHE) >= 128:
+            _CACHE.pop(next(iter(_CACHE)))
+        _CACHE[key] = entry
+    return value
 
 
-def _cached(key: tuple[str, str, str, str]) -> dict | None:
-    cached = _CACHE.get(key)
-    if cached is None:
-        return None
-    stamp, ttl, value = cached
-    if time.monotonic() - stamp < ttl:
-        return {**copy.deepcopy(value), "cached": True}
-    _CACHE.pop(key, None)
-    return None
+def _cached(key: tuple) -> dict | None:
+    with _CACHE_LOCK:
+        cached = _CACHE.get(key)
+        if cached is None:
+            return None
+        stamp, ttl, value = cached
+        if time.monotonic() - stamp >= ttl:
+            _CACHE.pop(key, None)
+            return None
+    result = copy.deepcopy(value)
+    result["cached"] = True
+    if result["status"] == "collected":
+        result["cache_hit"] = True
+    return result
+
+
+def reset_spot_cache_for_tests() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _unavailable(
@@ -295,7 +311,7 @@ async def _read_day(client, semaphore: asyncio.Semaphore, symbol: str, day: date
                 raw = await futures_basis._table_page(
                     client, url, min(deadline, loop.time() + REQUEST_SECONDS)
                 )
-            parsed = await asyncio.to_thread(futures_basis.parse_basis_page, raw, day)
+            parsed = await get_manager().run_blocking("market", futures_basis.parse_basis_page, raw, day)
             break
         except futures_basis._Challenge:
             return {
@@ -448,7 +464,17 @@ async def history(
     if start > end:
         raise ValueError("开始日期不能晚于结束日期")
     store = SeriesStore()
-    cache_key = (str(store.path), requested.strip().upper(), start.isoformat(), end.isoformat())
+    cache_key = (
+        store.path,
+        requested,
+        start,
+        end,
+        today,
+        _read_day,
+        public_network.async_client,
+        futures_basis._table_page,
+        futures_basis.parse_basis_page,
+    )
     cached = _cached(cache_key)
     if cached is not None:
         return cached
@@ -818,7 +844,7 @@ async def history(
         "cached": cache_hit,
         "cache_hit": cache_hit,
     }
-    return value
+    return _remember(cache_key, _CACHE_TTL, value)
 
 
 def history_document(series: dict):

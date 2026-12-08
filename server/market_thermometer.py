@@ -5,13 +5,20 @@ import math
 import re
 import time
 import urllib.request
+from collections import OrderedDict
 from contextlib import suppress
+from copy import deepcopy
 from datetime import datetime, timedelta
 from statistics import mean
+from threading import Lock
 
-from . import futures_workspace
-from .market.clock import MARKET_TZ, market_timestamp
-from .market.tencent_provider import TencentProvider, _decode_gbk, _fetch_public, _sina_symbol
+from . import config, futures_workspace, public_network
+from .market.chain import ProviderChain
+from .market.clock import MARKET_TZ, in_market_hours, market_timestamp
+from .market.factory import get_chain
+from .market.models import KLine
+from .market.swr_cache import AsyncSWRCache
+from .market.tencent_provider import _decode_gbk, _fetch_public, _sina_symbol
 from .work_lifecycle import get_manager
 
 INDEXES = {"sh000001": "上证指数", "sh000300": "沪深300", "sz399006": "创业板指", "sz399001": "深证成指"}
@@ -38,8 +45,18 @@ ETF_POOL = (
 _T0 = {"518880", "518800", "159934", "159937", "159941", "159920", "159980", "159981", "159985"}
 _T0_PREFIXES = ("513", "1595", "1596", "511", "159001", "159003", "159005")
 _QUOTE_URL = "https://qt.gtimg.cn/q="
-_CACHE = {}
+_QUOTE_L1: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
+_QUOTE_L1_LOCK = Lock()
+_QUOTE_L1_SIZE = 4096
+_OBS_KLINE_CACHE: OrderedDict[tuple, tuple[float, tuple[KLine, ...]]] = OrderedDict()
+_OBS_KLINE_LOCK = Lock()
+_OBS_KLINE_TTL = 1800.0
+_OBS_KLINE_SIZE = 512
+_GET_KLINE_WITH_CACHE = ProviderChain.get_kline_with_cache
+_THERMOMETER_SWR = AsyncSWRCache(max_entries=16)
+_ETF_POOL_SWR = AsyncSWRCache(max_entries=16)
 _HISTORY_TIMEOUT = 20
+_BREADTH_WAIT_SECONDS = 2.0
 _FUTURES_BENCHMARKS = ("IF", "IC", "IM", "IH", "AU", "CU", "SC", "RB", "M", "I")
 
 
@@ -182,20 +199,67 @@ def _fetch_quotes(symbols):
     return out
 
 
-async def fetch_autopilot_quotes(symbols: list[str]) -> dict[str, dict]:
-    """Read bounded batches of public equity, index, and ETF quotes."""
-    if not symbols:
-        return {}
-    valid = tuple(dict.fromkeys(s for s in symbols if re.fullmatch(r"(?:sh|sz|bj)?[0-9]{6}", s)))
-    if not valid:
-        return {}
+async def _fetch_quote_batches(symbols):
     batches = await asyncio.gather(
         *(
-            get_manager().run_blocking("market", _fetch_quotes, valid[i : i + 50])
-            for i in range(0, len(valid), 50)
+            get_manager().run_blocking("market", _fetch_quotes, symbols[i : i + 50])
+            for i in range(0, len(symbols), 50)
         )
     )
     return {symbol: quote for batch in batches for symbol, quote in batch.items()}
+
+
+async def fetch_autopilot_quotes(symbols: list[str]) -> dict[str, dict]:
+    """Read bounded batches of public equity, index, and ETF quotes."""
+    valid = tuple(dict.fromkeys(s for s in symbols if re.fullmatch(r"(?:sh|sz|bj)?[0-9]{6}", s)))
+    if not valid:
+        return {}
+    if len({_sina_symbol(symbol) for symbol in valid}) < len(valid):
+        # Preserve the source parser's batching when multiple spellings share an exchange alias.
+        return await _fetch_quote_batches(valid)
+
+    # Function objects keep source overrides isolated even if Python would reuse their ids.
+    source = (
+        _fetch_quotes,
+        _fetch_public,
+        public_network.sync_client,
+        urllib.request.urlopen,
+        public_network.delegated(),
+    )
+    now = time.monotonic()
+    ttl = 3.0 if in_market_hours(datetime.now(MARKET_TZ)) else 15.0
+    quotes, missing = {}, []
+    with _QUOTE_L1_LOCK:
+        for symbol in valid:
+            key = (*source, symbol)
+            entry = _QUOTE_L1.get(key)
+            if entry is not None and now - entry[0] <= ttl:
+                _QUOTE_L1.move_to_end(key)
+                quotes[symbol] = deepcopy(entry[1])
+            else:
+                missing.append(symbol)
+    if missing:
+        fetched = await _fetch_quote_batches(missing)
+        now = time.monotonic()
+        with _QUOTE_L1_LOCK:
+            for symbol, quote in fetched.items():
+                if quote.get("status") == "available":
+                    key = (*source, symbol)
+                    _QUOTE_L1[key] = (now, deepcopy(quote))
+                    _QUOTE_L1.move_to_end(key)
+                    if len(_QUOTE_L1) > _QUOTE_L1_SIZE:
+                        _QUOTE_L1.popitem(last=False)
+        quotes.update(fetched)
+    return {symbol: quotes[symbol] for symbol in valid if symbol in quotes}
+
+
+def reset_thermometer_caches_for_tests() -> None:
+    with _QUOTE_L1_LOCK:
+        _QUOTE_L1.clear()
+    with _OBS_KLINE_LOCK:
+        _OBS_KLINE_CACHE.clear()
+    _THERMOMETER_SWR.clear()
+    _ETF_POOL_SWR.clear()
 
 
 def _t0_flag(symbol: str) -> bool | None:
@@ -207,12 +271,51 @@ def _t0_flag(symbol: str) -> bool | None:
         return None
 
 
+async def _prior_day_bars(symbol, quote_date, history_limit, deadline, history_slots):
+    try:
+        chain = get_chain()
+        method = chain.get_kline_with_cache
+    except Exception:
+        return ()
+    cache_key = None
+    if getattr(method, "__func__", None) is _GET_KLINE_WITH_CACHE:
+        # A different chain or method must never reuse these bars.
+        cache_key = (config.DATA_DIR, chain, _GET_KLINE_WITH_CACHE, symbol, quote_date, history_limit)
+        now = time.monotonic()
+        with _OBS_KLINE_LOCK:
+            entry = _OBS_KLINE_CACHE.get(cache_key)
+            if entry is not None and now - entry[0] <= _OBS_KLINE_TTL:
+                _OBS_KLINE_CACHE.move_to_end(cache_key)
+                return entry[1]
+    try:
+        async with asyncio.timeout_at(deadline), history_slots:
+            bars, stale, _ = await method(symbol, period="1d", limit=history_limit, adjustment="none")
+    except Exception:
+        return ()
+    rows = tuple(
+        bar
+        for bar in bars
+        if math.isfinite(bar.close)
+        and bar.close > 0
+        and datetime.fromtimestamp(bar.timestamp, MARKET_TZ).date().isoformat() < quote_date
+    )
+    if cache_key is not None and rows and not stale:
+        last_day = datetime.fromtimestamp(rows[-1].timestamp, MARKET_TZ).date()
+        if (datetime.fromisoformat(quote_date).date() - last_day).days > 7:
+            return rows
+        with _OBS_KLINE_LOCK:
+            _OBS_KLINE_CACHE[cache_key] = (time.monotonic(), rows)
+            _OBS_KLINE_CACHE.move_to_end(cache_key)
+            if len(_OBS_KLINE_CACHE) > _OBS_KLINE_SIZE:
+                _OBS_KLINE_CACHE.popitem(last=False)
+    return rows
+
+
 async def _observations(items, *, history_limit=22):
     symbols = [symbol for symbol, _ in items]
     quotes = await fetch_autopilot_quotes(symbols)
-    adapter = TencentProvider()
     deadline = asyncio.get_running_loop().time() + _HISTORY_TIMEOUT
-    history_slots = asyncio.Semaphore(8)
+    history_slots = asyncio.Semaphore(16)
 
     async def row(symbol, name):
         quote = quotes.get(symbol, {})
@@ -239,19 +342,8 @@ async def _observations(items, *, history_limit=22):
         }
         if not quote:
             return result
-        try:
-            async with asyncio.timeout_at(deadline), history_slots:
-                bars = await adapter.get_kline(_sina_symbol(symbol), limit=history_limit)
-        except Exception:
-            bars = []
         quote_date = (quote.get("data_as_of") or "")[:10]
-        rows = [
-            bar
-            for bar in bars
-            if math.isfinite(bar.close)
-            and bar.close > 0
-            and datetime.fromtimestamp(bar.timestamp, MARKET_TZ).date().isoformat() < quote_date
-        ]
+        rows = await _prior_day_bars(symbol, quote_date, history_limit, deadline, history_slots)
         if not rows:
             return result
         latest = rows[-1]
@@ -331,16 +423,37 @@ def _with_etf_divergences(thermometer):
     return {**thermometer, "smart_money_divergences": signals}
 
 
-async def fetch_market_thermometer():
-    from .market_breadth import fetch_breadth_summary, summarize_breadth
+async def _bounded_breadth_summary():
+    from . import market_breadth
 
-    cached = _CACHE.get("thermometer")
-    if cached and time.monotonic() - cached[0] < (120 if cached[1].get("up_count") is not None else 5):
-        return _with_etf_divergences({"breadth_summary": summarize_breadth(None), **cached[1]})
+    refresh = get_manager().start("market", lambda _lease: market_breadth.fetch_breadth_summary())
+    waiter = asyncio.create_task(refresh.wait_result())
+    try:
+        done, _ = await asyncio.wait({waiter}, timeout=_BREADTH_WAIT_SECONDS)
+        return waiter.result() if done else market_breadth.last_breadth_summary()
+    finally:
+        # The handle shields the running refresh so dropping this waiter does not stop it.
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+def _with_breadth(thermometer, breadth):
+    return {
+        **thermometer,
+        "up_count": breadth["advancers"],
+        "down_count": breadth["decliners"],
+        "limit_up_count": breadth["limit_up_count"],
+        "limit_down_count": breadth["limit_down_count"],
+        "breadth_summary": breadth,
+    }
+
+
+async def _load_market_thermometer():
     indexes, wind_vane, breadth = await asyncio.gather(
         _observations(list(INDEXES.items())),
         get_manager().run_blocking("market", extract_futures_wind_vane),
-        fetch_breadth_summary(),
+        _bounded_breadth_summary(),
     )
     primary = indexes[:3]
     available = [row for row in primary if row["status"] == "available" and row["above_ma20"] is not None]
@@ -368,21 +481,15 @@ async def fetch_market_thermometer():
         "indexes": [{**row, "close": row["price"]} for row in primary],
         "turnover_yi": turnover,
         "vol_vs_mavol5_ratio": ratio,
-        "up_count": breadth["advancers"],
-        "down_count": breadth["decliners"],
-        "limit_up_count": breadth["limit_up_count"],
-        "limit_down_count": breadth["limit_down_count"],
-        "breadth_summary": breadth,
         "futures_wind_vane": wind_vane,
     }
-    _CACHE["thermometer"] = (time.monotonic(), result)
-    return _with_etf_divergences(result)
+    return _with_breadth(result, breadth)
 
 
 def _linked_futures():
     # universe uses in-process observations and cached series, with no forced refresh.
     try:
-        return {row["symbol"]: row for row in futures_workspace.universe(include_basis=True)["products"]}
+        return {row["symbol"]: row for row in futures_workspace.cached_universe_with_basis()["products"]}
     except Exception:
         return {}
 
@@ -428,32 +535,91 @@ def extract_futures_wind_vane(linked: dict | None = None, limit: int = 8) -> lis
     return result
 
 
-async def fetch_curated_etf_pool():
-    cached = _CACHE.get("etf")
-    if cached and time.monotonic() - cached[0] < 180:
-        result = cached[1]
-    else:
-        rows, linked = await asyncio.gather(
-            _observations([(code, name) for code, name, _ in ETF_POOL], history_limit=1260),
-            get_manager().run_blocking("market", _linked_futures),
+async def _load_curated_etf_pool():
+    rows, linked = await asyncio.gather(
+        _observations([(code, name) for code, name, _ in ETF_POOL], history_limit=1260),
+        get_manager().run_blocking("market", _linked_futures),
+    )
+    result = []
+    for row, (code, _, future) in zip(rows, ETF_POOL, strict=True):
+        contract = linked.get(future, {})
+        preview = contract.get("quote_preview") or {}
+        basis = contract.get("basis_preview") or {"status": "unavailable"}
+        result.append(
+            {
+                **row,
+                "t0_eligible": classify_ashare_instrument(code)["t0"],
+                "zero_stamp_duty": True,
+                "linked_future": future,
+                "futures_pct_5y": preview.get("pct_5y"),
+                "futures_data_as_of": preview.get("data_as_of"),
+                "futures_basis": basis,
+            }
         )
-        result = []
-        for row, (code, _, future) in zip(rows, ETF_POOL, strict=True):
-            contract = linked.get(future, {})
-            preview = contract.get("quote_preview") or {}
-            basis = contract.get("basis_preview") or {"status": "unavailable"}
-            result.append(
-                {
-                    **row,
-                    "t0_eligible": classify_ashare_instrument(code)["t0"],
-                    "zero_stamp_duty": True,
-                    "linked_future": future,
-                    "futures_pct_5y": preview.get("pct_5y"),
-                    "futures_data_as_of": preview.get("data_as_of"),
-                    "futures_basis": basis,
-                }
-            )
-        _CACHE["etf"] = (time.monotonic(), result)
+    return result
+
+
+def _snapshot_sources():
+    return (
+        _observations,
+        fetch_autopilot_quotes,
+        _fetch_quotes,
+        _fetch_public,
+        get_chain,
+        ProviderChain.get_kline_with_cache,
+        _linked_futures,
+        futures_workspace.cached_universe_with_basis,
+        futures_workspace.universe,
+        public_network.sync_client,
+        public_network.async_client,
+        urllib.request.urlopen,
+    )
+
+
+_SNAPSHOT_SOURCES = _snapshot_sources()
+
+
+async def fetch_market_thermometer():
+    from . import market_breadth
+
+    async def load():
+        started = time.monotonic()
+        return {**await _load_market_thermometer(), "_cache_started": started}
+
+    sources = _snapshot_sources()
+    fresh, swr = (25.0, 110.0) if in_market_hours(datetime.now(MARKET_TZ)) else (300.0, 1800.0)
+    thermometer = await _THERMOMETER_SWR.get_or_fetch(
+        (
+            config.DATA_DIR,
+            sources,
+            _load_market_thermometer,
+            extract_futures_wind_vane,
+            _bounded_breadth_summary,
+            market_breadth.fetch_breadth_summary,
+        ),
+        fresh_ttl=fresh,
+        swr_ttl=swr,
+        loader=load,
+        allow_background_refresh=sources == _SNAPSHOT_SOURCES,
+        mark_cached=False,
+    )
+    if (breadth := market_breadth.refreshed_breadth_summary(thermometer.pop("_cache_started"))) is not None:
+        thermometer = _with_breadth(thermometer, breadth)
+    return _with_etf_divergences(thermometer)
+
+
+async def fetch_curated_etf_pool():
+    sources = _snapshot_sources()
+    fresh, swr = (30.0, 110.0) if in_market_hours(datetime.now(MARKET_TZ)) else (300.0, 1800.0)
+    result = await _ETF_POOL_SWR.get_or_fetch(
+        (config.DATA_DIR, sources, _load_curated_etf_pool),
+        fresh_ttl=fresh,
+        swr_ttl=swr,
+        loader=_load_curated_etf_pool,
+        allow_background_refresh=sources == _SNAPSHOT_SOURCES,
+        mark_cached=False,
+        can_cache=lambda rows: any(row["status"] == "available" for row in rows),
+    )
     previews = _cached_etf_flows()
     return [
         {**row, "share_flow": previews[row["symbol"]]} if row["symbol"] in previews else row for row in result

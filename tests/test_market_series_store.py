@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta
 import httpx
 import pytest
 
-from server import config, futures_spot_history, public_network
+from server import config, database, futures_spot_history, public_network
 from server.market import chain as market_chain
 from server.market.cache import MarketCache
 from server.market.clock import MARKET_TZ, market_timestamp
@@ -66,6 +66,56 @@ def _at(monkeypatch, day: str, market_time="16:00"):
 
 def _chain(provider):
     return market_chain.ProviderChain([provider], MarketCache())
+
+
+def test_market_cache_l1_skips_sql_and_observes_direct_updates():
+    cache = MarketCache()
+    key = "fixture:market-cache-coherence"
+    value = {"bars": [{"close": 10}]}
+    cache.set(key, value, ttl=120)
+    statements = []
+    with database.get_db() as db:
+        db.set_trace_callback(statements.append)
+        try:
+            result, stale = cache.get(key)
+            assert not stale and result == value
+            result["bars"][0]["close"] = 0
+            assert cache.get(key) == (value, False)
+            assert statements == []
+
+            db.execute("UPDATE market_cache SET expires_at=0 WHERE cache_key=?", [key])
+            assert cache.get(key) == (None, False)
+            assert cache.get_stale(key) == (None, True)
+
+            db.execute("UPDATE market_cache SET expires_at=? WHERE cache_key=?", [time.time() + 120, key])
+            assert cache.get(key) == (value, False)
+        finally:
+            db.set_trace_callback(None)
+
+
+async def test_series_l1_returns_isolated_containers_and_observes_later_writes(monkeypatch):
+    first, second = date(2026, 11, 19), date(2026, 11, 20)
+    key = ("600519", "1d", "none")
+    provider = _DailyProvider([first, second])
+    bars = await provider.get_kline(*key[:2], limit=2, adjustment=key[2])
+    store = SeriesStore()
+    store.write_bars(key, {first: bars[0]}, revision=0, replace=False)
+    store.write_spot_days("CU", [{"date": first.isoformat(), "spot": 1234}])
+    warm, revision = store.read_bars(key, 2)
+    spots = store.read_spot_days("CU", first, second)
+    warm.clear()
+    spots[0]["spot"] = 0
+
+    with monkeypatch.context() as no_sql:
+        no_sql.setattr(store, "_connection", lambda: pytest.fail("warm reads should use the L1 cache"))
+        assert store.read_bars(key, 2) == ([bars[0]], 1)
+        assert store.read_spot_days("CU", first, second)[0]["spot"] == 1234
+
+    store.write_bars(key, {second: bars[1]}, revision=revision, replace=False)
+    with sqlite3.connect(store.path) as db:
+        db.execute("DELETE FROM spot_days WHERE symbol=?", ["CU"])
+    assert store.read_bars(key, 2) == (bars, 2)
+    assert store.read_spot_days("CU", first, second) == []
 
 
 @pytest.mark.parametrize("index", ["sh000001", "sh000300", "sz399006", "sh000905", "sh000852", "sh000016"])

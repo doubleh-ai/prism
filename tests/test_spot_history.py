@@ -134,6 +134,22 @@ async def test_weekend_days_are_not_requested(monkeypatch):
     assert value["coverage"]["calendar_days"] == 3
 
 
+async def test_collected_series_is_cached_without_reading_storage_or_upstream(monkeypatch):
+    _use(monkeypatch)
+    first = await spot.history("CU", "2026-11-19", "2026-11-20")
+    assert first["status"] == "collected"
+    assert not first["cached"] and not first["cache_hit"]
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a warm series must be read from the process cache")
+
+    monkeypatch.setattr(spot.SeriesStore, "read_spot_days", unexpected)
+    first["observations"][0]["price"] = 1
+    warm = await spot.history("CU", "2026-11-19", "2026-11-20")
+    assert warm["cached"] and warm["cache_hit"]
+    assert warm["observations"][0]["price"] == 101616.67
+
+
 async def test_glass_converts_square_metre_prices_to_quote_unit(monkeypatch):
     _use(monkeypatch)
     value = await spot.history("FG0", "2026-11-20", "2026-11-20")

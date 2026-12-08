@@ -109,6 +109,30 @@ async def test_exact_valuation_ranks_and_historical_truncation(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dividend_feed_failure_recovers_without_caching_partial_history(monkeypatch):
+    history = _history()
+    for row in history:
+        row.pop("DIVIDEND_YIELD_TTM")
+    requests = _install_market(monkeypatch, history)
+    distribution_reads = 0
+
+    async def distributions(*_):
+        nonlocal distribution_reads
+        distribution_reads += 1
+        if distribution_reads == 1:
+            raise TimeoutError
+        return []
+
+    monkeypatch.setattr(valuation_percentiles, "fetch_cash_distributions", distributions)
+    anchor = history[-1]["TRADE_DATE"]
+    partial = await valuation_percentiles.fetch_equity_valuation_percentiles(["600519"], as_of=anchor)
+    assert partial["items"][0]["pe_ttm"] is not None and partial["items"][0]["dividend_yield"] is None
+    recovered = await valuation_percentiles.fetch_equity_valuation_percentiles(["600519"], as_of=anchor)
+    assert recovered["items"][0]["dividend_yield"] == 0.0
+    warm = await valuation_percentiles.fetch_equity_valuation_percentiles(["600519"], as_of=anchor)
+    assert warm["cache_hit"] is True and len(requests) == distribution_reads == 2
+
+
 async def test_loss_making_pe_preserves_pb_and_yield_ranks(monkeypatch):
     history = _history()
     history[-1]["PE_TTM"] = -1

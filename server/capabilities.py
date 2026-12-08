@@ -18,6 +18,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request
@@ -1038,24 +1039,38 @@ _PRIVATE_KEY = re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END 
 
 def safe_result(value: Any, depth: int = 0, *, list_limit: int = 500, depth_limit: int = 8) -> Any:
     """Bound output and remove credential-shaped fields; never serialize engine objects."""
+    return _safe_result(value, depth, list_limit, depth_limit, lru_cache(maxsize=128)(_visible_result_key))
+
+
+def _visible_result_key(key: str) -> bool:
+    return not key.startswith("_") and not _SECRET_KEYS.search(key)
+
+
+def _safe_result(value: Any, depth: int, list_limit: int, depth_limit: int, visible_key) -> Any:
     if depth > depth_limit:
         return None
     if isinstance(value, dict):
         return {
-            str(k): safe_result(v, depth + 1, list_limit=list_limit, depth_limit=depth_limit)
-            for k, v in list(value.items())[:100]
-            if not _SECRET_KEYS.search(str(k)) and not str(k).startswith("_")
+            key: _safe_result(item, depth + 1, list_limit, depth_limit, visible_key)
+            for k, item in list(value.items())[:100]
+            if visible_key(key := str(k))
         }
     if isinstance(value, (list, tuple)):
         return [
-            safe_result(v, depth + 1, list_limit=list_limit, depth_limit=depth_limit)
-            for v in value[:list_limit]
+            _safe_result(item, depth + 1, list_limit, depth_limit, visible_key) for item in value[:list_limit]
         ]
     if isinstance(value, str):
-        value = _PRIVATE_KEY.sub("[redacted]", value)
-        value = _URL_AUTH.sub(r"\1[redacted]@", value)
-        value = _SECRET_ASSIGNMENT.sub(r"\1[redacted]", value)
-        return _SECRET_TEXT.sub("[redacted]", value[:16000])
+        # Redact whole assignments and key blocks before applying the existing length limit.
+        if "-----BEGIN " in value:
+            value = _PRIVATE_KEY.sub("[redacted]", value)
+        if "@" in value and "://" in value:
+            value = _URL_AUTH.sub(r"\1[redacted]@", value)
+        if "=" in value or ":" in value:
+            value = _SECRET_ASSIGNMENT.sub(r"\1[redacted]", value)
+        value = value[:16000]
+        if "sk-" in value or "gh" in value or (len(value) >= 23 and "bearer" in value.lower()):
+            return _SECRET_TEXT.sub("[redacted]", value)
+        return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if value is None or isinstance(value, (int, bool)):

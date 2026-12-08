@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import time
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -23,7 +24,9 @@ from server import (
     market_thermometer,
     mcp_provider,
     release,
+    source_urls,
 )
+from server.capabilities import safe_result
 from server.database import get_db
 from server.event_radar import init_event_radar_db
 from server.market import factory
@@ -35,6 +38,7 @@ from server.market.provider import NoProviderAvailable, ProviderUnavailable
 from server.market.series_store import latest_settled_weekday
 from server.market.tencent_provider import TencentProvider
 from server.private_agent import init_private_agent_db
+from server.work_lifecycle import Manager
 
 PREFIX = "/api/internal/mcp"
 TOKEN = "synthetic-mcp-read-" + "x" * 32
@@ -131,7 +135,7 @@ def market_fixtures(monkeypatch):
     async def breadth_summary():
         return market_breadth.summarize_breadth(None)
 
-    monkeypatch.setattr(market_thermometer, "_CACHE", {})
+    market_thermometer.reset_thermometer_caches_for_tests()
     monkeypatch.setattr(market_breadth, "fetch_breadth_summary", breadth_summary)
     monkeypatch.setattr(market_thermometer, "_fetch_quotes", quotes)
     monkeypatch.setattr(market_thermometer.futures_workspace, "universe", futures_universe)
@@ -197,12 +201,30 @@ async def test_all_endpoints_require_configured_bearer(client, monkeypatch, oper
         response = await client.send(request)
         assert response.status_code == 401
         assert response.json()["detail"] == "MCP 授权不可用"
+        assert response.headers["www-authenticate"] == "Bearer"
         assert TOKEN not in response.text and WRONG_TOKEN not in response.text
 
     await denied({"Authorization": f"Bearer {TOKEN}"})
     monkeypatch.setenv("PRISM_MCP_READ_TOKEN", TOKEN)
     await denied({})
     await denied({"Authorization": f"Bearer {WRONG_TOKEN}"})
+
+
+async def test_disallowed_origin_does_not_echo_request_or_record_a_tool_call(
+    client, mcp_headers, monkeypatch
+):
+    monkeypatch.setattr(mcp_provider.config, "ALLOWED_ORIGINS", ["https://allowed.example.com"])
+    origin = "https://untrusted.example.com"
+    response = await client.post(
+        f"{PREFIX}/call",
+        headers={**mcp_headers, "Origin": origin},
+        json={"name": "platform_health_probe"},
+    )
+    assert response.status_code == 403
+    assert response.json() == {"detail": "MCP 来源不可用"}
+    assert origin not in response.text and TOKEN not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert not mcp_provider._telemetry
 
 
 async def test_http_lists_closed_read_only_tools(client, mcp_headers):
@@ -236,6 +258,44 @@ async def test_http_mcp_initialize_list_and_call(client, mcp_headers, market_fix
     assert thermometer["status"] == "available"
     assert [row["symbol"] for row in thermometer["futures_wind_vane"]] == ["IF", "AU"]
     assert thermometer["futures_wind_vane"][0]["basis_preview"] == market_fixtures
+
+
+@pytest.mark.parametrize("ok", [True, False])
+async def test_rpc_serialized_text_matches_structured_content(client, mcp_headers, monkeypatch, ok):
+    value = {"title": '沪深\n"快照"', "numbers": [0, 1.25, None]}
+    result = {"ok": True, "data": value} if ok else mcp_provider._tool_error("timeout", value["title"])
+
+    async def execute(_):
+        return result
+
+    monkeypatch.setattr(mcp_provider, "_execute", execute)
+    response = await rpc_request(
+        client, mcp_headers, "tools/call", {"name": "ashare_quotes"}, request_id='查询\n"1"'
+    )
+    payload = response.json()
+    assert payload["id"] == '查询\n"1"'
+    assert response.headers["cache-control"] == "no-store"
+    assert payload["result"]["isError"] is not ok
+    assert payload["result"]["structuredContent"] == result
+    assert payload["result"]["content"] == [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1",
+        "//10.0.0.1/x",
+        r"\/\/127.0.0.1/x",
+        "https%3a//127.0.0.1",
+        "https://example.com/x?token=secret",
+    ],
+)
+def test_source_display_fast_path_keeps_unsafe_url_redaction(url):
+    message = f"来源 {url}"
+    expected = f"来源 {source_urls.HIDDEN_SOURCE_URL}"
+    assert source_urls.redact_source_text(message) == expected
+    assert source_urls.source_display_payload({message: "公开行情"}) == {expected: "公开行情"}
+    assert safe_result("?token=secret") == "?token=[redacted]"
 
 
 async def test_observations_etf_quotes_and_bars_preserve_provenance(client, mcp_headers, market_fixtures):
@@ -450,6 +510,7 @@ async def test_fundamentals_preserve_order_nulls_and_partial_availability(client
     requested = []
     symbols = ["600519", "000001", "600000", "601318", "600036", "600030", "600887", "600900"]
     timestamp = 1_792_393_200
+    reporting_period = (datetime.now(MARKET_TZ).date() - timedelta(days=60)).isoformat()
     source_url = "https://example.com/fundamentals"
 
     async def get_fundamentals(symbol):
@@ -472,7 +533,7 @@ async def test_fundamentals_preserve_order_nulls_and_partial_availability(client
                 market_cap=1_500_000,
                 timestamp=timestamp,
                 data_timestamp=None if stale else timestamp - 60,
-                reporting_period="2026-09-30",
+                reporting_period=reporting_period,
                 currency="CNY",
                 source="fixture",
                 original_source_url=f"{source_url}?token=synthetic" if stale else source_url,
@@ -502,9 +563,10 @@ async def test_fundamentals_preserve_order_nulls_and_partial_availability(client
         "revenue": 350_000,
         "net_profit": None,
         "market_cap": 1_500_000,
-        "reporting_period": "2026-09-30",
+        "reporting_period": reporting_period,
+        "reporting_period_expired": False,
         "latest_quarter": None,
-        "report_period": "2026-09-30",
+        "report_period": reporting_period,
         "accounting_scope": None,
         "deducted_net_profit_yoy_pct": None,
         "profit_turnaround": None,
@@ -642,7 +704,7 @@ async def test_supply_chain_checks_observation_freshness_and_prior_close(client,
     assert result["lead_lag"]["status"] == "awaiting_quotes"
 
     cache_quote(fresh_symbol, current, 100)
-    mcp_provider.reset_supply_chain_cache_for_tests()
+    futures_equity_bridge._SUPPLY_CHAIN_SWR.clear()
     data = await call_tool(client, mcp_headers, "supply_chain_bridge", arguments)
     lead_lag = data["chains"][0]["lead_lag"]
     assert lead_lag["status"] == "futures_leading"
@@ -964,6 +1026,7 @@ async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_heade
         "version": release.APP_VERSION,
         "deployed_revision": revision,
         "diagnostics_24h_errors": 1,
+        "latency_warning_ms": 800,
         "timestamp": probe["timestamp"],
         "tools": [
             {
@@ -971,14 +1034,226 @@ async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_heade
                 "status": "idle",
                 "calls": 0,
                 "last_success_at": None,
+                "latency_ms": None,
                 "avg_latency_ms": None,
                 "last_latency_ms": None,
+                "cold_latency_ms": None,
+                "warm_latency_ms": None,
+                "latency_warning": False,
                 "error_code": None,
+                "retryable": None,
             }
             for name in mcp_provider._TOOLS
         ],
     }
     assert isinstance(probe["timestamp"], int) and now <= probe["timestamp"] <= int(time.time())
+
+
+def test_health_probe_error_count_cache_expires_and_resets(monkeypatch, tmp_path):
+    from server import database
+
+    clock = SimpleNamespace(monotonic=lambda: 10.0, time=time.time)
+    monkeypatch.setattr(mcp_provider, "time", clock)
+    assert mcp_provider._TOOLS["platform_health_probe"].timeout == 3
+
+    def insert_error():
+        now = int(time.time())
+        with get_db() as db:
+            db.execute(
+                """INSERT INTO diagnostic_events (username, kind, severity, message, fingerprint,
+                                                  first_seen, last_seen)
+                   VALUES ('diagnostic-user', 'test', 'critical', 'detail', 'fingerprint', ?, ?)""",
+                [now, now],
+            )
+
+    def count():
+        return mcp_provider.platform_health_probe()["diagnostics_24h_errors"]
+
+    assert count() == 0
+    insert_error()
+    assert count() == 0
+    clock.monotonic = lambda: 12.0
+    assert count() == 1
+    insert_error()
+    assert count() == 1
+    mcp_provider.reset_tool_telemetry_for_tests()
+    assert count() == 2
+
+    database.reset_connection()
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "other.db")
+    assert count() == 0
+
+
+def test_futures_overview_cache_respects_reader_identity_ttl_and_telemetry_reset(monkeypatch):
+    clock = SimpleNamespace(ticks=100.0)
+    monkeypatch.setattr(futures_workspace, "time", SimpleNamespace(monotonic=lambda: clock.ticks))
+    reads = []
+
+    def reader(*, include_basis):
+        assert include_basis is True
+        reads.append("original")
+        return {"products": []}
+
+    def replacement(*, include_basis):
+        assert include_basis is True
+        reads.append("replacement")
+        return {"products": [{"symbol": "CU"}]}
+
+    monkeypatch.setattr(futures_workspace, "universe", reader)
+    cached = futures_workspace.cached_universe_with_basis
+    first = cached()
+    clock.ticks = 114.99
+    assert cached() is first
+    clock.ticks = 115.0
+    assert cached() is not first
+
+    monkeypatch.setattr(futures_workspace, "universe", replacement)
+    assert cached()["products"] == [{"symbol": "CU"}]
+    mcp_provider.reset_tool_telemetry_for_tests()
+    assert cached()["products"] == [{"symbol": "CU"}]
+    assert reads == ["original", "original", "replacement", "replacement"]
+
+
+async def test_futures_wind_vane_reads_a_warm_universe_without_worker(monkeypatch):
+    products = [{"symbol": "CU", "quote_preview": {"close": 100, "data_as_of": "2026-10-19"}}]
+    monkeypatch.setattr(
+        futures_workspace,
+        "_universe_cache",
+        (futures_workspace.universe, time.monotonic() + 10, {"products": products}),
+    )
+
+    def no_worker():
+        raise AssertionError("warm universe should be read on the event loop")
+
+    monkeypatch.setattr(mcp_provider, "get_manager", no_worker)
+    [preview] = await mcp_provider.futures_wind_vane(1)
+    assert (preview["symbol"], preview["price"], preview["data_as_of"]) == ("CU", 100, "2026-10-19")
+
+
+@pytest.mark.parametrize("disable, token", [(True, TOKEN), (False, "")])
+async def test_sensor_warmer_requires_a_token_and_enabled_config(monkeypatch, disable, token):
+    monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "1" if disable else "0")
+    monkeypatch.setattr(mcp_provider, "load_tokens", lambda: {"mcp_read": token})
+    async with asyncio.timeout(0.1):
+        await mcp_provider.run_mcp_sensor_warmer_loop(None)
+
+
+async def test_sensor_warmer_cancels_active_reads_and_starts_no_more_during_drain():
+    manager = Manager()
+    cancelled = asyncio.Event()
+    later = []
+
+    async def read():
+        manager.begin_drain(manager.ticket())
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    async def another():
+        later.append(True)
+
+    async with asyncio.timeout(2):
+        assert await mcp_provider._warm_sensor_stage(manager, read, another) == [None]
+    assert cancelled.is_set() and not later
+    assert await manager.wait_drained(timeout=0)
+    manager.close_development()
+
+
+@pytest.mark.parametrize(
+    ("outcome", "state", "code", "retryable"),
+    [
+        (TimeoutError("upstream context https://example.com/dependency"), "timeout", "timeout", True),
+        (RuntimeError("upstream context https://example.com/dependency"), "error", "unavailable", True),
+        ({}, "no_data", "no_data", False),
+        ({"items": []}, "no_data", "no_data", False),
+        ([], "no_data", "no_data", False),
+    ],
+)
+async def test_tool_latency_and_recovery(client, mcp_headers, monkeypatch, outcome, state, code, retryable):
+    tool = "ashare_quotes"
+    clock = SimpleNamespace(wall=100, ticks=10.0)
+    monkeypatch.setattr(
+        mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=lambda: clock.wall)
+    )
+    outcomes = iter([({"600519": {"price": 1}}, 0.8), (outcome, 0.801), ({"600519": {"price": 2}}, 0.015)])
+
+    async def read(symbols):
+        result, duration = next(outcomes)
+        clock.ticks += duration
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+
+    async def health():
+        probe = await call_tool(client, mcp_headers, "platform_health_probe")
+        assert "example.com/dependency" not in json.dumps(probe)
+        return next(row for row in probe["tools"] if row["name"] == tool)
+
+    arguments = {"symbols": ["600519"]}
+    await call_tool(client, mcp_headers, tool, arguments)
+    initial = await health()
+    assert initial["status"] == "healthy" and initial["last_success_at"] == 100
+    assert initial["latency_ms"] == initial["cold_latency_ms"] == 800
+    assert initial["latency_warning"] is False
+
+    clock.wall += 1
+    response = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": tool, "arguments": arguments}
+    )
+    body = response.json()
+    if isinstance(outcome, Exception):
+        assert body["ok"] is False
+        assert (body["error"]["code"], body["error"]["retryable"]) == (code, retryable)
+        assert str(outcome) not in response.text
+    else:
+        assert body == {"ok": True, "tool": tool, "data": outcome}
+    failed = await health()
+    assert (failed["status"], failed["error_code"], failed["retryable"]) == (state, code, retryable)
+    assert failed["latency_ms"] == failed["last_latency_ms"] == 801
+    assert failed["latency_warning"] is True
+    assert failed["cold_latency_ms"] == 800 and failed["warm_latency_ms"] is None
+    assert failed["last_success_at"] == 100
+
+    clock.wall += 1
+    await call_tool(client, mcp_headers, tool, arguments)
+    recovered = await health()
+    assert (recovered["status"], recovered["error_code"], recovered["retryable"]) == ("recovered", None, None)
+    assert recovered["cold_latency_ms"] == 800 and recovered["warm_latency_ms"] == 15
+    assert recovered["last_success_at"] == 102 and recovered["latency_warning"] is False
+
+
+async def test_health_probe_distinguishes_cold_latency_and_cache_hit(client, mcp_headers, monkeypatch):
+    tool = "ashare_quotes"
+    clock = SimpleNamespace(ticks=20.0)
+    monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=time.time))
+    outcomes = iter([(False, 0.35), (True, 0.01)])
+
+    async def read(symbols):
+        cache_hit, duration = next(outcomes)
+        clock.ticks += duration
+        return {"600519": {"price": 1}, "cache_hit": cache_hit}
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+    for _ in range(2):
+        await call_tool(client, mcp_headers, tool, {"symbols": ["600519"]})
+
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    health = next(row for row in probe["tools"] if row["name"] == tool)
+    assert health["status"] == "cache_hit"
+    assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == 10
+    assert health["latency_ms"] == 10 and health["avg_latency_ms"] == 180
+    assert health["retryable"] is None
+
+
+def test_probe_keeps_quiet_calendar_and_health_payloads_healthy():
+    assert mcp_provider._observe_result({"items": [], "checked_symbols": ["600519"]}, "ashare_calendar") == (
+        "healthy",
+        None,
+    )
+    assert mcp_provider._observe_result({}, "platform_health_probe") == ("healthy", None)
 
 
 @pytest.mark.parametrize(
@@ -1025,6 +1300,7 @@ async def test_call_rejects_unlisted_tools_and_invalid_arguments(client, mcp_hea
     payload = response.json()
     assert payload["ok"] is False
     assert payload["error"]["code"] == ("invalid_arguments" if name in TOOL_NAMES else "unknown_tool")
+    assert payload["error"]["retryable"] is False
     assert payload["error"]["message"]
 
 
@@ -1052,6 +1328,7 @@ async def test_tool_timeout_returns_structured_failure(client, mcp_headers, monk
     )
     assert response.json()["ok"] is False
     assert response.json()["error"]["code"] == "timeout"
+    assert response.json()["error"]["retryable"] is True
 
 
 async def test_stdio_read_token_routes_to_actual_standalone_endpoints(client, mcp_headers, monkeypatch):

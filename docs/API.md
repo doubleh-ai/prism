@@ -54,7 +54,7 @@ and `Secure` when configured; `SameSite=strict` by default.
 The Native `platform_guide` tool accepts an optional `query` of at most 120
 characters and an optional `topic`. Use `all` for the catalog or choose
 `overview`, `lhb_board`, `futures_global`, `radar_intel`, `market_kline`,
-`screener_indicators`, or `copilot_privacy`. The guide returns section
+`screener_indicators`, `copilot_privacy`, or `copilot_actions`. The guide returns section
 summaries and their entry paths.
 
 ## Standalone read-only MCP
@@ -63,18 +63,29 @@ Configure a dedicated `PRISM_MCP_READ_TOKEN` of 32–512 printable non-space
 ASCII characters. In `PRISM_INTERNAL_TOKEN_DIRECTORY` mode the server reads
 the private `mcp-read-token` file. Clients send `Authorization: Bearer` with
 that credential. A chat session and `conv_id` are unnecessary.
+Missing or invalid credentials return HTTP 401. A supplied disallowed
+`Origin` returns HTTP 403. Both responses use fixed public messages.
 
 - `GET /api/internal/mcp/tools` lists the allowed tools and argument schemas.
 - `POST /api/internal/mcp/call` accepts `name`, optional `arguments` and
   optional `request_id`. The response contains `ok` and either `tool` and
-  `data`, or `error` with `code` and `message`.
+  `data`, or `error` with `code`, `message` and `retryable`.
 - `POST /api/internal/mcp/rpc` accepts MCP JSON-RPC over HTTP. Initialize with
   `2024-11-05`, `2025-03-26` or `2025-06-18`, then invoke `tools/list` and
   `tools/call`.
 
-Tool calls time out after 30 seconds. `futures_spot_history` allows up to 50
-seconds for historical source reads. The bearer identity shares a limit of 120
-tool calls per minute per server process.
+Tool calls time out after 30 seconds by default. `platform_health_probe` has a
+3-second timeout and `futures_spot_history` allows up to 50 seconds. The bearer
+identity shares a limit of 120 tool calls per minute per server process.
+
+Frequently read market results can be served from memory while a single
+background refresh runs. Cache hits preserve observation dates, units and
+source freshness flags. Once a result ages out of its reuse window, a read
+waits for the provider. With a configured MCP read token, Prism pre-warms
+selected A-share, ETF and futures reads every 75 seconds on Shanghai weekdays
+from 09:15 to 15:15 and every 15 minutes otherwise. Set
+`PRISM_DISABLE_MCP_WARMER=1` to disable the pre-warmer. It pauses during drain.
+Rate limits and MCP tool telemetry count client calls only.
 
 For stdio clients, run `python -m server.capabilities_mcp` with
 `PRISM_CAPABILITY_URL` set to the loopback service URL, such as
@@ -89,23 +100,50 @@ advertises every tool as read-only and non-destructive.
 
 | Tool | Arguments | Result |
 |---|---|---|
+| `etf_opportunity_pool` | No arguments. | Curated ETF pool quotes, T+0 and stamp-tax flags, IOPV and premium/discount metrics when disclosed, linked futures five-year percentile and basis previews, and `share_flow` net creation/redemption previews. |
+| `ashare_observations` | `symbols` (1–30 six-digit A-share or ETF codes). | Latest price, change percentage, turnover, intraday volume pace, MA20 bias, five-session volume ratio, 20-session high drawdown, observation date, and source metadata. |
+| `ashare_quotes` | `symbols` (1–50 stock, ETF or index codes, optionally prefixed with `sh`, `sz`, or `bj`). | Public real-time/close quotes with observation timestamps, units, and unavailable symbols when upstream omits a code. |
 | `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, `adjustment`, `effective_adjustment`, `cache_hit`, units, Shanghai observation date, and provider provenance with freshness. An index returns `effective_adjustment: "none"` for every adjustment request. Missing bars yield `status: "unavailable"`. |
 | `ashare_kline_batch` | `symbols` (1–30 stock, ETF or index codes), optional `period` and `adjustment` as in `ashare_kline`, and `limit` (5–500, default 250 per symbol). | Single-series results in input order, `symbol_count`, `cache_hit_count`, and `unavailable_symbols`. Fetch concurrency is limited to eight symbols. |
-| `market_thermometer` | No arguments. | Equity and representative futures observations plus `breadth_summary` with advance/decline counts and ratio, limit counts, failed limit-up rate, sentiment score and regime, status, and observation date. |
+| `market_thermometer` | No arguments. | Equity and representative futures observations plus `breadth_summary` with advance/decline counts and ratio, limit counts, failed limit-up rate, sentiment score and regime, status, and observation date. After a 2-second breadth wait, the tool uses the retained snapshot or returns an unavailable breadth summary while the refresh completes in the background. |
 | `market_breadth_sentiment` | Optional `include_sectors` (default `true`). | Shanghai, Shenzhen and Beijing A-share advance/decline breadth, regular price-limit statistics, turnover and 20-session baseline, intraday volume pace (`intraday_vol_pace_ratio`), volume-price divergence (`volume_price_divergence`), weighted sentiment score, and optional industry leaders and laggards. The Sina industry fallback requires matching Sina index dates. Includes methodology, date, provenance, and unavailable fields. |
 | `margin_and_capital_flows` | Optional `symbols` (1–30 six-digit stock or ETF codes) and `days` (5–60, default 20 disclosure observations). | `market_margin` gives Shanghai and Shenzhen financing balance and its 5- and 20-session changes. Optional per-security rows give financing balance, 5- and 20-session net financing buys, same-day `margin_buy_turnover_pct`, provider-reported main net inflow when available, and a crowding tag. |
 | `futures_term_structure` | Optional `symbols` (1–20 domestic futures varieties). Omission selects 16 core varieties. | Near, dominant and deferred contract prices, spread percentage, linear annualized long roll yield, and warehouse receipt coverage. Restricted or uncovered exchange reports can fall back to same-session Sina settlement or closing quotes. Convertible receipts must match the official settlement date. Sina curves can use receipts up to three calendar days older, with both dates reported. |
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. |
-| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Batched valuation, financial metrics, `latest_quarter`, `report_period`, `deducted_net_profit_yoy_pct`, `profit_turnaround`, `roe_ttm`, currency, source, timestamp, and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists fields with `null` values, while observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
+| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes. | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
 | `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
 | `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, and optional `as_of`. | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
-| `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and `symbol` (uppercase futures code or six-digit A-share stock code, optionally prefixed with `sh`, `sz`, or `bj`). Omit both for all chains. | Chain metadata, upstream and downstream futures, computed margins or previews, and linked equities with available quotes. Includes shipping logistics, polyester and aromatics, glass and building materials, pulp and paper, and livestock and agricultural sidelines. `lead_lag.status` compares fresh mean changes. A gap of at least 1.5 percentage points signals `futures_leading` or `equity_leading`. A smaller gap is `aligned`. Missing inputs yield `awaiting_quotes`. Queries with no matching chain return `not_found`. |
+| `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and `symbol` (uppercase futures code or six-digit A-share stock code, optionally prefixed with `sh`, `sz`, or `bj`). Omit both for all chains. | Chain metadata and source, `linked_futures`, upstream and downstream futures, margin observations or previews, and deduplicated linked equities. Every equity includes its role, stage, chain identity, primary `linked_future`, all `linked_futures` and quote availability. Queries with no matching chain return `not_found`. |
 | `futures_wind_vane` | Optional `limit` (1–96, default 12). | Representative futures quotes and spot basis previews. When a warehouse receipt is collected, `warehouse_receipt` includes its quantity, change, unit, observation date, and source URL. |
+| `futures_snapshot` | Futures `symbol`. | Research snapshot for a single variety. A collected `warehouse_receipt` preserves numeric `quantity`, including zero, `unit`, and `data_as_of`, and uses the same observation date in `report_date`. |
 | `dragon_tiger_overview` | `kind` (`ashare`, `futures`, `both`, default `both`), optional A-share `date` (`YYYY-MM-DD`), and `limit` (1–40 per list, default 15). | The requested `ashare` and/or `futures` sections include observation dates and public sources. `ashare` preserves disclosure summaries and flags for institutional buying and retail concentration. `futures` preserves member positioning changes. |
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
-| `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices in `items` and `observations` (`{date, price, unit, source}`), public source, and units, plus `aligned_basis` and `missing_dates`. Each array is bounded by `limit`. |
-| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 22 tools. Per-tool data includes state, call count, most recent successful timestamp, latency and a bounded error code. |
+| `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices in `items` and `observations`, plus `aligned_basis` and `missing_dates`. Each `items` row includes `date`, `price`, `unit`, and `source`. Basis uses observations aligned by date and unit. Unverified units yield `unit_unverified`. Each array is bounded by `limit`. |
+| `circle_public_intel` | Optional `limit` (1–50, default 20). | Active, non-expired public circle intelligence items with timestamps, structured scenario branches, and verification metadata. |
+| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 22 tools. The error count is cached for 2 seconds. `latency_warning_ms` is 800. |
+
+A-share fundamentals preserve actual `reporting_period` and provide
+`latest_quarter`, `report_period`, `deducted_net_profit_yoy_pct`,
+`profit_turnaround` and `roe_ttm` when available. A `YYYY-MM-DD` reporting date
+more than 210 days before the current Shanghai date sets both
+`reporting_period_expired` and `stale` to `true`. A valid date within the limit
+sets `reporting_period_expired` to `false`. A missing or unparseable date leaves
+`reporting_period_expired` null.
+
+Supply chains report `source` as `Prism 跨市场产业链图谱` and
+`midcap_price_band_cny` as `[5.0, 80.0]`. The equity field
+`midcap_elastic_candidate` is `true` at either boundary and within the band,
+`false` outside it, and null when the quote or price is unavailable.
+`lead_lag.status` compares fresh mean futures and equity changes. A gap of at
+least 1.5 percentage points signals `futures_leading` or `equity_leading`.
+A smaller gap is `aligned`. Missing inputs yield `awaiting_quotes`.
+
+Calendar and valuation batches allow 4.2 and 4.5 seconds respectively for
+source reads. ETF share publications, NAV, price history and current quotes
+are collected concurrently with 4-second source batch budgets. A-share
+observations reuse cached daily K lines. The thermometer, futures wind vane
+and supply chain bridge share a 15-second futures overview cache.
 
 Daily K lines and finalized spot-history observations share
 `market_series_cache.db` under the configured data directory (`STOCK_DATA_DIR`).
@@ -143,6 +181,16 @@ Health states are `idle`, `healthy`, `cache_hit`, `degraded`, `no_data`,
 `timeout`, `error` and `recovered`. Fresh partial batches with observations count
 as successful reads. Stale results are `degraded` with `stale_data`, and uncached
 partial batches with no observations are `no_data` with `partial_unavailable`.
+Empty results use `no_data` when no more specific status applies. A healthy read
+after a failure or degraded result is `recovered`.
+
+Per-tool telemetry reports `calls`, `last_success_at`, `latency_ms` (the same
+value as `last_latency_ms`), `avg_latency_ms`, `cold_latency_ms` (first non-cache
+call) and `warm_latency_ms` (latest cache hit or subsequent healthy read).
+`latency_warning` is true when the latest latency exceeds 800 ms. `error_code`
+is a bounded public code. `retryable` is null without an error, true for
+`timeout`, `unavailable`, `upstream_error`, `rate_limited`, `stale_data`,
+`source_timeout`, `network_error` and `http_error`, and false for other codes.
 Telemetry resets with the server process.
 
 ## Feedback (candidate)
@@ -559,20 +607,17 @@ updating this variable; external hosts and redirects are rejected.
 
 ### `POST /api/chat/respond`
 
-Answer a Claude `AskUserQuestion` prompt.
+Legacy compatibility endpoint. Interactive CLI prompts are retired; authenticated requests always return HTTP 409 instructing the client to send a new user message in the conversation.
 
-Body: `{"conv_id": "...", "answer": "..."}`
-
-- 200: `{"ok": true, "message": "回答已发送"}`
-- 404: no process running for that conversation.
+- 409: `{"error": "请在当前对话中发送补充信息，继续本次研究"}`
 
 ### `POST /api/chat/cancel`
 
-Kill the running Claude process for a conversation.
+Compatibility alias for `POST /api/agent/chat/cancel`. Requests cancellation of the owned Native Agent run for `conv_id` (and optional `run_id`).
 
-Body: `{"conv_id": "..."}`
+Body: `{"conv_id": "...", "run_id": "..."}`
 
-- 200: `{"ok": true|false}` (false if no process was running).
+- 200: `{"ok": true, "cancel_requested": true|false, "stopped": true|false, ...}`
 
 ## Reports
 

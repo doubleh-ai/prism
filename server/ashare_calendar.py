@@ -18,6 +18,7 @@ import httpx
 from . import public_network
 from .market.clock import MARKET_TZ
 from .market.sensor_args import AShareCalendarArgs
+from .market.swr_cache import AsyncSWRCache
 from .market.tencent_provider import _sina_symbol
 from .market_thermometer import classify_ashare_instrument
 from .source_urls import public_source_url, redact_source_text
@@ -26,12 +27,14 @@ _DATACENTER = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _CNINFO_ENDPOINT = "https://www.cninfo.com.cn/new/information/getPrbookInfo"
 _CNINFO_PAGE = "https://www.cninfo.com.cn/new/commonUrl?url=data/yypl"
 _BYTE_LIMIT = 2 * 1024 * 1024
-_TIMEOUT = 4.0
-_MAX_BATCH_SECONDS = 12.0
+_TIMEOUT = 2.5
+_MAX_BATCH_SECONDS = 4.2
 _CACHE_LIMIT = 256
-_CACHE_TTL = 300
+_CACHE_TTL = 3600
 _CACHE = OrderedDict()
 _CACHE_LOCK = Lock()
+_RESULT_CACHE = AsyncSWRCache()
+_PUBLIC_ASYNC_CLIENT = public_network.async_client
 _SOURCE_ERRORS = (ValueError, httpx.HTTPError, TimeoutError)
 _REPORTS = (
     ("earnings_disclosure", "RPT_PUBLIC_BS_APPOIN", "REPORT_DATE"),
@@ -634,11 +637,22 @@ async def fetch_ashare_calendar(symbols: list[str], *, start_date=None, end_date
     anchor = date.fromisoformat(as_of) if as_of else datetime.now(MARKET_TZ).date()
     start = date.fromisoformat(start_date) if start_date else anchor - timedelta(days=7)
     end = date.fromisoformat(end_date) if end_date else anchor + timedelta(days=90)
+    sources = (public_network.async_client, httpx.AsyncClient, _fetch_symbol, read_public_bytes)
+    return await _RESULT_CACHE.get_or_fetch(
+        (tuple(symbols), anchor, as_of, start, end, sources),
+        fresh_ttl=1800.0,
+        swr_ttl=14400.0,
+        loader=lambda: _collect_ashare_calendar(symbols, anchor, as_of, start, end, sources),
+        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
+        can_cache=lambda result: result["status"] == "available",
+    )
 
+
+async def _collect_ashare_calendar(symbols, anchor, as_of, start, end, sources):
     by_symbol = {}
     pending = {}
     for symbol in symbols:
-        key = (symbol, anchor, as_of is not None, start, end)
+        key = (symbol, anchor, as_of is not None, start, end, sources)
         cached = _cached(key)
         if cached is not None:
             by_symbol[symbol] = cached
@@ -646,15 +660,17 @@ async def fetch_ashare_calendar(symbols: list[str], *, start_date=None, end_date
             pending[symbol] = key
 
     if pending:
+        slots = asyncio.Semaphore(6)
         async with public_network.async_client(
-            timeout=_TIMEOUT, headers={"User-Agent": "Mozilla/5.0"}, limits=httpx.Limits(max_connections=12)
+            timeout=_TIMEOUT,
+            headers={"User-Agent": "Mozilla/5.0"},
         ) as client:
-            tasks = {
-                symbol: asyncio.create_task(
-                    _fetch_symbol(client, symbol, anchor, as_of is not None, start, end)
-                )
-                for symbol in pending
-            }
+
+            async def fetch(symbol):
+                async with slots:
+                    return await _fetch_symbol(client, symbol, anchor, as_of is not None, start, end)
+
+            tasks = {symbol: asyncio.create_task(fetch(symbol)) for symbol in pending}
             try:
                 await asyncio.wait(tasks.values(), timeout=_MAX_BATCH_SECONDS)
             finally:

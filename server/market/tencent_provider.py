@@ -26,6 +26,7 @@ from .resample import daily_fetch_limit, resample_kline
 
 log = logging.getLogger("stock-app")
 
+_STDLIB_URLOPEN = urllib.request.urlopen
 _TENCENT_URL = "https://qt.gtimg.cn/q="
 _SINA_INDICATORS_URL = "https://hq.sinajs.cn/list="
 _SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"([^"\r\n]*)"')
@@ -36,6 +37,7 @@ _EASTMONEY_FINANCIALS_COLUMNS = (
 )
 _QUARTER_BY_END = {(3, 31): 1, (6, 30): 2, (9, 30): 3, (12, 31): 4}
 _FINANCIALS_TIMEOUT = 2.5
+_EASTMONEY_CHUNK_TIMEOUT = 2.2
 _FINANCIALS_TTL = 600.0
 _FINANCIALS_CACHE_LIMIT = 4096
 _FINANCIALS_CACHE: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
@@ -85,6 +87,12 @@ def _fetch_public(req, timeout, max_bytes: int | None = None):
     """One owned HTTPS read, with no environment proxy, redirect or retry."""
     # Resolve the cap at call time so the module constant stays patchable.
     cap = MAX_BODY_BYTES if max_bytes is None else max_bytes
+    if not public_network.delegated() and urllib.request.urlopen is not _STDLIB_URLOPEN:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            raw = response.read(cap + 1)
+        if len(raw) > cap:
+            raise ProviderUnavailable("market public source response too large")
+        return raw
     with (
         public_network.sync_client(timeout=timeout) as client,
         client.stream("GET", req.full_url, headers=dict(req.header_items())) as response,
@@ -358,14 +366,17 @@ def _fetch_eastmoney_quarterly_financials(tickers: list[str], timeout: float = 2
     missing = [ticker for ticker in codes if ticker not in cached]
     # Eastmoney datacenter rejects `in (...)` filters larger than 5 symbols with code 9701.
     batches = [missing[offset : offset + 5] for offset in range(0, len(missing), 5)]
+    chunk_timeout = min(timeout, _EASTMONEY_CHUNK_TIMEOUT)
     result = {}
     if len(batches) == 1:
-        result.update(_fetch_eastmoney_quarterly_batch(batches[0], timeout))
+        result.update(_fetch_eastmoney_quarterly_batch(batches[0], chunk_timeout))
     elif batches:
         from concurrent.futures import ThreadPoolExecutor
 
-        with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
-            for chunk in pool.map(lambda b: _fetch_eastmoney_quarterly_batch(b, timeout), batches):
+        with ThreadPoolExecutor(max_workers=min(6, len(batches))) as pool:
+            for chunk in pool.map(
+                lambda batch: _fetch_eastmoney_quarterly_batch(batch, chunk_timeout), batches
+            ):
                 result.update(chunk)
     _store_financials("eastmoney", result)
     return {**cached, **result}

@@ -67,7 +67,10 @@ async def test_supply_chain_accepts_equity_and_futures_symbols(client, headers, 
     assert anchors["000333"] == anchors["000651"] == "downstream"
     assert mcp_provider.SupplyChainArgs(symbol="sh600519").symbol == "600519"
     liquor = await _call(client, headers, "supply_chain_bridge", symbol="sh600519")
-    assert liquor == {"status": "not_found", "chains": []}
+    assert liquor["status"] == "available"
+    assert [chain["chain_id"] for chain in liquor["chains"]] == ["soft_agri"]
+    maotai = next(row for row in liquor["chains"][0]["equities"] if row["symbol"] == "600519")
+    assert maotai["stage"] == "downstream"
     copper = await _call(client, headers, "supply_chain_bridge", symbol="CU")
     assert copper["chains"][0]["chain_id"] == "nonferrous"
     for chain in copper["chains"]:
@@ -110,6 +113,7 @@ async def test_tencent_and_mcp_batch_fundamentals(client, headers, monkeypatch, 
         "displaytype/4.phtml"
     )
     calls = []
+    eastmoney_timeouts = []
 
     def fetch(request, timeout):
         if request.host == "qt.gtimg.cn":
@@ -119,7 +123,7 @@ async def test_tencent_and_mcp_batch_fundamentals(client, headers, monkeypatch, 
             return "\n".join(map(_tencent_line, symbols)).encode("gbk")
         if request.host == "datacenter-web.eastmoney.com":
             calls.append(("eastmoney", parse_qs(urlsplit(request.full_url).query)["filter"]))
-            assert timeout == 2.5
+            eastmoney_timeouts.append(timeout)
             raise TimeoutError
         assert request.host == "hq.sinajs.cn"
         symbols = [part.removesuffix("_i") for part in request.full_url.split("list=")[1].split(",")]
@@ -160,6 +164,7 @@ async def test_tencent_and_mcp_batch_fundamentals(client, headers, monkeypatch, 
     assert sorted(calls) == sorted(
         em_chunks * 2 + [("sina", batch)] * (1 if sina_available else 2) + [("tencent", batch)] * 2
     )
+    assert eastmoney_timeouts == [2.2] * (len(em_chunks) * 2)
 
 
 async def test_short_sina_report_and_quarterly_backfill_fetch_concurrently(monkeypatch):

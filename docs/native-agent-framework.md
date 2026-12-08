@@ -50,7 +50,7 @@ flowchart TD
 | `server/agent/tools.py` | 由真实任务授权的平台工具与来源/知识工具；不提供任意 Shell、文件系统或代码执行。 |
 | `server/agent/sources.py`、`discovery.py` | 固定公开来源索引、实际链接与节选；公网 DNS、固定地址 TLS、安全响应和日期范围检查。 |
 | `server/agent/knowledge.py` | 账号内历史研究与报告的只读检索，保留原研究时间和待核验状态。 |
-| `server/agent/prompts.py` | 内置综合研究、产业链、公司研究三种方法和证据规则。方法是版本化代码，不是外部 Skill 文件。 |
+| `server/agent/prompts.py` | 内置综合研究、产业链、公司研究、期货研究四种方法和证据规则。方法是版本化代码，不是外部 Skill 文件。 |
 | `server/agent/api.py` | 开始、停止、任务查询和有序事件回放；回放请求不会触发模型。 |
 | `server/services/auxiliary_model.py` | 术语、标题等辅助任务的有界直接 HTTP 调用；无工具、会话、CLI、重试或备用执行器。 |
 | `server/legacy_history.py` | 从平台 SQLite 读取已迁入的公开旧历史；离线导入不属于请求或启动路径。 |

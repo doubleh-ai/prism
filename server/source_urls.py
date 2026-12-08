@@ -10,6 +10,7 @@ import html
 import ipaddress
 import json
 import re
+from functools import lru_cache
 from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -141,6 +142,8 @@ def public_source_url(value: Any) -> str | None:
 
 def redact_source_text(value: str) -> str:
     """Hide an entire unsafe URL, including fallback labels and legacy tool text."""
+    if ":" not in value and "/" not in value and "%" not in value and "&" not in value:
+        return value
 
     def replace(match):
         raw = match.group()
@@ -156,8 +159,15 @@ def redact_source_text(value: str) -> str:
 
 def source_display_payload(value: Any) -> Any:
     """Sanitize a display/storage copy without mutating real tool arguments."""
+    if isinstance(value, (list, dict)):
+        # A result repeats field names and source URLs across rows. Keep reuse local to this payload.
+        return _display_payload(value, lru_cache(maxsize=256)(redact_source_text))
+    return _display_payload(value, redact_source_text)
+
+
+def _display_payload(value: Any, redact) -> Any:
     if isinstance(value, str):
-        clean = redact_source_text(value)
+        clean = redact(value) if type(value) is str else redact_source_text(value)
         if clean != value and value.lstrip().startswith(("{", "[")):
             # Legacy chunks may contain serialized JSON inside the message's
             # JSON. Redact decoded strings, not the enclosing escape syntax.
@@ -170,10 +180,14 @@ def source_display_payload(value: Any) -> Any:
                     return json.dumps(source_display_payload(decoded), ensure_ascii=False)
         return clean
     if isinstance(value, list):
-        return [source_display_payload(item) for item in value]
+        return [_display_payload(item, redact) for item in value]
     if isinstance(value, dict):
-        return {
-            redact_source_text(key) if isinstance(key, str) else key: source_display_payload(item)
-            for key, item in value.items()
-        }
+        cleaned = {}
+        for key, item in value.items():
+            if type(key) is str:
+                key = redact(key)
+            elif isinstance(key, str):
+                key = redact_source_text(key)
+            cleaned[key] = _display_payload(item, redact)
+        return cleaned
     return value

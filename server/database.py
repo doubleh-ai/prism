@@ -8,6 +8,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from fastapi import HTTPException
 
@@ -39,6 +40,33 @@ _PRAGMAS = [
 # every request. check_same_thread=False + thread-local gives us the best
 # of both worlds: shared connection lifecycle per thread, no global lock.
 _LOCAL = threading.local()
+
+
+def sqlite_file_signature(path: Path) -> tuple[int, int, int, int, int]:
+    """Describe the main database and WAL without opening a connection."""
+    try:
+        stat = path.stat()
+        ino, mtime, size = stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except OSError:
+        ino = mtime = size = 0
+    try:
+        wal = Path(f"{path}-wal").stat()
+        wal_mtime, wal_size = wal.st_mtime_ns, wal.st_size
+    except OSError:
+        wal_mtime = wal_size = 0
+    return ino, mtime, size, wal_mtime, wal_size
+
+
+def cache_coherence_token() -> tuple[str, int, int, int, int, int, int]:
+    """Detect local and external writes without issuing a SQL statement."""
+    path = DB_PATH
+    conn_id = changes = 0
+    conn = getattr(_LOCAL, "conn", None)
+    if conn is not None and getattr(_LOCAL, "path", None) == path:
+        with suppress(sqlite3.ProgrammingError):
+            conn_id, changes = id(conn), conn.total_changes
+    ino, mtime, _, wal_mtime, wal_size = sqlite_file_signature(path)
+    return str(path), conn_id, changes, ino, mtime, wal_mtime, wal_size
 
 
 def _make_connection() -> sqlite3.Connection:
@@ -95,9 +123,13 @@ def get_db():
     the code uses the DB (one statement per with-block).
     """
     conn = getattr(_LOCAL, "conn", None)
+    if conn is not None and getattr(_LOCAL, "path", None) != DB_PATH:
+        reset_connection()
+        conn = None
     if conn is None:
         conn = _make_connection()
         _LOCAL.conn = conn
+        _LOCAL.path = DB_PATH
     try:
         yield conn
     except Exception:

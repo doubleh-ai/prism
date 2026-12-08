@@ -5,6 +5,7 @@ import logging
 import math
 import time
 from datetime import date, datetime, timedelta
+from threading import Lock
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -106,6 +107,9 @@ _OVERVIEW_SLOTS = asyncio.Semaphore(2)
 BENCHMARK_SYMBOLS = frozenset({"AP", "B", "CS", "EC", "JD", "LH"})
 _refreshing = False
 _log = logging.getLogger(__name__)
+_UNIVERSE_CACHE_SECONDS = 15.0
+_universe_cache_lock = Lock()
+_universe_cache = None
 
 
 def normalize_symbol(value: str) -> str | None:
@@ -512,6 +516,43 @@ def universe(*, include_basis: bool = False):
         "freshness_calendar_days": FRESH_DAYS,
         "refreshing": _refreshing,
     }
+
+
+_ORIGINAL_UNIVERSE = universe
+
+
+def peek_cached_universe() -> dict | None:
+    """Read a warm snapshot without waiting for a worker rebuilding it."""
+    if not _universe_cache_lock.acquire(blocking=False):
+        return None
+    try:
+        if _universe_cache is not None:
+            reader, expires, result = _universe_cache
+            if reader is universe is _ORIGINAL_UNIVERSE and time.monotonic() < expires:
+                return result
+        return None
+    finally:
+        _universe_cache_lock.release()
+
+
+def cached_universe_with_basis() -> dict:
+    """Share short-lived read-only observations across market sensors."""
+    global _universe_cache
+    with _universe_cache_lock:
+        reader = universe
+        if _universe_cache is not None:
+            cached_reader, expires, result = _universe_cache
+            if cached_reader is reader and time.monotonic() < expires:
+                return result
+        result = reader(include_basis=True)
+        _universe_cache = (reader, time.monotonic() + _UNIVERSE_CACHE_SECONDS, result)
+        return result
+
+
+def reset_universe_cache_for_tests() -> None:
+    global _universe_cache
+    with _universe_cache_lock:
+        _universe_cache = None
 
 
 async def _refresh_overview():

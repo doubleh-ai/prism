@@ -35,7 +35,8 @@ flowchart TD
 | 旧对话 URL | `server/main.py`、`server/chat.py` | 只映射 Native 开始/停止；旧交互回应返回 409，无旧运行器开关 |
 | 辅助模型 | `server/services/auxiliary_model.py` | 无状态直接 HTTP；无工具、会话、子进程、重试或备用后端 |
 | 历史对话 | `server/conversations.py` → `legacy_history.py` | 只读平台 SQLite 中的公开历史；离线导入单独执行 |
-| 行情 / 扫描 | `market/`、`indicators/scanner.py` | 专用 Python 数据服务与已有任务入口 |
+| 行情 / 扫描 | `market/`、`indicators/scanner.py` | 专用 Python 数据服务、SQLite 一致性 L1 内存缓存与 SWR 单飞刷新缓存 |
+| 独立只读 MCP | `server/mcp_provider.py`、`market/swr_cache.py` | Bearer 令牌隔离的只读 HTTP/JSON-RPC 网关与定时传感器预热（不用于进程内 Native 对话回路） |
 | 旧个股分析 | `analysis.py`、`capabilities.py` | 只读已有状态与报告；启动固定策略拒绝，新问题转到 Native 对话 |
 | 健康观察 | `server/health.py` | 检查 Native 入口、目录与本地模型配置；不调用模型或 CLI |
 
@@ -76,7 +77,7 @@ Responses 请求使用 `store: false`，不创建提供方会话，不依赖远�
 
 取消请求写入所属任务的取消意图。运行器停止模型等待，等待已经归属的资源收尾并保存结果，然后通过 `Lease.finish` 与终态事件确认完成。网页不能把取消 API 的受理响应直接当成“底层已经停止”。
 
-[`work_lifecycle.py`](../server/work_lifecycle.py) 管理 `request`、`agent`、`analysis`、`scan`、`market`、`auxiliary`、`capability`、`diagnostic` 等生产者；`work_adapters.py` 把 HTTP 和业务工作绑定到真实归属。取消异步等待不会凭空终止线程或清空计数。维护排空必须包括原生 Agent 及其派生工作，详见 [任务归属与排空](work-lifecycle.md)。
+[`work_lifecycle.py`](../server/work_lifecycle.py) 管理 `request`、`agent`、`analysis`、`scan`、`market`、`auxiliary`、`capability`、`diagnostic` 等生产者；`work_adapters.py` 把 HTTP 和业务工作绑定到真实归属。取消异步等待不会凭空终止线程或清空计数。维护排空与进程关闭同样停止只读 MCP 预热循环并取消未完成的 SWR 后台刷新，必须包括原生 Agent 及其派生工作，详见 [任务归属与排空](work-lifecycle.md)。
 
 ## 数据面：执行、证据、报告分别保存
 
@@ -132,6 +133,8 @@ SQLite 路径由 `server/config.py` 的 `STOCK_DATA_DIR` 和 `server/database.py
 | `server/agent/provider.py` | 分帧、工具参数、停止原因、用量完整性、提供方地址和超时 |
 | `server/agent/prompts.py` | 方法和研究规则；不能只靠提示词授予权限 |
 | `server/agent/tools.py` / `server/capabilities.py` | 封闭工具参数、真实账号与任务、审计、结果过滤和幂等 |
+| `server/mcp_provider.py` / `server/market/swr_cache.py` | 独立只读 MCP 鉴权、22 项工具 schema、SWR 缓存单飞刷新、定时预热与排空收尾 |
+| `server/market/cache.py` / `server/database.py` | SQLite 持久化与进程内一致性 L1 缓存、失效边界及观测日期保留 |
 | `server/agent/sources.py` / `knowledge.py` / `public_text.py` | 外部资料与历史记录的安全、时效、公开文本投影 |
 | `server/research/ledger.py` / `routes.py` | 资料—主张—关系—版本，账号内只读页面接口 |
 | `static/js/app.core.js` / `app.chat.js` | 会话加载、读者恢复、停止、重复事件和跨会话竞态 |
