@@ -62,9 +62,9 @@
 
 ### 4. 全球与盘中突发风向雷达 (`/prism?mode=radar`)
 
-- **6 路中英一手源并行巡检与跨源去重**：后台定时聚合财联社电报、新浪 7×24、东方财富全球快讯、美联储官方新闻稿（Fed RSS）、美国 SEC `8-K` 重大临时披露及 CNBC 全球科技/宏观源，内置跨源近义同题归并与 `T0 / T1 / T2` 反噪音分级，盘中新增催化支持右上角淡入提示与可选 `T0` 浏览器桌面强提醒。
+- **6 路中英一手源并行巡检与跨源去重**：后台定时聚合财联社电报、新浪 7×24、东方财富全球快讯、美联储官方新闻稿（Fed RSS）、美国 SEC `8-K` 重大临时披露及 CNBC 全球科技/宏观源，内置跨源近义同题归并与 `T0 / T1 / T2` 反噪音分级，盘中新增催化支持页面浮动提示。
 - **24h 跨市场与外盘资金锚（Cross-Asset Tape）**：0 Token 联动离岸人民币（`USD/CNH`）、沪深 300、恒生科指、纳斯达克及 24 小时外盘 WTI 油/布油/美黄金/伦铜与内盘主力涨跌，快速辨别盘中传闻与资金真共振。
-- **实时联网溯源与多端强提醒**。支持按需调用 Google Gemini + `google_search` 核验。提醒可发送到微信官方服务号或测试号，也支持 Bark（iOS/macOS）、ntfy、PushPlus、Server酱、飞书、企业微信、钉钉和 Telegram。
+- **实时联网溯源与多端推送**。支持按需调用 Google Gemini + `google_search` 核验。可将工作台安装为 PWA，并通过原生 Web Push 接收雷达事件、作战简报和私人盯盘提醒。每台设备可单独设置触发条件。
 
 ### 5. 圈内情报池与私人守望 (`/prism?mode=intel`)
 
@@ -114,7 +114,7 @@ flowchart TB
     subgraph External["外部模型矩阵 · 公开行情源 · 触达通道"]
         LLM["8 大隔离模型槽位<br/>DeepSeek · MiniMax · Kimi · GLM<br/>Gemini · Claude · OpenAI"]
         SRC["公开市场与监管信源<br/>沪深港美行情 · 交易所仓单 · 巨潮公告<br/>Fed RSS · SEC 8-K · Google Search"]
-        PUSH["HTTPS 推送网关<br/>微信官方直推 · Bark · ntfy · Webhook"]
+        PUSH["浏览器 Web Push 服务<br/>VAPID 验证与消息加密"]
     end
 
     DB[("SQLite (WAL 并发模式)<br/>账号隔离画像/底牌 · 会话事件流<br/>期货日线/仓单 · 复盘对账账本")]
@@ -205,10 +205,12 @@ docker run -d --name prism \
 | `PRISM_TUSHARE_TOKEN` | 可选 Tushare Pro Token，补充期货扩展量化数据复核 | 可选 |
 | `PRISM_MCP_READ_TOKEN` / `PRISM_DISABLE_MCP_WARMER` | 可选独立只读 MCP Bearer 令牌（32–512 位 ASCII）；配置后默认启用定时传感器预热，设 `PRISM_DISABLE_MCP_WARMER=1` 可关闭预热 | 可选 |
 | `PRISM_WECOM_CORP_ID` / `PRISM_WECOM_CALLBACK_TOKEN` / `PRISM_WECOM_ENCODING_AES_KEY` | 可选企业微信「微信插件」应用接收消息回调凭证，支持个人微信直接长按转发入库圈内情报池 | 可选（也可在管理台在线配置） |
-| `WECHAT_MP_APP_ID` / `WECHAT_MP_APP_SECRET` / `WECHAT_MP_TOKEN` / `WECHAT_MP_TEMPLATE_ID` | 微信公众号一对一模板消息凭证。`WECHAT_MP_CLICK_URL` 和 `WECHAT_MP_ACCOUNT_LABEL` 分别设置消息跳转链接和公众号名称 | 可选，管理配置优先 |
+| `PRISM_VAPID_PRIVATE_KEY` / `PRISM_VAPID_SUBJECT` | 可选 Web Push 私钥（32 字节 P-256 标量的 Base64URL 编码）和联系地址（`mailto:` 或 `https://`） | 默认生成并在 SQLite 保存密钥，联系地址为 `mailto:prism-notify@example.com` |
 | `PRISM_COOKIE_SECURE` / `PRISM_ALLOWED_ORIGINS` | 生产 HTTPS Cookie 保护与允许的浏览器 Origin 白名单 | 生产推荐 |
 
-微信官方直推需在管理端启用网关。在微信公众平台填写部署地址加 `/api/wechat/mp/callback` 作为明文回调 URL，使用与网关一致的 Callback Token。所选消息模板应匹配 `first`、`keyword1`、`keyword2`、`keyword3` 和 `remark` 字段。用户在「风向雷达 → 微信提醒」扫码绑定。若账号缺少场景二维码权限，可先用公众平台提供的关注二维码关注账号，再发送页面上的 6 位绑定码。
+Web Push 需要 HTTPS（本机回环地址可用于调试）和支持 Push API 的浏览器。在「风向雷达 → PWA 推送」安装应用、启用本机推送或向已订阅设备发送测试消息。自托管时保留持久化 SQLite 或稳定的 `PRISM_VAPID_PRIVATE_KEY`，更换密钥后设备需要重新订阅。
+
+iOS/iPadOS 16.4 及以上需要先把网页添加到主屏幕，再从主屏幕打开并授权。[WebKit 主屏幕 Web Push 支持说明](https://webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/)
 
 ---
 

@@ -358,15 +358,17 @@ async def test_tool_data_and_repeated_failures_record_once_without_affecting_rep
     requested = [_tool_use_turn(f"evaluate-{i}", "indicator_eval") for i in range(7)]
     errors = ["data_insufficient", "unavailable", "unavailable", "not_found", "PRIVATE_ERROR"]
     codes = iter([*errors, "PRIVATE_OTHER", "PRIVATE_OTHER"])
+    turns = iter((requested[:2], requested[2:]))
 
     async def fake_execute(self, name, args, call_id):
         return {"ok": False, "error": {"code": next(codes), "message": "PRIVATE_TOOL_RESULT"}}
 
     async def script(messages, **kwargs):
-        if not any(message["role"] == "assistant" for message in messages):
-            for call in requested:
+        calls = next(turns, None)
+        if calls:
+            for call in calls:
                 yield call
-            yield _tool_use_batch(requested)
+            yield _tool_use_batch(calls)
         else:
             yield {"type": "text_delta", "text": "PRIVATE_REPORT"}
             yield done()

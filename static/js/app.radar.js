@@ -1,5 +1,5 @@
 /* Prism V4.2 — Global Event Radar War Room & Topbar Sentinel (Pure User Plane)
-   Platform-level Gemini Search Grounding & Mobile Push are managed exclusively in Ops (/ops/). */
+   System notifications are delivered by Web Push. */
 (function () {
   'use strict';
 
@@ -51,16 +51,7 @@
     el._t = setTimeout(function () { el.classList.remove('show'); }, 3400);
   }
 
-  /* ── Live new-event alerts: fade toast (T0/T1) + opt-in browser notification (T0) ── */
-  var NOTIFY_KEY = 'prism-radar-notify';
-
-  function notifyEnabled() {
-    try {
-      return typeof Notification !== 'undefined' && Notification.permission === 'granted' &&
-        localStorage.getItem(NOTIFY_KEY) === '1';
-    } catch (e) { return false; }
-  }
-
+  /* ── Live new-event toasts ── */
   function showLiveToast(ev) {
     if (typeof document === 'undefined' || !document.body) return;
     var wrap = document.getElementById('radarLiveToasts');
@@ -91,23 +82,6 @@
     }, ev.tier === 'T0' ? 9000 : 6000);
   }
 
-  function showBrowserNotification(ev) {
-    if (!notifyEnabled()) return;
-    try {
-      var n = new Notification('Prism 风向 · T0 突发', {
-        body: String(ev.title || '').slice(0, 120),
-        tag: 'prism-radar-' + (ev.id || ''),
-        icon: '/static/favicon.svg',
-      });
-      n.onclick = function () {
-        try { window.focus(); } catch (e) {}
-        state.selectedId = ev.id || '';
-        window.PrismRadar.openWorkspace();
-        n.close();
-      };
-    } catch (e) {}
-  }
-
   function announceNewEvents(feed) {
     var events = (feed && Array.isArray(feed.events)) ? feed.events : [];
     var ids = {};
@@ -117,11 +91,7 @@
       return ev && ev.id && !state.seenIds[ev.id] && (ev.tier === 'T0' || ev.tier === 'T1');
     });
     state.seenIds = ids;
-    fresh.slice(0, 3).reverse().forEach(function (ev) {
-      var backgrounded = document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus());
-      if (!document.hidden) showLiveToast(ev);
-      if (ev.tier === 'T0' && backgrounded) showBrowserNotification(ev);
-    });
+    if (!document.hidden) fresh.slice(0, 3).reverse().forEach(showLiveToast);
   }
 
   function api(url, opts) {
@@ -381,14 +351,25 @@
     );
   }
 
-  function renderNotificationButtons(buttonClass, notifyId) {
-    var enabled = notifyEnabled();
-    return '<button type="button" class="' + buttonClass + ' radar-notify-btn' + (enabled ? ' is-on' : '') + '" id="' + notifyId + '" ' +
-      'title="T0 突发可在后台弹出浏览器系统通知" aria-pressed="' + enabled + '" ' +
-      'onclick="window.PrismRadar.toggleBrowserNotify()">' + (enabled ? 'T0 提醒已开启' : '开启 T0 浏览器提醒') + '</button>' +
-      '<button type="button" class="' + buttonClass + ' radar-wechat-btn" data-prism-tip-term="微信官方直推" ' +
-      'onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open(\'push\')">微信提醒</button>';
+  function webPushEnabled() {
+    var push = window.PrismPWA && window.PrismPWA.state();
+    return !!(push && push.permission === 'granted' && push.localDevice && push.localDevice.enabled);
   }
+
+  function renderPushButton(buttonClass) {
+    var enabled = webPushEnabled();
+    return '<button type="button" class="' + buttonClass + ' radar-pwa-btn' + (enabled ? ' is-on' : '') +
+      '" data-prism-tip-term="PWA全端推送" onclick="window.PrismPrivateAgent && window.PrismPrivateAgent.open(\'push\')">' +
+      (enabled ? '✓ PWA 推送已开' : 'PWA 推送') + '</button>';
+  }
+
+  window.addEventListener('prism:pwa-change', function () {
+    var enabled = webPushEnabled();
+    document.querySelectorAll('.radar-pwa-btn').forEach(function (button) {
+      button.classList.toggle('is-on', enabled);
+      button.textContent = enabled ? '✓ PWA 推送已开' : 'PWA 推送';
+    });
+  });
 
   function renderWorkspaceView() {
     var sideEl = document.getElementById('radarSidebarInner');
@@ -428,7 +409,7 @@
           '<div class="radar-side-card__meta">6 路中英一手源并行 · ' + esc(cadence) + 's 轮询</div>' +
           '<div class="radar-side-card__actions">' +
             '<button type="button" class="market-secondary-btn" id="radarSideRefreshBtn" onclick="window.PrismRadar.refreshNow()">↻ 立即巡检</button>' +
-            '<div class="radar-side-card__notifications">' + renderNotificationButtons('market-secondary-btn', 'radarNotifyBtn') + '</div>' +
+            renderPushButton('market-secondary-btn') +
           '</div>' +
         '</div>' +
         '<div class="radar-side-section-lbl">级别与地域筛选</div>' +
@@ -448,7 +429,7 @@
             f[1] + ' ' + f[2] + '</button>';
         }).join('') +
         '<button type="button" class="radar-chip" onclick="window.PrismRadar.refreshNow()">↻ 巡检</button>' +
-        renderNotificationButtons('radar-chip', 'radarMobileNotifyBtn') +
+        renderPushButton('radar-chip') +
       '</div>';
 
     var headerHtml =
@@ -614,11 +595,7 @@
         this.fetchFeed({ bg: true });
       }
       state.pollTimer = setInterval(function () {
-        // Hidden tabs pause entirely unless the user opted into T0 browser notifications (then 60s cadence).
-        if (document.hidden) {
-          if (!notifyEnabled() || Date.now() - (state.lastFetchAt || 0) < 58000) return;
-        }
-        window.PrismRadar.fetchFeed({ bg: true });
+        if (!document.hidden) window.PrismRadar.fetchFeed({ bg: true });
       }, 30000);
       if (!state.visibilityBound && typeof document.addEventListener === 'function') {
         state.visibilityBound = true;
@@ -633,28 +610,6 @@
     renderWorkspace: async function () {
       renderWorkspaceView();
       await this.fetchFeed({ bg: true });
-    },
-
-    toggleBrowserNotify: async function () {
-      if (typeof Notification === 'undefined') {
-        toast('当前浏览器不支持系统通知');
-        return;
-      }
-      try {
-        if (notifyEnabled()) {
-          localStorage.setItem(NOTIFY_KEY, '0');
-          toast('已关闭 T0 浏览器提醒');
-        } else {
-          var perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
-          if (perm !== 'granted') {
-            toast('浏览器未授予通知权限，可在地址栏左侧站点设置中开启');
-            return;
-          }
-          localStorage.setItem(NOTIFY_KEY, '1');
-          toast('已开启：T0 突发将在后台弹出系统通知');
-        }
-      } catch (e) {}
-      renderWorkspaceView();
     },
 
     openWorkspace: function () {
@@ -1009,7 +964,7 @@
      Zero-mutation attribute annotator + instant floating popover
      ═══════════════════════════════════════════════════════════ */
   var PRISM_GLOSSARY = {
-    '微信官方直推': { t: '微信官方直推', d: '关注并绑定已配置的公众号后，Prism 可以把风向与私人盯盘提醒发到你的微信。支持微信扫码或向公众号发送绑定码。' },
+    'PWA全端推送': { t: 'PWA全端推送', d: '授权后，支持 Web Push 的设备可在工作台关闭时接收风向、私人盯盘和简报通知。iPhone 或 iPad 需从主屏幕打开 Prism 后开启推送。' },
     '慢速演示': { t: '慢速演示', d: '桌面用虚拟鼠标逐步展示 Agent 如何操作工作台。你可以暂停跟随或随时接手。' },
     '极速直达': { t: '极速直达', d: 'Agent 直接完成工作台操作，在回复末尾列出数据修改、后台任务和视图跳转。' },
     'PE(TTM)': { t: 'PE(TTM) · 滚动市盈率', d: '市值 ÷ 最近连续 4 个季度净利润总和，反映“按现在赚钱速度，回本需要几年”。比静态市盈率更能反映最新业绩变化。' },

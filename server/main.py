@@ -9,14 +9,14 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from lru import LRU
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import StreamingResponse
 
-from . import feedback_monitor, feedback_progress, feedback_review
+from . import feedback_monitor, feedback_progress, feedback_review, web_push
 from .activity import ActivityMiddleware
 from .agent.api import cancel as native_chat_cancel
 from .agent.api import chat_stream as native_chat_stream
@@ -138,9 +138,6 @@ from .research import router as research_router
 from .research.knowledge import init_knowledge_db
 from .research.knowledge import router as knowledge_router
 from .watchlist import router as watchlist_router
-from .wechat_mp import admin_router as wechat_mp_admin_router
-from .wechat_mp import init_wechat_mp_db
-from .wechat_mp import user_router as wechat_mp_user_router
 from .work_adapters import WorkAdmissionMiddleware
 from .work_lifecycle import KINDS, bind_manager
 from .work_runtime import open_runtime
@@ -167,7 +164,7 @@ init_journal_hub_db()
 init_private_agent_db()
 init_model_routes_db()
 init_event_radar_db()
-init_wechat_mp_db()
+web_push.init_web_push_db()
 init_dragon_tiger_db()
 sync_ops_provider_credentials()
 if os.environ.get("PRISM_SINGLE_WORKER") == "1":
@@ -278,6 +275,8 @@ _CSP = (
     "img-src 'self' data: https:; "  # data: URIs for SVG icons
     "font-src 'self' data:; "
     "connect-src 'self'; "
+    "manifest-src 'self'; "
+    "worker-src 'self'; "
     "frame-src 'self'; "  # report viewer iframe
     "frame-ancestors 'none'; "
     "base-uri 'self'; "
@@ -320,6 +319,7 @@ class StaticCacheControlMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         if request.url.path == "/static/sw.js":
             response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Service-Worker-Allowed"] = "/"
         elif request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
@@ -397,6 +397,15 @@ def _legacy_futures_redirect(request: Request):
 def _has_legacy_futures_link(request: Request) -> bool:
     params = request.query_params
     return params.get("mode") == "futures" or ("futures" in params and "mode" not in params)
+
+
+@app.get("/manifest.webmanifest")
+async def pwa_manifest():
+    return FileResponse(
+        STATIC_DIR / "manifest.webmanifest",
+        media_type="application/manifest+json",
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @app.get("/login", response_class=HTMLResponse)
@@ -1037,8 +1046,7 @@ app.include_router(journal_hub_router)
 app.include_router(model_routes_router)
 app.include_router(event_radar_router)
 app.include_router(event_radar_admin_router)
-app.include_router(wechat_mp_user_router)
-app.include_router(wechat_mp_admin_router)
+app.include_router(web_push.router)
 app.include_router(billing_ops_router)
 app.include_router(user_model_router)
 app.include_router(operations_router)

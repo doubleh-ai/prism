@@ -38,26 +38,6 @@ class RequestIDFilter(logging.Filter):
         return True
 
 
-class _WeChatURLFilter(logging.Filter):
-    """Keep WeChat credentials, QR tickets, and callback signatures out of request logs."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        url_index = 1 if record.name == "httpx" else 2
-        args = record.args
-        if not isinstance(args, tuple) or len(args) <= url_index:
-            return True
-        url, query_separator, _ = str(args[url_index]).partition("?")
-        if query_separator and (
-            url.startswith(("https://api.weixin.qq.com/", "https://mp.weixin.qq.com/"))
-            or url.endswith("/api/wechat/mp/callback")
-        ):
-            record.args = (*args[:url_index], url, *args[url_index + 1 :])
-        return True
-
-
-_wechat_url_filter = _WeChatURLFilter()
-
-
 def configure_logging(log_file: str, level: str = "INFO") -> logging.Logger:
     """Set up logging with rotation, request-ID enrichment, and stdout mirror.
 
@@ -93,8 +73,6 @@ def configure_logging(log_file: str, level: str = "INFO") -> logging.Logger:
     rid_filter = RequestIDFilter()
     file_handler.addFilter(rid_filter)
     stream_handler.addFilter(rid_filter)
-    logging.getLogger("httpx").addFilter(_wechat_url_filter)
-    logging.getLogger("uvicorn.access").addFilter(_wechat_url_filter)
 
     return logging.getLogger("prism")
 

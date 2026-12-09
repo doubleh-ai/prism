@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '239',
+  _clientAssetVersion: '241',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -161,9 +161,9 @@ var App = {
     if (this._initCopilot) this._initCopilot();
     var params = new URLSearchParams(location.search);
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/static/sw.js', {updateViaCache: 'none'}).then(function(reg) {
-        try { reg.update(); } catch(e) {}
-      }).catch(function(){});
+      var worker = window.PrismPWA ? window.PrismPWA.register() :
+        navigator.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
+      worker.then(function(reg) { return reg.update(); }).catch(function(){});
     }
     var savedPillar = '';
     try { savedPillar = localStorage.getItem('prism-last-pillar:' + this.user) || ''; } catch(e) {}
@@ -744,8 +744,12 @@ document.addEventListener('click', function(event) {
       anchor.hasAttribute('download') || anchor.hasAttribute('data-knowledge-claim')) return;
   if (App.navigateInternalUrl(anchor.getAttribute('href'))) event.preventDefault();
 });
-document.getElementById('msgList').addEventListener('scroll', function() { App._updateTOC(); });
-window.addEventListener('resize', function() { App._buildTOC(); });
+document.getElementById('msgList').addEventListener('scroll', function() {
+  if (App._updateTOC) App._updateTOC();
+});
+window.addEventListener('resize', function() {
+  if (App._buildTOC) App._buildTOC();
+});
 document.addEventListener('click', function(e) {
   if (!e.target.closest('#acDropdown')&&!e.target.closest('#input')) App.hideAC();
   var sd = document.getElementById('skillDrawer');

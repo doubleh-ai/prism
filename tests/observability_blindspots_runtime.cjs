@@ -69,6 +69,7 @@ function fixture(pathname, readyState = 'loading') {
     NodeFilter: { SHOW_TEXT: 4 },
     innerWidth: 1280, innerHeight: 800,
     location: new URL('http://localhost' + pathname),
+    navigator: { onLine: true },
     addEventListener: windowEvents.addEventListener.bind(windowEvents),
     setTimeout: (fn, delay) => addTimer(timeouts, fn, delay),
     clearTimeout: id => timeouts.delete(id),
@@ -111,7 +112,7 @@ function standaloneDiagnostics() {
   load(browser, 'app.diagnostics.js');
   const api = browser.PrismDiagnostics;
   assert.equal(browser.App, undefined);
-  for (const method of ['init', 'capture', 'scanUi']) assert.equal(typeof api[method], 'function');
+  for (const method of ['init', 'capture', 'scanUi', 'isUnloading']) assert.equal(typeof api[method], 'function');
   assert.equal(timeouts.size, 0);
   api.capture('js_error', 'Unrendered account');
   root.setAttribute('data-account', ' ');
@@ -152,11 +153,11 @@ function standaloneDiagnostics() {
   assert.equal(event.version, 'v0.30.2');
   assert.equal(event.page, '/futures');
   assert.equal(event.context.mode, 'futures');
-  assert.equal(event.context.client_asset_version, '239');
+  assert.equal(event.context.client_asset_version, '241');
   api.scanUi();
   assert.equal(diagnostics.length, 3, 'unchanged watchdog findings are deduplicated');
   windowEvents.dispatchEvent(Object.assign(new Event('error'), {
-    filename: 'http://localhost/static/js/futures.js?v=239', message: 'Render failed', lineno: 7,
+    filename: 'http://localhost/static/js/futures.js?v=241', message: 'Render failed', lineno: 7,
   }));
   assert.equal(diagnostics.at(-1).context.source, '/static/js/futures.js');
 
@@ -236,11 +237,11 @@ function prismWatchdog() {
   assert.equal(event.version, 'v0.30.2');
   assert.equal(event.context.server_revision, 'synthetic-revision');
   assert.equal(event.context.repair_scope, 'market');
-  assert.equal(event.context.client_asset_version, '239');
+  assert.equal(event.context.client_asset_version, '241');
 }
 
 async function fetchMonitor() {
-  const { browser, diagnostics, nativeCalls, replies } = prism();
+  const { browser, diagnostics, nativeCalls, replies, windowEvents } = prism();
   const capture = browser.App._captureDiagnostic;
   let captureCalls = 0;
   browser.App._captureDiagnostic = function (...args) {
@@ -315,6 +316,25 @@ async function fetchMonitor() {
   }
   assert.equal(diagnostics.length, 5, 'policy, exclusions, diagnostic POST failures and expected aborts stay quiet');
 
+  for (const lifecycleEvent of ['pagehide', 'beforeunload', 'offline']) {
+    const route = '/api/quiet-' + lifecycleEvent;
+    replies.set(route, offline);
+    if (lifecycleEvent === 'offline') browser.navigator.onLine = false;
+    else windowEvents.dispatchEvent(new Event(lifecycleEvent));
+    assert.equal(browser.PrismDiagnostics.isUnloading(), lifecycleEvent !== 'offline');
+    const previousCaptureCalls = captureCalls;
+    await assert.rejects(browser.fetch(route), error => error === offline);
+    assert.equal(captureCalls, previousCaptureCalls, 'unmanaged fetch skips capture');
+    await assert.rejects(browser.App.api(route), error => error === offline);
+    browser.PrismDiagnostics.capture('api_network_error', 'Direct network capture ' + lifecycleEvent);
+    assert.equal(diagnostics.length, 5, 'managed fetch and direct capture stay quiet');
+    browser.navigator.onLine = true;
+    windowEvents.dispatchEvent(new Event('pageshow'));
+    assert.equal(browser.PrismDiagnostics.isUnloading(), false);
+  }
+  await assert.rejects(browser.fetch('/api/quiet-beforeunload'), error => error === offline);
+  assert.equal(diagnostics.at(-1).context.route, '/api/quiet-beforeunload', 'pageshow resumes network reports');
+
   const futures = fixture('/futures');
   futures.put('futures-content').setAttribute('data-account', 'synthetic-account');
   futures.replies.set('/api/futures/overview', new Response(null, { status: 503 }));
@@ -340,6 +360,20 @@ async function streamDiagnostics() {
   const earlyEof = streamResponse(async () => ({ done: true }));
   const stock = prism();
   load(stock.browser, 'app.chat.js', 'app.copilot.js');
+  const app = stock.browser.App;
+  const input = stock.browser.document.getElementById('input');
+  input.value = 'Synthetic stock question';
+  app.selectAC = () => false;
+  let finishConversation;
+  app.newConv = () => new Promise(resolve => { finishConversation = resolve; });
+  const pendingSend = app.send();
+  stock.windowEvents.dispatchEvent(new Event('pagehide'));
+  finishConversation(true);
+  await pendingSend;
+  assert.equal(input.value, 'Synthetic stock question', 'unload preserves the composer while creating a conversation');
+  assert.equal(stock.nativeCalls.length, 0, 'no research request starts after the page exits');
+  stock.windowEvents.dispatchEvent(new Event('pageshow'));
+
   stock.replies.set(replayRoute, streamResponse(async () => ({
     done: false, value: new TextEncoder().encode('data: [DONE]\n'),
   })));
@@ -366,6 +400,27 @@ async function streamDiagnostics() {
     {}, streamResponse(async () => { throw abort; }), () => {},
   ), error => error === abort);
   assert.equal(stock.diagnostics.length, 2, 'stock SSE suppresses AbortError and aborted signal');
+
+  for (const lifecycleEvent of ['pagehide', 'beforeunload']) {
+    const unloadingStream = { active: true, runId: 'test-run', transportController: new AbortController() };
+    stock.browser.Streams['test-conversation'] = unloadingStream;
+    const callsBeforeUnload = stock.nativeCalls.length;
+    await stock.browser.App._readNativeStream(unloadingStream, streamResponse(async () => {
+      stock.windowEvents.dispatchEvent(new Event(lifecycleEvent));
+      assert.equal(stock.browser.PrismDiagnostics.isUnloading(), true);
+      assert.equal(unloadingStream.transportController.signal.aborted, true);
+      throw new TypeError('Stock stream transport closed during ' + lifecycleEvent);
+    }), () => {});
+    assert.equal(unloadingStream.unloading, true);
+    assert.equal(stock.nativeCalls.length, callsBeforeUnload, 'unload skips replay, diagnostics and server cancellation');
+    stock.windowEvents.dispatchEvent(new Event('pageshow'));
+  }
+  stock.browser.navigator.onLine = false;
+  const offlineStock = new TypeError('Stock stream closed while offline');
+  await assert.rejects(stock.browser.App._readNativeStream(
+    {}, streamResponse(async () => { throw offlineStock; }), () => {},
+  ), error => error === offlineStock);
+  assert.equal(stock.diagnostics.length, 2, 'offline stock SSE does not report a disconnect');
 
   const futures = fixture('/futures');
   futures.put('futures-content').setAttribute('data-account', 'synthetic-account');
@@ -396,6 +451,25 @@ async function streamDiagnostics() {
   await new Promise(setImmediate);
   assert.equal(futures.diagnostics.at(-1).component, 'sse', 'futures EOF before a terminal event is reported');
   assert.equal(futures.diagnostics.length, 2);
+
+  for (const lifecycleEvent of ['pagehide', 'beforeunload', 'offline']) {
+    if (lifecycleEvent === 'offline') futures.browser.navigator.onLine = false;
+    let signal;
+    futures.replies.set(startRoute, (_input, init) => {
+      signal = init.signal;
+      return streamResponse(async () => {
+        if (lifecycleEvent !== 'offline') futures.windowEvents.dispatchEvent(new Event(lifecycleEvent));
+        throw new TypeError('Futures stream transport closed during ' + lifecycleEvent);
+      });
+    });
+    copilot.intervene('Synthetic futures connection loss during ' + lifecycleEvent);
+    await new Promise(setImmediate);
+    assert.equal(futures.browser.PrismDiagnostics.isUnloading(), lifecycleEvent !== 'offline');
+    assert.equal(signal.aborted, lifecycleEvent !== 'offline');
+    assert.equal(futures.diagnostics.length, 2, 'expected futures SSE loss does not report a disconnect');
+    futures.windowEvents.dispatchEvent(new Event('pageshow'));
+  }
+  assert.equal(futures.nativeCalls.some(call => call.input === '/api/agent/chat/cancel'), false);
 }
 
 async function main() {

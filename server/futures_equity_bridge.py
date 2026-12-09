@@ -139,7 +139,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         id="energy_chem",
         name="原油芳烃与煤化工烯烃聚酯链",
         industry_category="能源化工",
-        upstream_futures=("SC", "PG", "MA", "PX", "BZ"),
+        upstream_futures=("PG", "MA", "PX", "BZ", "SC"),
         midstream_margins=("mto_spread", "px_ta_margin"),
         downstream_futures=(
             "TA",
@@ -252,7 +252,7 @@ SUPPLY_CHAINS: dict[str, SupplyChainDef] = {
         id="polyester_aromatics",
         name="芳烃聚酯与化纤纺织链",
         industry_category="能源化工",
-        upstream_futures=("SC", "PX", "BZ", "TA", "EG"),
+        upstream_futures=("PX", "TA", "BZ", "EG", "SC"),
         midstream_margins=("ta_pf_spread", "px_ta_margin"),
         downstream_futures=("PF", "PR", "CY"),
         equities=(

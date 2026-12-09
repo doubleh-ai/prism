@@ -863,11 +863,13 @@
     },
 
     _captureSseDisconnect: function (err, route, signal) {
-      if (err && err.name !== 'AbortError' && !signal?.aborted && window.PrismDiagnostics) {
-        window.PrismDiagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
-          severity:'warning', component:'sse', context:{route:route}
-        });
-      }
+      var diagnostics = window.PrismDiagnostics;
+      if (!diagnostics || diagnostics.isUnloading?.() ||
+          (typeof navigator !== 'undefined' && navigator && navigator.onLine === false)) return;
+      if (!err || err.name === 'AbortError' || signal?.aborted) return;
+      diagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
+        severity:'warning', component:'sse', context:{route:route}
+      });
     },
 
     intervene: async function (promptText, preferredSkill, responseMode) {

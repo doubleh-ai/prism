@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 from fastapi.testclient import TestClient
 
 
@@ -124,6 +127,9 @@ def test_private_position_state_and_prompt_injection_and_watchman(monkeypatch, t
     rb = c_bob.get("/api/private-agent/hub")
     assert rb.status_code == 200
     assert rb.json()["position_state"]["configured"] is False
+    assert rb.json()["watchman_rules"] == []
+    assert "web_push" in rb.json()
+    assert "push" not in rb.json()
 
     # Snapshot Alice's run profile -> verify 3-layer memory + Devil's Advocate prompt injection
     with database.get_db() as db:
@@ -149,6 +155,38 @@ def test_private_position_state_and_prompt_injection_and_watchman(monkeypatch, t
     assert rc.json()["summary"]["triggered"] == 1
     assert rc.json()["rules"][0]["triggered_at"] is not None
     assert "1465" in rc.json()["rules"][0]["trigger_summary"]
+
+
+def test_concurrent_watchman_checks_send_only_once(monkeypatch, test_user):
+    from server import private_agent
+
+    owner = test_user["username"]
+    private_agent.create_watchman_rule(owner, "600519 跌破 1480 提醒我")
+    both_selected = Barrier(2)
+    deliveries = []
+
+    def fetch_quotes(_):
+        both_selected.wait(timeout=5)
+        return {"600519": {"price": 1465, "change_pct": -2.1}}
+
+    def deliver(username, _description, _summary):
+        (rule,) = private_agent.list_watchman_rules(username)
+        assert rule["triggered_at"] is not None
+        assert rule["push_delivered"] is False
+        deliveries.append(username)
+        return True
+
+    monkeypatch.setattr(private_agent, "fetch_fast_quotes", fetch_quotes)
+    monkeypatch.setattr(private_agent, "_deliver_private_watch_alert", deliver)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(private_agent.evaluate_watchman_once, [None, owner]))
+
+    assert [outcome["checked"] for outcome in outcomes] == [1, 1]
+    assert sorted(outcome["triggered"] for outcome in outcomes) == [0, 1]
+    assert deliveries == [owner]
+    (rule,) = private_agent.list_watchman_rules(owner)
+    assert rule["push_delivered"] is True
+    assert private_agent.evaluate_watchman_once(owner) == {"checked": 0, "triggered": 0}
 
 
 def test_admin_batch_user_quota_and_preferred_model(monkeypatch, tmp_path):

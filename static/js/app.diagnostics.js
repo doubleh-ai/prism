@@ -4,6 +4,18 @@
   if (window.PrismDiagnostics) return;
 
   var initialized = false;
+  var pageUnloading = false;
+  if (typeof window.addEventListener === 'function') {
+    var markUnloading = function() { pageUnloading = true; };
+    window.addEventListener('beforeunload', markUnloading);
+    window.addEventListener('pagehide', markUnloading);
+    window.addEventListener('pageshow', function() { pageUnloading = false; });
+  }
+
+  function isTransportExpectedQuiet() {
+    return pageUnloading || (typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
+  }
+
   var diagnostics = {
     _diagnosticRecent: {},
     _diagnosticTimer: null,
@@ -42,6 +54,7 @@
     },
 
     _captureDiagnostic: function(kind, message, options) {
+      if (kind === 'api_network_error' && isTransportExpectedQuiet()) return;
       options = options || {};
       var account = (window.App && window.App.user) ||
         document.getElementById('futures-content')?.getAttribute('data-account')?.trim();
@@ -58,7 +71,7 @@
       var context = Object.assign({
         mode:this._mode || (window.App ? 'chat' : 'futures'),
         route:location.pathname,
-        client_asset_version:(window.App && window.App._clientAssetVersion) || '239',
+        client_asset_version:(window.App && window.App._clientAssetVersion) || '241',
         server_revision:(this._releaseData && this._releaseData.deployed_revision) || '',
         viewport:window.innerWidth + 'x' + window.innerHeight
       }, extraContext);
@@ -182,7 +195,7 @@
         }
         return res;
       }, function(err) {
-        if (!expectedRequestCancellation(err)) {
+        if (!expectedRequestCancellation(err) && !isTransportExpectedQuiet()) {
           window.PrismDiagnostics.capture('api_network_error', (err && err.message) || 'API network error', {
             severity:'warning', component:'api', context:{route:route, method:method}
           });
@@ -198,7 +211,8 @@
   window.PrismDiagnostics = {
     init: function() { target._initDiagnostics(); },
     capture: function(kind, message, options) { target._captureDiagnostic(kind, message, options); },
-    scanUi: function() { target._scanUiDiagnostics(); }
+    scanUi: function() { target._scanUiDiagnostics(); },
+    isUnloading: function() { return pageUnloading; }
   };
 
   installFetchMonitor();

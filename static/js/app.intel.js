@@ -665,8 +665,10 @@
   var paState = {
     tab: 'position',
     hub: null,
-    wechatMp: null,
-    bindDialog: null,
+    pushBusy: false,
+    pushFeedback: '',
+    pushDeviceId: null,
+    pushDraft: null,
     refreshRequest: 0,
     draftHoldings: []
   };
@@ -681,7 +683,6 @@
     dlg.innerHTML =
       '<div class="persona-dialog__hd">' +
         '<div>' +
-          '<span class="persona-dialog__kicker">PRIVATE PERSONAL AGENT</span>' +
           '<h2>私人投研助理 · 底牌与守望中心</h2>' +
         '</div>' +
         '<button type="button" class="copilot-icon-btn" id="paCloseBtn" aria-label="关闭">✕</button>' +
@@ -696,13 +697,11 @@
 
     dlg.querySelector('#paCloseBtn').onclick = function () { dlg.close(); };
     dlg.addEventListener('click', function (ev) { if (ev.target === dlg) dlg.close(); });
-    dlg.addEventListener('close', function () {
-      if (paState.bindDialog && paState.bindDialog.open) paState.bindDialog.close();
-    });
     dlg.querySelectorAll('#paTabBar button').forEach(function (btn) {
       btn.onclick = function () {
         paState.tab = btn.getAttribute('data-pa-tab') || 'position';
         dlg.querySelectorAll('#paTabBar button').forEach(function (b) { b.classList.toggle('active', b === btn); });
+        if (paState.tab === 'push' && window.PrismPWA) window.PrismPWA.prepareSubscription();
         renderPrivateBody();
       };
     });
@@ -724,17 +723,19 @@
   function renderPrivateBody() {
     var body = document.getElementById('paDialogBody');
     if (!body) return;
-    if (!paState.hub) {
-      body.innerHTML = '<div class="radar-empty">正在读取你的私人保险箱与守望规则…</div>';
-      return;
-    }
     var wCnt = document.getElementById('paWatchCnt');
-    var activeN = (paState.hub.watchman_rules || []).filter(function (r) { return r.enabled; }).length;
+    var activeN = ((paState.hub && paState.hub.watchman_rules) || []).filter(function (r) { return r.enabled; }).length;
     if (wCnt) wCnt.textContent = activeN ? '(' + activeN + ')' : '';
 
-    if (paState.tab === 'position') renderPositionTab(body);
-    else if (paState.tab === 'watchman') renderWatchmanTab(body);
-    else renderPersonalPushTab(body);
+    if (paState.tab === 'push') {
+      renderPersonalPushTab(body);
+    } else if (!paState.hub) {
+      body.innerHTML = '<div class="radar-empty">正在读取你的私人保险箱与守望规则…</div>';
+    } else if (paState.tab === 'position') {
+      renderPositionTab(body);
+    } else {
+      renderWatchmanTab(body);
+    }
   }
 
   function renderPositionTab(body) {
@@ -900,7 +901,7 @@
                     '</div>' +
                     '<div class="muted" style="font-size:12px;margin-top:4px;">' +
                       (r.triggered_at
-                        ? ('触发回执：' + esc(r.trigger_summary) + (r.push_delivered ? ' · 已推送至手机' : ''))
+                        ? ('触发回执：' + esc(r.trigger_summary) + (r.push_delivered ? ' · 已发送推送' : ''))
                         : ('最新观测：' + esc(r.last_observed || '等待下一轮轮询') + ' · 创建于 ' + esc(fmtTime(r.created_at)))) +
                     '</div>' +
                   '</div>' +
@@ -958,230 +959,245 @@
     });
   }
 
-  async function sendPersonalPushTest(button, status) {
-    button.disabled = true;
-    var report = status ? function (message) { status.textContent = message; } : toast;
-    if (status) report('正在发送测试通知…');
-    try {
-      var r = await api('/api/private-agent/push/test', { method: 'POST' });
-      var d = await r.json().catch(function () { return {}; });
-      report(r.ok ? '测试通知已发出，请查收。' : (d.detail || '请先保存个人推送凭证后再测试。'));
-    } catch (e) {
-      report('发送结果暂未确认，请先查看通知。');
-    } finally {
-      button.disabled = false;
+  var pushErrors = {
+    notification_permission_denied: '本机未授权通知。请在浏览器或系统设置中允许 Prism 通知。',
+    push_unavailable: '当前浏览器无法开启本机推送。',
+    service_worker_inactive: '后台通知服务仍在启动，请稍后重试。',
+    subscription_limit_reached: '已达设备数量上限，请移除不用的设备后再开启。',
+    endpoint_owned_by_another_account: '此浏览器已为另一账号开启推送。请在原账号中移除此设备后重试。',
+    web_push_subscription_not_found: '设备订阅已移除，请刷新设备列表。',
+    web_push_subscription_disabled: '该设备的推送已关闭，请开启后再测试。',
+    web_push_test_rate_limited: '测试发送过于频繁，请稍后重试。',
+    unsupported_push_endpoint: '当前浏览器的推送服务暂不受支持。'
+  };
+
+  function installInstructions(state) {
+    if (state.isIOS && !state.isStandalone) {
+      return '<ol class="pa-pwa-steps">' +
+        '<li>用 Safari 打开当前页面，点工具栏的「分享」。</li>' +
+        '<li>选「添加到主屏幕」，再点右上角的「添加」。</li>' +
+        '<li>从主屏幕打开 Prism，登录后开启本机推送。</li>' +
+      '</ol>';
     }
+    if (state.isInstalled || state.canInstall) return '';
+    return '<p class="pa-pwa-note">可在浏览器地址栏或菜单中查找「安装应用」或「添加到主屏幕」。Mac 上的 Safari 可在「文件」中选择「添加到程序坞」。</p>';
   }
 
-  async function openWechatBindDialog() {
-    if (paState.bindDialog && paState.bindDialog.open) return;
-    var dlg = document.createElement('dialog');
-    dlg.className = 'persona-dialog persona-dialog--compact';
-    dlg.id = 'paWechatBindDialog';
-    dlg.setAttribute('aria-labelledby', 'paWechatBindTitle');
-    dlg.innerHTML =
-      '<div class="persona-dialog__hd">' +
-        '<h2 id="paWechatBindTitle">绑定个人微信</h2>' +
-        '<button type="button" class="copilot-icon-btn" aria-label="关闭绑定窗口" autofocus>✕</button>' +
+  function localPushMessage(state) {
+    if (state.isIOS && !state.isStandalone) return '从主屏幕打开 Prism 后可开启推送。';
+    if (!state.canPush) return '当前环境暂不支持推送。请使用支持 Web Push 的浏览器和安全连接。';
+    if (state.permission === 'denied') return '系统或浏览器已阻止通知。请在设置中允许 Prism 通知。';
+    if (state.localDevice && state.localDevice.enabled) return '本机已开启推送。';
+    if (state.preparationFailed) return '后台通知服务连接失败，请重试。';
+    if (!state.subscriptionReady) return '正在准备本机通知服务…';
+    return '开启后，即使关闭工作台也能收到系统通知。';
+  }
+
+  function renderPushPreferences(subscriptions, currentId, localId, busy) {
+    var device = subscriptions.find(function (sub) { return sub.id === currentId; });
+    if (!device) return '<p class="pa-pwa-note">开启任一设备后，即可设置该设备接收的提醒。</p>';
+    var prefs = paState.pushDraft || device;
+    var disabled = busy ? ' disabled' : '';
+    return '<form id="paPwaPrefsForm" class="pa-pwa-prefs">' +
+      '<label class="pa-field"><span>设置设备</span><select id="paPwaDeviceSelect"' + disabled + '>' +
+        subscriptions.map(function (sub) {
+          return '<option value="' + escAttr(sub.id) + '"' + (sub.id === device.id ? ' selected' : '') + '>' +
+            esc(sub.device_label) + (sub.id === localId ? '（本机）' : '') + '</option>';
+        }).join('') +
+      '</select></label>' +
+      '<label class="pa-field"><span>风向等级</span><select id="paPwaMinTier" name="min_tier"' + disabled + '>' +
+        '<option value="T0"' + (prefs.min_tier !== 'T1' ? ' selected' : '') + '>T0 重磅事件</option>' +
+        '<option value="T1"' + (prefs.min_tier === 'T1' ? ' selected' : '') + '>T0 重磅事件和 T1 产业催化</option>' +
+      '</select></label>' +
+      '<div class="pa-pwa-prefs__checks">' +
+        [['notify_watchlist', '自选命中的风向'], ['notify_watchman', '私人盯盘守望'], ['notify_briefing', '全球简报']].map(function (item) {
+          return '<label><input type="checkbox" name="' + item[0] + '"' + (prefs[item[0]] ? ' checked' : '') +
+            disabled + '> <span>' + item[1] + '</span></label>';
+        }).join('') +
       '</div>' +
-      '<div class="persona-dialog__body pa-wechat-bind">' +
-        '<div class="pa-wechat-bind__instructions"></div>' +
-        '<p class="pa-wechat-note" role="status">正在生成绑定会话…</p>' +
+      '<button type="submit" class="market-secondary-btn" id="paPwaSavePrefs"' + disabled + '>保存提醒偏好</button>' +
+    '</form>';
+  }
+
+  function renderPushDevices(subscriptions, state, busy) {
+    if (!state.status) {
+      return '<div class="pa-pwa-actions"><p class="pa-pwa-note">' +
+        (paState.pushFeedback && !busy ? '设备列表暂不可用。' : '正在读取设备列表…') + '</p>' +
+        (paState.pushFeedback && !busy ? '<button type="button" class="market-secondary-btn" id="paPwaRefresh">重试</button>' : '') +
       '</div>';
-    var status = dlg.querySelector('[role="status"]');
-    var controller = new AbortController();
-    var timer;
-    dlg.querySelector('button').onclick = function () { dlg.close(); };
-    dlg.addEventListener('click', function (ev) { if (ev.target === dlg) dlg.close(); });
-    dlg.addEventListener('close', function () {
-      clearTimeout(timer);
-      controller.abort();
-      dlg.remove();
-      if (paState.bindDialog === dlg) paState.bindDialog = null;
-    });
-    paState.bindDialog = dlg;
-    document.body.appendChild(dlg);
-    dlg.showModal();
-
-    try {
-      var r = await api('/api/wechat/mp/bind-session', { method: 'POST', signal: controller.signal });
-      if (!dlg.open) return;
-      if (!r.ok) {
-        status.textContent = '暂时无法生成绑定会话。请关闭窗口后重试。';
-        return;
-      }
-      var session = await r.json();
-      if (!dlg.open) return;
-      var account = esc(session.account_label || '公众号');
-      var ttl = Number(session.expires_in) || 600;
-      var deadline = Date.now() + ttl * 1000;
-      var qr = /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(session.qr_data_url || '');
-      dlg.querySelector('.pa-wechat-bind__instructions').innerHTML =
-        (qr ? '<img class="pa-wechat-bind__qr" src="' + escAttr(session.qr_data_url) + '" width="180" height="180" alt="微信绑定二维码">' +
-          '<p>微信扫码并关注「' + account + '」。</p>' :
-          '<p>在微信中关注「' + account + '」，打开公众号聊天。</p>') +
-        '<p>' + (qr ? '或向' : '向') + '公众号发送绑定码：<strong class="pa-wechat-bind__code">' + esc(session.bind_code) + '</strong></p>';
-      var pendingText = '等待微信确认 · ' + Math.ceil(ttl / 60) + ' 分钟内有效';
-      status.textContent = pendingText;
-
-      async function poll() {
-        if (!dlg.open) return;
-        try {
-          var response = await api('/api/wechat/mp/bind-session/' + encodeURIComponent(session.scene_str), { signal: controller.signal });
-          if (!response.ok) throw new Error('bind_status_unavailable');
-          var data = await response.json();
-          if (!dlg.open) return;
-          if (data.status === 'bound') {
-            status.textContent = '微信已确认，正在更新绑定状态…';
-            var previous = paState.wechatMp;
-            var refreshed = await window.PrismPrivateAgent.refresh();
-            if (!refreshed || !paState.wechatMp) {
-              paState.wechatMp = Object.assign({}, previous, { bound: true, enabled: true, masked_openid: data.masked_openid });
-              renderPrivateBody();
-            }
-            if (dlg.open) dlg.close();
-            return;
-          }
-          if (data.status === 'expired' || Date.now() >= deadline) {
-            status.textContent = '绑定码已过期。请关闭窗口后重新发起绑定。';
-            return;
-          }
-          status.textContent = pendingText;
-        } catch (e) {
-          if (!dlg.open) return;
-          if (Date.now() >= deadline) {
-            status.textContent = '绑定会话已到期。请关闭窗口后刷新绑定状态。';
-            return;
-          }
-          status.textContent = '暂未读到绑定状态，正在重试…';
-        }
-        timer = setTimeout(poll, 2000);
-      }
-      timer = setTimeout(poll, 2000);
-    } catch (e) {
-      if (dlg.open) status.textContent = '暂时无法生成绑定会话。请关闭窗口后重试。';
     }
+    if (!subscriptions.length) return '<p class="pa-pwa-note">还没有订阅设备。</p>';
+    return '<ul class="pa-pwa-devices">' + subscriptions.map(function (sub) {
+      var id = escAttr(sub.id);
+      var isLocal = state.localDevice && sub.id === state.localDevice.id;
+      var lastDelivery = !sub.last_status ? '' : /^ok \(\d+\)$/.test(sub.last_status)
+        ? '上次发送成功' : '上次发送失败';
+      var lastSentAt = fmtTime(sub.last_sent_at);
+      return '<li class="pa-pwa-device">' +
+        '<div class="pa-pwa-device__meta">' +
+          '<div class="pa-pwa-device__name"><strong>' + esc(sub.device_label) + '</strong>' +
+          '<span class="pa-pwa-device__state' + (sub.enabled ? ' is-on' : '') + '">' +
+            (isLocal ? '本机 · ' : '') + (sub.enabled ? '已开启' : '已关闭') +
+          '</span></div>' +
+          '<p class="pa-pwa-note">' + esc(sub.gateway_host) + (lastDelivery ? ' · ' + lastDelivery : '') +
+            (lastSentAt && lastDelivery ? ' · ' + esc(lastSentAt) : '') + '</p>' +
+        '</div>' +
+        '<div class="pa-pwa-actions">' +
+          '<button type="button" class="market-secondary-btn" id="paPwaTest-' + id +
+            '" aria-label="测试 ' + escAttr(sub.device_label) + '"' + (busy || !sub.enabled ? ' disabled' : '') + '>测试</button>' +
+          '<button type="button" class="market-secondary-btn" id="paPwaDelete-' + id +
+            '" aria-label="移除 ' + escAttr(sub.device_label) + '"' + (busy ? ' disabled' : '') + '>移除</button>' +
+        '</div>' +
+      '</li>';
+    }).join('') + '</ul>';
   }
 
   function renderPersonalPushTab(body) {
-    var mp = paState.wechatMp;
-    var p = paState.hub.push || {};
-    var provs = (paState.hub.push_providers || []).filter(function (provider) {
-      return !provider.scan_bind && provider.id !== 'wechat_mp';
-    });
-    var meta = provs.find(function (x) { return x.id === p.provider; }) || provs[0] || {
-      id: 'pushplus', label: 'PushPlus · 个人微信直推', secret_label: 'PushPlus Token', placeholder: '粘贴 32 位个人 Token', guide: '微信扫码登录 pushplus.plus 复制一对一 Token 即可。'
-    };
-    var hasManualSecret = p.provider === meta.id && p.has_secret;
+    var pwa = window.PrismPWA;
+    if (!pwa) {
+      body.innerHTML = '<p class="pa-pwa-note">暂时无法读取通知设置，请重新打开工作台。</p>';
+      return;
+    }
+    var state = pwa.state();
+    var subscriptions = state.status ? state.status.subscriptions : [];
+    var busy = paState.pushBusy;
+    var disabled = busy ? ' disabled' : '';
+    var enabled = !!(state.localDevice && state.localDevice.enabled);
+    var retryPreparation = !enabled && state.canPush && state.permission !== 'denied' && state.preparationFailed;
+    var canToggle = state.canPush && (enabled || (state.permission !== 'denied' && state.subscriptionReady));
+    var localId = state.localDevice ? state.localDevice.id : null;
+    if (!subscriptions.some(function (sub) { return sub.id === paState.pushDeviceId; })) {
+      paState.pushDeviceId = localId || (subscriptions[0] && subscriptions[0].id);
+      paState.pushDraft = null;
+    }
 
-    body.innerHTML =
-      '<section class="pa-wechat-card" aria-labelledby="paWechatTitle">' +
-        '<h3 id="paWechatTitle">个人微信一对一提醒（<span data-prism-tip-term="微信官方直推" tabindex="0">微信官方直连</span> · 扫码即绑）</h3>' +
-        (mp && mp.bound ?
-          '<p class="pa-wechat-bound">✓ 已绑定个人微信 · ' + esc(mp.masked_openid) + '</p>' +
-          (!mp.available ? '<p class="pa-wechat-note">网关暂不可用，已绑定的微信会保留。</p>' : '') +
-          '<div class="pa-push-actions">' +
-            '<button type="button" class="market-primary-btn" id="paWechatTestBtn"' + (!mp.available ? ' disabled' : '') + '>发送测试消息到我微信</button>' +
-            '<button type="button" class="market-secondary-btn" id="paWechatUnbindBtn">解除绑定</button>' +
-          '</div>' : mp && mp.available ?
-          '<p class="pa-wechat-note">通过「' + esc(mp.account_label || '公众号') + '」接收 T0 风向与私人盯盘提醒。' +
-            (p.enabled && p.provider !== 'wechat_mp' ? '绑定后将切换当前个人通知通道。' : '') + '</p>' +
-          '<button type="button" class="market-primary-btn" id="paWechatBindBtn">微信扫码一键绑定</button>' :
-          '<p class="pa-wechat-note">' + (mp ? '管理员配置微信官方服务号/测试号网关后，即可在此扫码一键绑定个人微信。' : '暂时无法读取微信通道状态，重新打开个人专属通知可重试。') + '</p>') +
-        '<p class="pa-wechat-note pa-wechat-feedback" id="paWechatStatus" role="status"></p>' +
-      '</section>' +
-      '<details class="pa-advanced-push"' + (p.enabled && p.provider !== 'wechat_mp' ? ' open' : '') + '>' +
-        '<summary>高级极客通道（Bark / Webhook，按需可选）</summary>' +
-        '<form id="paPushForm" class="pa-form">' +
-        (mp && mp.bound ? '<p class="pa-wechat-note">保存高级通道将替换当前个人微信绑定。</p>' : '') +
-        '<label class="pa-field">' +
-          '<span>选择通知方式</span>' +
-          '<select id="paPushProv">' +
-            (provs.length ? provs : [meta]).map(function (pr) {
-              return '<option value="' + escAttr(pr.id) + '"' + (pr.id === meta.id ? ' selected' : '') + '>' + esc(pr.label) + '</option>';
-            }).join('') +
-          '</select>' +
-        '</label>' +
-        '<div id="paPushGuide" class="pa-guide-box">' + esc(meta.guide || '') + '</div>' +
-        '<label class="pa-field">' +
-          '<span id="paPushSecLabel">' + esc(meta.secret_label || '推送凭证') + (hasManualSecret ? ('（已存 ' + esc(p.masked_secret) + '）') : '') + '</span>' +
-          '<input type="password" id="paPushSecret" autocomplete="off" placeholder="' + escAttr(hasManualSecret ? '留空保持已存凭证，或输入新凭证覆盖' : (meta.placeholder || '')) + '">' +
-        '</label>' +
-        '<label class="intel-anon-chk" style="margin:4px 0;">' +
-          '<input type="checkbox" id="paPushEnabled"' + (p.provider === meta.id && p.enabled === false ? '' : ' checked') + '> <span>启用个人盯盘推送</span>' +
-        '</label>' +
-        '<div class="pa-push-actions">' +
-          '<button type="submit" class="market-primary-btn">保存个人通道</button>' +
-          (p.provider !== 'wechat_mp' ? '<button type="button" class="market-qc-btn-secondary" id="paPushTestBtn">发送测试通知到我手机</button>' : '') +
+    var previousFocus = body.contains(document.activeElement) ? document.activeElement.id : '';
+    body.innerHTML = '<div class="pa-pwa-cockpit">' +
+      '<p class="pa-pwa-feedback" id="paPwaStatus" role="status">' + esc(paState.pushFeedback) + '</p>' +
+      '<section class="pa-pwa-card" aria-labelledby="paPwaInstallTitle">' +
+        '<div class="pa-pwa-install">' +
+          '<img src="/static/icons/pwa-192.png?v=241" width="42" height="42" alt="">' +
+          '<div><h3 id="paPwaInstallTitle">PWA 应用安装</h3>' +
+            '<p class="pa-pwa-note">' + (state.isInstalled ? '已安装 Prism 应用' : '将 Prism 添加到主屏幕或应用列表。') + '</p></div>' +
+          (state.canInstall && !state.isInstalled ?
+            '<button type="button" class="market-secondary-btn" id="paPwaInstall"' + disabled + '>安装 Prism</button>' : '') +
         '</div>' +
-        '</form>' +
-      '</details>';
+        installInstructions(state) +
+        '<div class="pa-pwa-local">' +
+          '<div><h4>本机推送</h4><p class="pa-pwa-note" id="paPwaLocalNote">' + localPushMessage(state) + '</p></div>' +
+          (retryPreparation ? '<button type="button" class="market-secondary-btn" id="paPwaPrepare"' + disabled +
+            '>重试连接</button>' : '<button type="button" class="' + (enabled ? 'market-secondary-btn' : 'market-primary-btn') +
+            '" id="paPwaToggle" aria-label="本机推送" aria-describedby="paPwaLocalNote" role="switch" aria-checked="' + enabled + '"' +
+            (busy || !canToggle || !state.status ? ' disabled' : '') +
+            '>' + (enabled ? '关闭本机推送' : '开启本机推送') + '</button>') +
+        '</div>' +
+      '</section>' +
+      '<section class="pa-pwa-card" aria-labelledby="paPwaPrefsTitle">' +
+        '<h3 id="paPwaPrefsTitle">提醒触发偏好</h3>' +
+        renderPushPreferences(subscriptions, paState.pushDeviceId, localId, busy) +
+      '</section>' +
+      '<section class="pa-pwa-card" aria-labelledby="paPwaDevicesTitle">' +
+        '<h3 id="paPwaDevicesTitle" data-prism-tip-term="PWA全端推送" tabindex="0">Web Push 订阅设备</h3>' +
+        renderPushDevices(subscriptions, state, busy) +
+      '</section>' +
+    '</div>';
 
-    var mpBind = body.querySelector('#paWechatBindBtn');
-    if (mpBind) mpBind.onclick = openWechatBindDialog;
-    var mpStatus = body.querySelector('#paWechatStatus');
-    var mpTest = body.querySelector('#paWechatTestBtn');
-    var mpUnbind = body.querySelector('#paWechatUnbindBtn');
-    if (mpTest) mpTest.onclick = function () { return sendPersonalPushTest(mpTest, mpStatus); };
-    if (mpUnbind) mpUnbind.onclick = async function () {
-      mpUnbind.disabled = true;
-      mpTest.disabled = true;
-      try {
-        var res = await api('/api/wechat/mp/unbind', { method: 'POST' });
-        if (!res.ok) throw new Error('unbind_failed');
-        paState.refreshRequest++;
-        paState.wechatMp = Object.assign({}, paState.wechatMp, { bound: false, enabled: false, masked_openid: '' });
-        if (p.provider === 'wechat_mp') paState.hub.push = Object.assign({}, p, { has_secret: false, enabled: false, masked_secret: '' });
-        renderPrivateBody();
-        var feedback = body.querySelector('#paWechatStatus');
-        if (feedback) feedback.textContent = '已解除个人微信绑定。';
-      } catch (e) {
-        mpStatus.textContent = '暂时无法确认解绑结果，请重新打开确认状态。';
-      } finally {
-        mpTest.disabled = !mp.available;
-        mpUnbind.disabled = false;
-      }
-    };
+    if (previousFocus) {
+      var focusTarget = document.getElementById(previousFocus);
+      if (focusTarget && !focusTarget.disabled) focusTarget.focus({ preventScroll: true });
+    }
     if (window.PrismGlossary) window.PrismGlossary.scan(body);
 
-    var provSel = body.querySelector('#paPushProv');
-    provSel.onchange = function () {
-      var m = provs.find(function (x) { return x.id === provSel.value; });
-      if (!m) return;
-      body.querySelector('#paPushGuide').textContent = m.guide || '';
-      var saved = p.provider === m.id && p.has_secret;
-      body.querySelector('#paPushSecLabel').textContent = (m.secret_label || '推送凭证') + (saved ? '（已存 ' + p.masked_secret + '）' : '');
-      body.querySelector('#paPushSecret').placeholder = saved ? '留空保持已存凭证，或输入新凭证覆盖' : (m.placeholder || '');
-    };
-
-    body.querySelector('#paPushForm').onsubmit = async function (ev) {
-      ev.preventDefault();
-      var secVal = body.querySelector('#paPushSecret').value.trim();
-      var modeDefault = provSel.value === 'bark' ? 'timeSensitive' : (provSel.value === 'ntfy' ? 'high' : 'markdown');
-      var r = await api('/api/private-agent/push', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: provSel.value,
-          secret: secVal || null,
-          enabled: body.querySelector('#paPushEnabled').checked,
-          bark_level: modeDefault
-        })
-      });
-      var d = await r.json().catch(function () { return {}; });
-      if (!r.ok) { toast(d.detail || '保存失败'); return; }
-      paState.refreshRequest++;
-      paState.hub.push = d.push;
-      if (paState.wechatMp && d.push.provider !== 'wechat_mp') {
-        paState.wechatMp = Object.assign({}, paState.wechatMp, { bound: false, enabled: false, masked_openid: '' });
+    async function runPushAction(pending, action, fallback) {
+      if (paState.pushBusy) return;
+      paState.pushBusy = true;
+      paState.pushFeedback = pending;
+      var focus = body.contains(document.activeElement) ? document.activeElement.id : '';
+      body.querySelector('#paPwaStatus').textContent = pending;
+      body.querySelectorAll('button, select, input').forEach(function (el) { el.disabled = true; });
+      try {
+        paState.pushFeedback = (await action()) || '';
+      } catch (error) {
+        paState.pushFeedback = Object.hasOwn(pushErrors, error.message) ? pushErrors[error.message] : fallback;
+      } finally {
+        paState.pushBusy = false;
+        if (paState.tab === 'push') {
+          renderPersonalPushTab(body);
+          var target = focus && document.getElementById(focus);
+          if (target && !target.disabled && document.getElementById('privateAgentDialog').open) {
+            target.focus({ preventScroll: true });
+          }
+        }
       }
-      toast('✓ 个人通知通道已保存');
-      renderPrivateBody();
+    }
+
+    var install = body.querySelector('#paPwaInstall');
+    if (install) install.onclick = function () {
+      return runPushAction('正在打开应用安装…', pwa.install, '无法启动安装，请使用浏览器菜单。');
+    };
+    var toggle = body.querySelector('#paPwaToggle');
+    if (toggle) toggle.onclick = function () {
+      return runPushAction('正在更新本机推送…', pwa.toggleLocal, '无法更新本机推送，请重新打开通知设置后查看状态。');
+    };
+    var prepare = body.querySelector('#paPwaPrepare');
+    if (prepare) prepare.onclick = function () {
+      return runPushAction('正在连接本机通知服务…', async function () {
+        return await pwa.prepareSubscription() ? '本机推送已准备好。' : '';
+      }, '后台通知服务连接失败，请重试。');
+    };
+    var refresh = body.querySelector('#paPwaRefresh');
+    if (refresh) refresh.onclick = function () {
+      return runPushAction('正在刷新设备…', pwa.refresh, '设备列表读取失败，请稍后重试。');
     };
 
-    var manualTest = body.querySelector('#paPushTestBtn');
-    if (manualTest) manualTest.onclick = function () { return sendPersonalPushTest(manualTest); };
+    var prefsForm = body.querySelector('#paPwaPrefsForm');
+    if (prefsForm) {
+      var deviceSelect = prefsForm.querySelector('#paPwaDeviceSelect');
+      deviceSelect.onchange = function () {
+        paState.pushDeviceId = subscriptions.find(function (sub) { return String(sub.id) === deviceSelect.value; }).id;
+        paState.pushDraft = null;
+        renderPersonalPushTab(body);
+      };
+      prefsForm.oninput = function (event) {
+        if (event.target === deviceSelect) return;
+        paState.pushDraft = {
+          min_tier: prefsForm.elements.min_tier.value,
+          notify_watchlist: prefsForm.elements.notify_watchlist.checked,
+          notify_watchman: prefsForm.elements.notify_watchman.checked,
+          notify_briefing: prefsForm.elements.notify_briefing.checked
+        };
+      };
+      prefsForm.onsubmit = function (event) {
+        event.preventDefault();
+        if (!paState.pushDraft) return;
+        return runPushAction('正在保存提醒偏好…', async function () {
+          await pwa.updateDevice(paState.pushDeviceId, paState.pushDraft);
+          paState.pushDraft = null;
+          return '已保存提醒偏好。';
+        }, '无法保存提醒偏好，请刷新后查看状态。');
+      };
+    }
+
+    subscriptions.forEach(function (device) {
+      var test = document.getElementById('paPwaTest-' + device.id);
+      var remove = document.getElementById('paPwaDelete-' + device.id);
+      if (test) test.onclick = function () {
+        return runPushAction('正在发送测试通知…', function () {
+          return pwa.testDevice(device.id);
+        }, '测试结果暂未确认，请先查看设备通知。');
+      };
+      if (remove) remove.onclick = function () {
+        return runPushAction('正在移除设备…', function () {
+          return pwa.deleteDevice(device.id);
+        }, '无法移除设备，请刷新后查看状态。');
+      };
+    });
   }
+
+  window.addEventListener('prism:pwa-change', function () {
+    var dlg = document.getElementById('privateAgentDialog');
+    if (dlg && dlg.open && paState.tab === 'push' && !paState.pushBusy) renderPrivateBody();
+  });
 
   window.PrismPrivateAgent = {
     open: async function (initialTab) {
@@ -1191,24 +1207,33 @@
         b.classList.toggle('active', b.getAttribute('data-pa-tab') === paState.tab);
       });
       if (!dlg.open) dlg.showModal();
+      if (paState.tab === 'push' && window.PrismPWA) window.PrismPWA.prepareSubscription();
       renderPrivateBody();
       await this.refresh();
     },
     refresh: async function () {
       var request = ++paState.refreshRequest;
       try {
-        var data = await Promise.all([
-          api('/api/private-agent/hub').then(function (res) { return res.ok ? res.json() : null; }),
-          api('/api/wechat/mp/status').then(function (res) { return res.ok ? res.json() : null; }).catch(function () { return null; })
-        ]);
-        if (request !== paState.refreshRequest || !data[0]) return;
-        paState.hub = data[0];
-        paState.wechatMp = data[1];
+        var response = await api('/api/private-agent/hub');
+        if (!response.ok) throw new Error('private_hub_unavailable');
+        var data = await response.json();
+        if (request !== paState.refreshRequest) return;
+        paState.hub = data;
         syncCopilotPrivateContext();
         var dlg = document.getElementById('privateAgentDialog');
-        if (dlg && dlg.open) renderPrivateBody();
+        if (dlg && dlg.open && !paState.pushBusy) renderPrivateBody();
+        if (window.PrismPWA && data.web_push && !paState.pushBusy) {
+          await window.PrismPWA.setStatus(data.web_push);
+        }
         return true;
-      } catch (e) {}
+      } catch (error) {
+        if (request !== paState.refreshRequest || paState.pushBusy) return;
+        var dialog = document.getElementById('privateAgentDialog');
+        if (dialog && dialog.open && paState.tab === 'push') {
+          paState.pushFeedback = '通知设置读取失败，请稍后重试。';
+          renderPrivateBody();
+        }
+      }
     }
   };
 

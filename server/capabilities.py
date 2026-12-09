@@ -159,7 +159,7 @@ class FuturesArgs(Arguments):
 
 
 class FuturesTermStructureArgs(ClosedModel):
-    symbols: list[FuturesSymbol] | None = Field(default=None, min_length=1, max_length=20)
+    symbols: list[FuturesSymbol] | None = Field(default=None, min_length=1, max_length=80)
 
 
 class InventoryArgs(Arguments):

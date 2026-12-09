@@ -14,9 +14,8 @@ Provides four strictly separated capabilities for small-circle high-trust resear
 3. Proactive Personal Watchman (`/api/private-agent/watchman/*`):
    - Natural-language one-sentence rule compiler + 0-token background polling over
      equities, indices, futures, and Radar/Circle keywords.
-4. Per-User Private Notification Channel (`/api/private-agent/push/*`):
-   - Lets each user bind their own Bark / WeChat / ntfy / IM webhook to receive
-     personal Watchman alerts independently of global Ops broadcasts.
+4. Private Watchman Notifications (`/api/web-push/*`):
+   - Sends personal Watchman alerts to the owner's opted-in Web Push devices.
 """
 
 from __future__ import annotations
@@ -43,10 +42,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
-from . import background_monitor, database, event_radar, public_network
+from . import background_monitor, database, public_network, web_push
 from .auth import is_admin_user, require_account_context, require_admin, require_auth, verify_csrf
 from .database import check_rate_limit, get_db
-from .event_radar import PushProviderLiteral
 from .work_lifecycle import LifecycleError, Manager
 
 log = logging.getLogger("stock-app")
@@ -1203,34 +1201,18 @@ def list_watchman_rules(owner: str) -> list[dict[str, Any]]:
 
 def _deliver_private_watch_alert(owner: str, rule_desc: str, summary: str) -> bool | None:
     """Return the owner's delivery outcome, or None when no push was attempted."""
-    attempted = False
-    try:
-        with get_db() as db:
-            ch = db.execute(
-                "SELECT provider, endpoint_secret, enabled, bark_level FROM user_radar_channels WHERE username=?",
-                [owner],
-            ).fetchone()
-            pos = get_position_state_in_tx(db, owner)
-        if not ch or not ch["enabled"] or not ch["endpoint_secret"]:
-            return None
-        pos_hint = (
-            f"\n你的当前仓位底牌：{pos['position_pct']}%（{pos['tier_label']}）"
-            if pos.get("configured")
-            else ""
-        )
-        attempted = True
-        ok, _status = event_radar.send_push_notification(
-            str(ch["provider"]),
-            str(ch["endpoint_secret"]),
-            title=f"Prism 私人盯盘触发 · {rule_desc[:36]}",
-            subtitle="个人守望条件已达成",
-            body=f"{summary}{pos_hint}",
-            bark_level=str(ch["bark_level"] or "timeSensitive"),
-        )
-        return bool(ok)
-    except Exception as exc:
-        log.warning("private_watchman_push_failed: %s", type(exc).__name__)
-        return False if attempted else None
+    with get_db() as db:
+        pos = get_position_state_in_tx(db, owner)
+    pos_hint = (
+        f"\n你的当前仓位底牌：{pos['position_pct']}%（{pos['tier_label']}）" if pos.get("configured") else ""
+    )
+    return web_push.deliver_user_watchman_alert(
+        owner,
+        title=f"Prism 私人盯盘触发 · {rule_desc[:36]}",
+        subtitle="个人守望条件已达成",
+        body=f"{summary}{pos_hint}",
+        url="/prism?mode=intel",
+    )
 
 
 def evaluate_watchman_once(owner_filter: str | None = None) -> dict[str, int]:
@@ -1310,35 +1292,29 @@ def evaluate_watchman_once(owner_filter: str | None = None) -> dict[str, int]:
                     observed = "持续监听中"
 
         with get_db() as db:
-            if hit:
-                desc = _describe_watch_rule(r)
-                pushed = _deliver_private_watch_alert(owner, desc, summary)
-                if pushed is True:
-                    background_monitor.record_streak_success(f"watchman_push:{owner}")
-                elif pushed is False:
-                    background_monitor.record_streak_failure(
-                        f"watchman_push:{owner}",
-                        threshold=3,
-                        kind="server_push_delivery_failed",
-                        component="push.watchman",
-                        page="/api/private-agent/state",
-                        message="Personal watchman push delivery failed",
-                        context={"route": "/api/private-agent/state"},
-                    )
+            if not hit:
                 db.execute(
                     """
-                    UPDATE user_watchman_rules
-                    SET enabled=0, last_checked_at=?, last_observed=?, triggered_at=?, trigger_summary=?, push_delivered=?
-                    WHERE id=?
+                    UPDATE user_watchman_rules SET last_checked_at=?, last_observed=?
+                    WHERE id=? AND enabled=1 AND triggered_at IS NULL
                     """,
-                    [now_ts, observed, now_ts, summary, 1 if pushed else 0, rid],
-                )
-                triggered_cnt += 1
-            else:
-                db.execute(
-                    "UPDATE user_watchman_rules SET last_checked_at=?, last_observed=? WHERE id=?",
                     [now_ts, observed, rid],
                 )
+                continue
+            claimed = db.execute(
+                """
+                UPDATE user_watchman_rules
+                SET enabled=0, last_checked_at=?, last_observed=?, triggered_at=?, trigger_summary=?
+                WHERE id=? AND enabled=1 AND triggered_at IS NULL
+                """,
+                [now_ts, observed, now_ts, summary, rid],
+            ).rowcount
+        if not claimed:
+            continue
+        triggered_cnt += 1
+        if _deliver_private_watch_alert(owner, _describe_watch_rule(r), summary):
+            with get_db() as db:
+                db.execute("UPDATE user_watchman_rules SET push_delivered=1 WHERE id=?", [rid])
     return {"checked": len(active_rows), "triggered": triggered_cnt}
 
 
@@ -1423,9 +1399,7 @@ _WECOM_SEEN_MSG_IDS: deque[str] = deque(maxlen=256)
 
 def is_wechat_ingest_path(path: str) -> bool:
     """Exempt signed WeChat callbacks and URL-key webhooks from browser cookie CSRF."""
-    return path in {"/api/intel/ingest/wecom", "/api/wechat/mp/callback"} or bool(
-        _INGEST_KEY_PATH_RE.fullmatch(path or "")
-    )
+    return path == "/api/intel/ingest/wecom" or bool(_INGEST_KEY_PATH_RE.fullmatch(path or ""))
 
 
 def _build_aes_tables() -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
@@ -2167,14 +2141,6 @@ class WatchmanCreateRequest(BaseModel):
     raw_text: str = Field(min_length=3, max_length=240)
 
 
-class UserPrivatePushRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    provider: PushProviderLiteral
-    secret: str | None = Field(default=None, max_length=512)
-    enabled: bool = True
-    bark_level: str = Field(default="timeSensitive", max_length=32)
-
-
 @private_router.get("/hub")
 async def api_get_private_agent_hub(owner: Owner):
     """Return strictly owner-scoped position state, watchman rules, and personal push settings."""
@@ -2184,13 +2150,10 @@ async def api_get_private_agent_hub(owner: Owner):
         with get_db() as db:
             pos = get_position_state_in_tx(db, owner)
         rules = list_watchman_rules(owner)
-        push_cfg = event_radar.get_user_push_config(owner)
-        providers = event_radar.list_push_providers()
         return {
             "position_state": pos,
             "watchman_rules": rules,
-            "push": push_cfg,
-            "push_providers": providers,
+            "web_push": web_push.get_user_web_push_status(owner),
         }
 
     return await run_in_threadpool(_load)
@@ -2229,61 +2192,3 @@ async def api_delete_watchman(rule_id: str, owner: Owner, request: Request):
     if not cur.rowcount:
         raise HTTPException(404, "盯盘规则不存在")
     return {"ok": True}
-
-
-@private_router.put("/push")
-async def api_save_private_push(body: UserPrivatePushRequest, owner: Owner, request: Request):
-    verify_csrf(request)
-    if body.provider == "wechat_mp" and body.secret:
-        raise HTTPException(422, "请通过微信扫码或发送绑定码来绑定个人微信")
-    try:
-        cfg = await run_in_threadpool(
-            event_radar.save_user_push_config,
-            owner,
-            provider=body.provider,
-            secret=body.secret,
-            enabled=body.enabled,
-            min_tier="T0",
-            bark_level=body.bark_level,
-            notify_watchlist=True,
-        )
-    except ValueError as exc:
-        code = str(exc)
-        msg_map = {
-            "empty_push_secret": "请填写完整的个人推送凭证或 Webhook 链接",
-            "unsupported_push_provider": "不支持该推送通道",
-            "invalid_bark_level": "推送模式参数无效",
-        }
-        raise HTTPException(422, msg_map.get(code, f"推送配置校验未通过（{code}）")) from None
-    return {"ok": True, "push": cfg}
-
-
-@private_router.post("/push/test")
-async def api_test_private_push(owner: Owner, request: Request):
-    verify_csrf(request)
-
-    def _send():
-        with get_db() as db:
-            row = db.execute(
-                "SELECT provider, endpoint_secret, bark_level FROM user_radar_channels WHERE username=?",
-                [owner],
-            ).fetchone()
-        if not row or not row["endpoint_secret"]:
-            raise ValueError("尚未保存个人推送凭证")
-        ok, status = event_radar.send_push_notification(
-            str(row["provider"]),
-            str(row["endpoint_secret"]),
-            title="Prism 私人助理 · 通道连通测试",
-            subtitle=f"专属账号：{owner}",
-            body="你的私人盯盘守望通道已连通！当设定的价格、涨跌幅或情报关键词触发时，将第一时间推送至本设备。",
-            bark_level=str(row["bark_level"] or "timeSensitive"),
-        )
-        if not ok:
-            raise ValueError(f"发送未成功：{status}")
-        return status
-
-    try:
-        st = await run_in_threadpool(_send)
-    except ValueError as exc:
-        raise HTTPException(422, str(exc)) from None
-    return {"ok": True, "status": st}

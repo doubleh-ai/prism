@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
+from typing import get_args
 from urllib.parse import urlsplit
 
 import pytest
@@ -17,7 +18,9 @@ from server import (
     futures,
     futures_equity_bridge,
     futures_global,
+    futures_inventory,
     futures_spot_history,
+    futures_term_structure,
     futures_workspace,
     internal_tokens,
     market_breadth,
@@ -26,7 +29,7 @@ from server import (
     release,
     source_urls,
 )
-from server.capabilities import safe_result
+from server.capabilities import FuturesSymbol, safe_result
 from server.database import get_db
 from server.event_radar import init_event_radar_db
 from server.market import factory
@@ -203,6 +206,7 @@ async def test_all_endpoints_require_configured_bearer(client, monkeypatch, oper
         assert response.json()["detail"] == "MCP 授权不可用"
         assert response.headers["www-authenticate"] == "Bearer"
         assert TOKEN not in response.text and WRONG_TOKEN not in response.text
+        assert not mcp_provider._telemetry
 
     await denied({"Authorization": f"Bearer {TOKEN}"})
     monkeypatch.setenv("PRISM_MCP_READ_TOKEN", TOKEN)
@@ -468,7 +472,7 @@ async def test_index_adjustment_fallback_for_single_and_batch(client, mcp_header
     assert telemetry["ashare_kline_batch"]["calls"] == 2
 
 
-async def test_largest_batch_has_at_most_eight_pending_reads(client, mcp_headers, monkeypatch):
+async def test_largest_batch_has_at_most_sixteen_pending_reads(client, mcp_headers, monkeypatch):
     from server.market import kline_reads
 
     current = maximum = 0
@@ -486,7 +490,7 @@ async def test_largest_batch_has_at_most_eight_pending_reads(client, mcp_headers
     result = await call_tool(client, mcp_headers, "ashare_kline_batch", {"symbols": symbols})
     assert result["unavailable_symbols"] == symbols
     assert result["status"] == "unavailable"
-    assert maximum == 8
+    assert maximum == 16
 
 
 async def test_kline_batch_retains_ready_items_when_one_read_times_out(client, mcp_headers, monkeypatch):
@@ -616,6 +620,13 @@ async def test_futures_snapshot_reads_from_existing_public_cache(client, mcp_hea
     assert await call_tool(client, mcp_headers, "futures_snapshot", {"symbol": "IF"}) == {
         **snapshot,
         "cached": True,
+        "warehouse_receipt": {
+            "status": "not_covered",
+            "applicable": False,
+            "settlement_type": "cash_settled",
+            "reason_code": "cash_settled_no_warrant",
+            "reason": futures_inventory.UNCOVERED_REASONS["IF"],
+        },
     }
 
 
@@ -1181,6 +1192,59 @@ async def test_futures_wind_vane_reads_a_warm_universe_without_worker(monkeypatc
     assert (preview["symbol"], preview["price"], preview["data_as_of"]) == ("CU", 100, "2026-10-19")
 
 
+@pytest.mark.parametrize("fundamentals_ready", [True, False])
+async def test_futures_wind_vane_waits_only_while_initial_fundamentals_are_loading(
+    monkeypatch, fundamentals_ready
+):
+    overview = {"products": [{"symbol": "CU", "quote_preview": {"close": 100, "data_as_of": "2026-10-19"}}]}
+    clock = SimpleNamespace(elapsed_ms=0)
+    monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.elapsed_ms / 1000))
+    monkeypatch.setattr(futures_workspace, "_overview_fundamentals", None)
+    monkeypatch.setattr(futures_workspace, "_refreshing", True)
+
+    def peek():
+        return overview if futures_workspace._overview_fundamentals is not None else None
+
+    async def sleep(delay):
+        assert delay == 0.05
+        clock.elapsed_ms += 50
+        assert clock.elapsed_ms <= 5000
+        if fundamentals_ready and clock.elapsed_ms == 100:
+            monkeypatch.setattr(futures_workspace, "_overview_fundamentals", {})
+
+    fallback_calls = []
+
+    async def run_blocking(pool, read):
+        assert pool == "market" and read is futures_workspace.cached_universe_with_basis
+        fallback_calls.append(clock.elapsed_ms)
+        return overview
+
+    monkeypatch.setattr(futures_workspace, "peek_cached_universe", peek)
+    monkeypatch.setattr(mcp_provider, "asyncio", SimpleNamespace(sleep=sleep))
+    monkeypatch.setattr(mcp_provider, "get_manager", lambda: SimpleNamespace(run_blocking=run_blocking))
+
+    [preview] = await mcp_provider.futures_wind_vane(1)
+    assert preview["symbol"] == "CU"
+    assert clock.elapsed_ms == (100 if fundamentals_ready else 5000)
+    assert fallback_calls == ([] if fundamentals_ready else [5000])
+
+
+async def test_futures_wind_vane_reads_a_cold_idle_universe_without_manager(monkeypatch):
+    monkeypatch.setattr(futures_workspace, "_refreshing", False)
+    monkeypatch.setattr(futures_workspace, "_overview_fundamentals", None)
+
+    def read():
+        return {"products": [{"symbol": "CU", "quote_preview": {"close": 100, "data_as_of": "2026-10-19"}}]}
+
+    def unexpected_manager():
+        pytest.fail("an idle refresh should not require the lifecycle manager")
+
+    monkeypatch.setattr(futures_workspace, "cached_universe_with_basis", read)
+    monkeypatch.setattr(mcp_provider, "get_manager", unexpected_manager)
+    [preview] = await mcp_provider.futures_wind_vane(1)
+    assert preview["symbol"] == "CU"
+
+
 @pytest.mark.parametrize("disable, token", [(True, TOKEN), (False, "")])
 async def test_sensor_warmer_requires_a_token_and_enabled_config(monkeypatch, disable, token):
     monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "1" if disable else "0")
@@ -1250,6 +1314,49 @@ async def test_sensor_warmer_prioritizes_health_probe_samples(monkeypatch):
     )
 
 
+async def test_sensor_warmer_reads_linked_futures_from_the_bridge(monkeypatch):
+    monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "0")
+    monkeypatch.setattr(mcp_provider, "load_tokens", lambda: {"mcp_read": TOKEN})
+    bridge = {
+        "chains": [
+            {"equities": [{"symbol": "600001", "linked_future": "IF"}, {"symbol": "600002"}]},
+            {
+                "equities": [
+                    {"symbol": "600003", "linked_future": "EC"},
+                    {"symbol": "600004", "linked_future": "IF"},
+                    {"symbol": "600005", "linked_future": "CU"},
+                    {"symbol": "600006", "linked_future": "unknown"},
+                    {"symbol": "600007", "linked_future": 42},
+                    {"symbol": "600008", "linked_future": "NI"},
+                ]
+            },
+        ]
+    }
+    stages = []
+
+    async def stage(manager, *readers, timeout=12):
+        stages.append(readers)
+        return [None, None, bridge] if len(stages) == 1 else []
+
+    async def sleep(_):
+        if stages:
+            monkeypatch.setenv("PRISM_DISABLE_MCP_WARMER", "1")
+
+    monkeypatch.setattr(mcp_provider, "_warm_sensor_stage", stage)
+    monkeypatch.setattr(mcp_provider, "asyncio", SimpleNamespace(sleep=sleep))
+    await mcp_provider.run_mcp_sensor_warmer_loop(SimpleNamespace(observe=lambda: {"state": "running"}))
+
+    core, _, reads = stages
+    assert core[2] is futures_equity_bridge.fetch_supply_chain_bridge
+    assert reads[0].func is mcp_provider.futures_snapshot_read and reads[0].args == ("CU",)
+    expected = ("CU", "AL", "AU", "AG", "RB", "JM", "TA", "SA", "FG", "SP", "M", "LC", "SC", "IF", "EC", "NI")
+    assert (
+        tuple(read.args[0] for read in reads if read.func is mcp_provider.futures_snapshot_read) == expected
+    )
+    [term_structure] = [read for read in reads if read.func is futures_term_structure.snapshot]
+    assert term_structure.args == (list(dict.fromkeys(("CU", "RB", "AU", *expected))),)
+
+
 async def test_sensor_warmer_cancels_active_reads_and_starts_no_more_during_drain():
     manager = Manager()
     cancelled = asyncio.Event()
@@ -1270,6 +1377,77 @@ async def test_sensor_warmer_cancels_active_reads_and_starts_no_more_during_drai
     assert cancelled.is_set() and not later
     assert await manager.wait_drained(timeout=0)
     manager.close_development()
+
+
+@pytest.mark.parametrize(("failure", "retryable"), [("timeout", True), ("no_data", False)])
+async def test_large_futures_term_structure_reports_health_probe_lifecycle(
+    client, mcp_headers, monkeypatch, failure, retryable
+):
+    tool = "futures_term_structure"
+    varieties = get_args(FuturesSymbol)
+    symbols = list(varieties[:25])
+    assert len(symbols) == len(set(symbols)) == 25
+    clock = SimpleNamespace(ticks=10.0, wall=100)
+    monkeypatch.setattr(
+        mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=lambda: clock.wall)
+    )
+    loads = []
+
+    async def read_symbol(client, symbol, today, candidates, deadline):
+        loads.append(symbol)
+        return {"symbol": symbol, "status": "available", "stale": False, "error_code": None}
+
+    monkeypatch.setattr(futures_term_structure, "_symbol", read_symbol)
+    reads = iter([(0.35, "success"), (0.01, "success"), (0.801, failure), (0.015, "success")])
+
+    async def read(symbols):
+        duration, outcome = next(reads)
+        clock.ticks += duration
+        if outcome == "timeout":
+            raise TimeoutError
+        if outcome == "no_data":
+            return {"items": []}
+        return await futures_term_structure.snapshot(symbols)
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+
+    async def health():
+        probe = await call_tool(client, mcp_headers, "platform_health_probe")
+        return next(row for row in probe["tools"] if row["name"] == tool)
+
+    arguments = {"symbols": symbols}
+    first = await call_tool(client, mcp_headers, tool, arguments)
+    assert [row["symbol"] for row in first["items"]] == symbols
+    assert first["symbol_count"] == 25 and first["cached"] is False
+    initial = await health()
+    assert (initial["status"], initial["calls"], initial["last_success_at"]) == ("healthy", 1, 100)
+
+    clock.wall += 1
+    second = await call_tool(client, mcp_headers, tool, arguments)
+    assert second["items"] == first["items"] and second["cached"] is True
+    assert sorted(loads) == sorted(symbols)
+    cached = await health()
+    assert cached["status"] == "cache_hit"
+    assert (cached["cold_latency_ms"], cached["warm_latency_ms"]) == (350, 10)
+
+    clock.wall += 1
+    response = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": tool, "arguments": arguments}
+    )
+    assert response.json()["ok"] is (failure == "no_data")
+    failed = await health()
+    assert (failed["status"], failed["error_code"], failed["retryable"]) == (failure, failure, retryable)
+    assert (failed["latency_ms"], failed["latency_warning"], failed["last_success_at"]) == (801, True, 101)
+
+    clock.wall += 1
+    await call_tool(client, mcp_headers, tool, {"symbols": list(varieties[25:50])})
+    recovered = await health()
+    assert (recovered["status"], recovered["error_code"], recovered["last_success_at"]) == (
+        "recovered",
+        None,
+        103,
+    )
+    assert (recovered["cold_latency_ms"], recovered["warm_latency_ms"], recovered["calls"]) == (350, 15, 4)
 
 
 @pytest.mark.parametrize(
@@ -1507,6 +1685,33 @@ def test_probe_keeps_quiet_calendar_and_health_payloads_healthy():
 
 
 @pytest.mark.parametrize(
+    ("share_day", "quote_day", "status", "flow_status", "cached", "expected"),
+    [
+        ("2026-12-07", "2026-12-08", "available", "update_lag", False, ("healthy", None)),
+        ("2026-12-04", "2026-12-07", "available", "update_lag", False, ("healthy", None)),
+        ("2026-12-04", "2026-12-08", "available", "update_lag", True, ("cache_hit", None)),
+        ("2026-12-04", "2026-12-09", "available", "update_lag", False, ("degraded", "stale_data")),
+        ("2026-12-04", "2026-12-07", "stale", "update_lag", False, ("degraded", "stale_data")),
+        ("2026-12-04", "2026-12-07", "available", "unavailable", False, ("degraded", "stale_data")),
+        ("2026-12-04", "2026-12-03", "available", "update_lag", False, ("degraded", "stale_data")),
+        ("2026-12-04", "invalid", "available", "update_lag", False, ("degraded", "stale_data")),
+    ],
+)
+def test_probe_classifies_etf_share_flow_lag(share_day, quote_day, status, flow_status, cached, expected):
+    result = {
+        "status": status,
+        "stale": True,
+        "cached": cached,
+        "items": [
+            {"date": "2026-12-03", "stale": False, "flow_status": "available"},
+            {"date": share_day, "latest_quote_date": quote_day, "stale": True, "flow_status": flow_status},
+        ],
+    }
+    assert mcp_provider._observe_result(result, "etf_share_flows") == expected
+    assert mcp_provider._observe_result(result, "futures_term_structure") == ("degraded", "stale_data")
+
+
+@pytest.mark.parametrize(
     ("name", "arguments"),
     [
         ("ashare_observations", {"symbols": []}),
@@ -1524,7 +1729,7 @@ def test_probe_keeps_quiet_calendar_and_health_payloads_healthy():
         ("margin_and_capital_flows", {"symbols": ["600519"] * 31}),
         ("margin_and_capital_flows", {"days": 61}),
         ("futures_term_structure", {"symbols": []}),
-        ("futures_term_structure", {"symbols": ["AU"] * 21}),
+        ("futures_term_structure", {"symbols": ["AU"] * 81}),
         ("ashare_fundamentals", {"symbols": []}),
         ("ashare_fundamentals", {"symbols": ["600519"] * 21}),
         ("futures_wind_vane", {"limit": "5"}),

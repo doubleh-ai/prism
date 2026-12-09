@@ -2,6 +2,21 @@
    Prism — Chat and Report Reader (v0.19.7)
    ═══════════════════════════════════════ */
 
+if (typeof window.addEventListener === 'function') {
+  (function() {
+    function detachChatStreams() {
+      Object.values(Streams).forEach(function(stream) {
+        if (!stream.active) return;
+        stream.unloading = true;
+        stream.offline = true;
+        if (stream.transportController) stream.transportController.abort();
+      });
+    }
+    window.addEventListener('pagehide', detachChatStreams);
+    window.addEventListener('beforeunload', detachChatStreams);
+  })();
+}
+
 Object.assign(App, {
   loadSkills: async function() {
     try {
@@ -1205,10 +1220,11 @@ Object.assign(App, {
 
   _followNativeStream: function(stream, snapshot) {
     if (stream.promise && stream.following) return stream.promise;
+    if (window.PrismDiagnostics?.isUnloading?.()) return;
     var self = this, sid = stream.convId, messages = stream.msgs, index = stream.msgIdx;
     var message = messages[index];
     snapshot = snapshot || stream.snapshot;
-    stream.following = true; stream.offline = false;
+    stream.following = true; stream.offline = false; stream.unloading = false;
     stream.promise = (async function() {
       var route = '/api/agent/runs/'+encodeURIComponent(stream.runId)+'/stream';
       try {
@@ -1219,7 +1235,7 @@ Object.assign(App, {
         });
         await self._readNativeStream(stream, response, function(frame) { self._applyNativeFrame(stream, frame); }, route);
       } catch(error) {
-        if (!stream.cancelled && !stream.terminal) {
+        if (!stream.unloading && !stream.cancelled && !stream.terminal) {
           stream.offline = true;
           var displayChunks = stream.chunks.slice();
           if (snapshot && snapshot.text.length > stream.full.length && snapshot.text.indexOf(stream.full) === 0) {
@@ -1368,7 +1384,7 @@ Object.assign(App, {
     var self = this, response = initialResponse, failure = null, reconnects = 0;
     var route = initialRoute || '/api/agent/chat/stream';
     var interrupted = function() { return new Error('连接中断，已保留收到的内容。请重新打开原会话查看已保存进度；不会重复提交研究。'); };
-    while (!stream.cancelled) {
+    while (!stream.unloading && !stream.cancelled) {
       var reader = null, guard = null, readingBody = false;
       try {
         if (!response) throw failure || interrupted();
@@ -1400,9 +1416,9 @@ Object.assign(App, {
             try { reader.cancel(); } catch(error) { /* The replay path handles EOF. */ }
           }
         }, 15000);
-        while (!stream.cancelled && !stream.doneReceived && !stream.terminal) {
+        while (!stream.unloading && !stream.cancelled && !stream.doneReceived && !stream.terminal) {
           var chunk = await reader.read();
-          if (stream.cancelled) break;
+          if (stream.unloading || stream.cancelled) break;
           if (chunk.done) {
             buffer += decoder.decode();
             if (buffer.trim()) line(buffer);
@@ -1413,13 +1429,13 @@ Object.assign(App, {
           var lines = buffer.split('\n'); buffer = lines.pop() || '';
           for (var i = 0; i < lines.length && !stream.doneReceived && !stream.terminal; i++) line(lines[i]);
         }
-        if (!stream.cancelled && !stream.doneReceived && !stream.terminal) {
+        if (!stream.unloading && !stream.cancelled && !stream.doneReceived && !stream.terminal) {
           if (streamTimedOut) throw new Error('超过 7 分钟没有收到新内容，已尝试恢复原研究记录；不会重复提交研究。');
           throw interrupted();
         }
       } catch(err) {
         failure = err;
-        if (readingBody && !stream.cancelled && !stream.doneReceived && !stream.terminal && self._captureSseDisconnect) {
+        if (readingBody && !stream.unloading && !stream.cancelled && !stream.doneReceived && !stream.terminal && self._captureSseDisconnect) {
           self._captureSseDisconnect(err, route, stream.transportController?.signal);
         }
       }
@@ -1432,7 +1448,7 @@ Object.assign(App, {
           if (self._activeReader === reader) self._activeReader = null;
         }
       }
-      if (stream.cancelled || stream.terminal || stream.doneReceived) return;
+      if (stream.unloading || stream.cancelled || stream.terminal || stream.doneReceived) return;
       if (!stream.runId || reconnects >= 3 || (failure && failure.stopReplay)) throw failure || interrupted();
       reconnects += 1; stream.reconnects = reconnects;
       // Read only the original durable run. A transport failure never repeats POST.
@@ -1449,6 +1465,7 @@ Object.assign(App, {
   },
 
   send: async function(options) {
+    if (window.PrismDiagnostics?.isUnloading?.()) return;
     if (this._sendStarting || (Streams[this.convId] && Streams[this.convId].active)) {
       if (this._toast) this._toast(Streams[this.convId] && Streams[this.convId].saveUnconfirmed ? '本轮研究的保存状态尚未确认，请先核对会话记录' : '当前会话仍在生成，请等待完成或先停止');
       return;
@@ -1481,6 +1498,7 @@ Object.assign(App, {
       this._sendStarting = true;
       try { if (!(await this.newConv(true))) return; }
       finally { this._sendStarting = false; }
+      if (window.PrismDiagnostics?.isUnloading?.()) return;
     }
     if (attachedImg && this._clearComposerImage) this._clearComposerImage();
     var displayUserText = attachedImg ? ('[附图 · 阅后即焚瞬时识别]\n' + q) : q;
@@ -1555,6 +1573,10 @@ Object.assign(App, {
     } catch(e) {
       var errorMsg = '连接中断，请重新打开原会话核对已保存进度；本次不会重复提交研究。';
       if (stream.cancelled) return;
+      if (stream.unloading) {
+        stream.following = false;
+        return;
+      }
       if (e.name === 'AbortError') {
         errorMsg = '连接已中断，请重新打开原会话核对研究状态';
       } else if (e.name === 'TypeError') {

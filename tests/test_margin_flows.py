@@ -177,6 +177,47 @@ async def test_market_only_bounded_cache_and_short_history(disclosures):
     assert len(calls) == 2
 
 
+async def test_overlapping_margin_batches_reuse_available_and_noneligible_symbols(disclosures, monkeypatch):
+    calls, _, _ = disclosures
+    quote_batches = []
+    read_quotes = flows.market_thermometer.fetch_autopilot_quotes
+
+    async def record_quotes(symbols):
+        quote_batches.append(list(symbols))
+        return await read_quotes(symbols)
+
+    monkeypatch.setattr(flows.market_thermometer, "fetch_autopilot_quotes", record_quotes)
+    first = await flows.fetch_margin_and_capital_flows(["600519", "600070"])
+    assert [item["status"] for item in first["items"]] == ["available", "not_margin_eligible"]
+
+    overlap = await flows.fetch_margin_and_capital_flows(["000001", "600519", "830799"])
+    assert overlap["unavailable_symbols"] == ["830799"]
+    assert overlap["items"][1] == first["items"][0]
+
+    subset = await flows.fetch_margin_and_capital_flows(["600070", "600519"])
+    assert subset["items"] == first["items"][::-1]
+
+    symbols = ["830799", "000001", "510300", "600519", "600070"]
+    superset = await flows.fetch_margin_and_capital_flows(symbols)
+    assert [item["symbol"] for item in superset["items"]] == symbols
+    assert superset["unavailable_symbols"] == ["830799"]
+    assert quote_batches == [["600519", "600070"], ["000001", "830799"], ["830799", "510300"]]
+
+    disclosure_calls = [call.url.params for call in calls if call.url.host == "datacenter-web.eastmoney.com"]
+    assert [params["reportName"] for params in disclosure_calls[:2]] == [
+        "RPTA_RZRQ_LSHJ",
+        "RPTA_WEB_RZRQ_LSSH",
+    ]
+    assert [params["filter"].split('"')[1] for params in disclosure_calls[2:]] == [
+        "600519",
+        "600070",
+        "000001",
+        "830799",
+        "830799",
+        "510300",
+    ]
+
+
 def test_excluding_bse_preserves_gaps_and_true_zero():
     day = datetime.now(MARKET_TZ).date()
     rows = [(day, {"RZYE": 20, "RZRQYE": 30})]

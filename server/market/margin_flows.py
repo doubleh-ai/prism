@@ -15,6 +15,7 @@ from threading import Lock
 import httpx
 
 from .. import market_thermometer, public_network
+from ..work_lifecycle import get_manager
 from .clock import MARKET_TZ
 from .swr_cache import AsyncSWRCache
 
@@ -31,12 +32,13 @@ _SSE_PUBLISHED = re.compile(r'staticDate:\s*"(\d{4}-\d{2}-\d{2})')
 _SSE_EFFECTIVE = re.compile(r"var showdate\s*=\s*'(\d{8})'")
 _SZSE_API = "https://www.szse.cn/api/report/ShowReport/data"
 _SZSE_PAGE = "https://www.szse.cn/disclosure/margin/object/index.html"
-_CACHE_SECONDS = 300
+_CACHE_SECONDS = 900
 _SSE_LIST_CACHE_SECONDS = 3600
-_CACHE_LIMIT = 512
+_CACHE_LIMIT = 2048
 _CACHE: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 _CACHE_LOCK = Lock()
-_RESULT_CACHE = AsyncSWRCache()
+_MARKET_MARGIN_CACHE = AsyncSWRCache()
+_SYMBOL_MARGIN_CACHE = AsyncSWRCache()
 _PUBLIC_ASYNC_CLIENT = public_network.async_client
 
 
@@ -66,11 +68,12 @@ class _RequestBudget:
 async def _read_payload(client, budget, url, referer, params):
     key = (public_network.async_client, httpx.AsyncClient, url, *params.items())
     ttl = _SSE_LIST_CACHE_SECONDS if url in _SSE_LISTS else _CACHE_SECONDS
-    with _CACHE_LOCK:
-        cached = _CACHE.get(key)
-        if cached is not None and time.monotonic() - cached[0] < ttl:
-            _CACHE.move_to_end(key)
-            return cached[1]
+    if url != _DATACENTER:
+        with _CACHE_LOCK:
+            cached = _CACHE.get(key)
+            if cached is not None and time.monotonic() - cached[0] < ttl:
+                _CACHE.move_to_end(key)
+                return cached[1]
     try:
         async with (
             asyncio.timeout_at(budget.deadline),
@@ -101,6 +104,9 @@ async def _read_payload(client, budget, url, referer, params):
     )
     if not valid:
         return None
+    # Disclosure results are cached only after market or symbol availability is established.
+    if url == _DATACENTER:
+        return value
     with _CACHE_LOCK:
         _CACHE[key] = (time.monotonic(), value)
         _CACHE.move_to_end(key)
@@ -432,50 +438,16 @@ async def fetch_margin_and_capital_flows(symbols: list[str] | None = None, days:
         market_thermometer.fetch_autopilot_quotes,
         _read_payload,
     )
-    return await _RESULT_CACHE.get_or_fetch(
-        (tuple(codes), days, today, sources),
-        fresh_ttl=180.0,
-        swr_ttl=1800.0,
-        loader=lambda: _collect_margin_and_capital_flows(codes, days, today),
+    _, _, anchor, market = await _MARKET_MARGIN_CACHE.get_or_fetch(
+        (days, today, sources),
+        fresh_ttl=300.0,
+        swr_ttl=3600.0,
+        loader=lambda: _collect_market_margin(days, today),
         allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
         mark_cached=False,
-        can_cache=lambda result: result["status"] == "available",
+        can_cache=lambda bundle: bundle[3]["status"] == "available",
     )
-
-
-async def _collect_margin_and_capital_flows(codes, days, today):
-    slots = _RequestBudget(asyncio.Semaphore(10), asyncio.get_running_loop().time() + 22)
-    async with public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
-        totals, bse, quotes, *detail_rows = await asyncio.gather(
-            _disclosures(client, slots, symbol=None, size=days + 1, today=today),
-            _disclosures(client, slots, symbol=None, size=days + 1, today=today, bse_only=True),
-            _current_quotes(codes),
-            *(_disclosures(client, slots, symbol=code, size=days, today=today) for code in codes),
-        )
-        anchor = totals[0][0] if totals and (today - totals[0][0]).days <= 7 else None
-        needed = {
-            _exchange(code)
-            for code, rows in zip(codes, detail_rows, strict=True)
-            if not rows or (anchor and rows[0][0] < anchor)
-        }
-
-        async def shanghai():
-            return await _shanghai_eligibility(client, slots, today) if "SH" in needed else None
-
-        async def shenzhen():
-            if "SZ" in needed and anchor:
-                report = await _szse_targets(client, slots, anchor, "")
-                return bool(report and report[1])
-            return False
-
-        eligibility = await asyncio.gather(shanghai(), shenzhen())
-        items = await asyncio.gather(
-            *(
-                _security_margin(client, slots, code, rows, anchor, eligibility, quotes.get(code), today)
-                for code, rows in zip(codes, detail_rows, strict=True)
-            )
-        )
-    market = _market_margin(_exclude_bse(totals, bse), today)
+    items = await _read_symbol_margins(codes, days, anchor, today, sources) if codes else []
     unavailable = [row["symbol"] for row in items if row["status"] == "unavailable"]
     if market["status"] == "available" and not unavailable:
         status = "available"
@@ -501,3 +473,99 @@ async def _collect_margin_and_capital_flows(codes, days, today):
             "eligibility": "截至可核对的交易所披露日，以沪深交易所标的报告确认非两融；缺少资格证据时标为数据暂缺。",
         },
     }
+
+
+async def _collect_market_margin(days, today):
+    slots = _RequestBudget(asyncio.Semaphore(2), asyncio.get_running_loop().time() + 22)
+    async with (
+        public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client,
+        asyncio.TaskGroup() as reads,
+    ):
+        totals_read = reads.create_task(_disclosures(client, slots, symbol=None, size=days + 1, today=today))
+        bse_read = reads.create_task(
+            _disclosures(client, slots, symbol=None, size=days + 1, today=today, bse_only=True)
+        )
+    totals, bse = totals_read.result(), bse_read.result()
+    anchor = totals[0][0] if totals and (today - totals[0][0]).days <= 7 else None
+    return totals, bse, anchor, _market_margin(_exclude_bse(totals, bse), today)
+
+
+async def _read_symbol_margins(codes, days, anchor, today, sources):
+    missing_codes = []
+    batch = None
+    waiting_loaders = 0
+
+    async def collect(lease):
+        with lease:
+            # Let the other cache misses from this request join the same upstream batch.
+            await asyncio.sleep(0)
+            return await _collect_symbol_margins(missing_codes, days, anchor, today)
+
+    async def load(code):
+        nonlocal batch, waiting_loaders
+        missing_codes.append(code)
+        if batch is None:
+            lease = get_manager().admit("market", persist_required=False)
+            batch = asyncio.create_task(collect(lease))
+            batch.add_done_callback(lambda _: lease.release())
+        waiting_loaders += 1
+        try:
+            return (await asyncio.shield(batch))[code]
+        finally:
+            waiting_loaders -= 1
+            if not waiting_loaders and not batch.done():
+                batch.cancel()
+                await asyncio.gather(batch, return_exceptions=True)
+
+    async with asyncio.TaskGroup() as reads:
+        resolved = {
+            code: reads.create_task(
+                _SYMBOL_MARGIN_CACHE.get_or_fetch(
+                    (code, days, anchor, today, sources),
+                    fresh_ttl=_CACHE_SECONDS,
+                    swr_ttl=_CACHE_SECONDS,
+                    loader=lambda code=code: load(code),
+                    allow_background_refresh=False,
+                    mark_cached=False,
+                    can_cache=lambda item: item["status"] in {"available", "not_margin_eligible"},
+                )
+            )
+            for code in codes
+        }
+    return [resolved[code].result() for code in codes]
+
+
+async def _collect_symbol_margins(codes, days, anchor, today):
+    slots = _RequestBudget(asyncio.Semaphore(16), asyncio.get_running_loop().time() + 22)
+    async with (
+        public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client,
+        asyncio.TaskGroup() as reads,
+    ):
+        quote_read = reads.create_task(_current_quotes(codes))
+        shanghai_read = shenzhen_read = None
+
+        async def shenzhen_covered():
+            report = await _szse_targets(client, slots, anchor, "")
+            return bool(report and report[1])
+
+        async def read(code):
+            nonlocal shanghai_read, shenzhen_read
+            rows = await _disclosures(client, slots, symbol=code, size=days, today=today)
+            shanghai, shenzhen = None, False
+            if not rows or (anchor and rows[0][0] < anchor):
+                exchange = _exchange(code)
+                if exchange == "SH":
+                    if shanghai_read is None:
+                        shanghai_read = reads.create_task(_shanghai_eligibility(client, slots, today))
+                    shanghai = await shanghai_read
+                elif exchange == "SZ" and anchor:
+                    if shenzhen_read is None:
+                        shenzhen_read = reads.create_task(shenzhen_covered())
+                    shenzhen = await shenzhen_read
+            quotes = await quote_read
+            return await _security_margin(
+                client, slots, code, rows, anchor, (shanghai, shenzhen), quotes.get(code), today
+            )
+
+        items = {code: reads.create_task(read(code)) for code in codes}
+    return {code: task.result() for code, task in items.items()}
