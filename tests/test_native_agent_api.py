@@ -452,6 +452,9 @@ async def test_actual_http_auth_csrf_catalog_and_stream_use_native_engine(native
         run = store.list_runs(user)[0]
         replay = await client.get(f"/api/agent/runs/{run['run_id']}/stream?after_seq={run['last_seq']}")
         assert replay.text == "data: [DONE]\n\n" and count == 1
+        for stream_response in (result, replay):
+            assert stream_response.headers["Cache-Control"] == "no-cache, no-store, no-transform"
+            assert stream_response.headers["X-Accel-Buffering"] == "no"
         assert (await client.get(f"/api/agent/runs/{run['run_id']}/stream?after_seq=9999")).status_code == 422
     await wait_empty(manager)
 

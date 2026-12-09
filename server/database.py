@@ -746,6 +746,10 @@ def delete_user_account(username: str) -> bool:
             )
             db.execute("DELETE FROM sessions WHERE username=?", [username])
             db.execute("UPDATE capability_runs SET revoked=1 WHERE username=?", [username])
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_push_subscriptions'"
+            ).fetchone():
+                db.execute("DELETE FROM web_push_subscriptions WHERE username=?", [username])
             db.execute("DELETE FROM users WHERE username=?", [username])
             db.execute("RELEASE retire_account")
             return True

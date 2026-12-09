@@ -92,13 +92,19 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
     )
     assert classify_activity(_req("PUT", "/api/admin/wecom-callback")).action == "save_wecom_callback"
     assert classify_activity(_req("POST", "/api/admin/radar-ops/ai/test")).action == "test_radar_ai"
-    assert classify_activity(_req("POST", "/api/wechat/mp/bind-session")).action == "wechat_mp_bind"
-    assert classify_activity(_req("POST", "/api/wechat/mp/unbind")).feature == "private_agent"
-    assert classify_activity(_req("PUT", "/api/admin/wechat-mp")).action == "wechat_mp_config"
-    assert classify_activity(_req("GET", "/api/admin/wechat-mp")) is None
-    assert classify_activity(_req("GET", "/api/admin/wechat-mp/bind-ops-qr/pbind_synthetic")) is None
-    assert classify_activity(_req("GET", "/api/wechat/mp/bind-session/pbind_synthetic")) is None
-    assert classify_activity(_req("POST", "/api/wechat/mp/callback")) is None
+    for method, path, action in (
+        ("POST", "subscribe", "web_push_subscribe"),
+        ("POST", "unsubscribe", "web_push_unsubscribe"),
+        ("DELETE", "subscriptions/1", "web_push_delete_device"),
+        ("PUT", "preferences", "web_push_preferences"),
+        ("POST", "test", "web_push_test"),
+    ):
+        event = classify_activity(_req(method, "/api/web-push/" + path))
+        assert event is not None
+        assert (event.feature, event.action) == ("private_agent", action)
+        assert event.target_id == event.target_label == ""
+    assert classify_activity(_req("GET", "/api/web-push/status")) is None
+    assert classify_activity(_req("GET", "/api/web-push/vapid-public-key")) is None
     assert classify_activity(_req("GET", "/api/admin/radar-ops")) is None
     assert classify_activity(_req("GET", "/api/admin/billing-ops/summary")) is None
     assert classify_activity(_req("GET", "/api/admin/users")) is None

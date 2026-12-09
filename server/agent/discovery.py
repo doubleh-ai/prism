@@ -24,20 +24,41 @@ SINA = "https://feed.mix.sina.com.cn/api/roll/get"
 CLS = "https://www.cls.cn/api/cache?name=telegraph"
 PROVIDERS = ("sse", "szse", "sina", "cls")
 DEFAULT_PROVIDERS = ("sse", "sina")
+_STOCK_CODE_PATTERN = r"(?:[Ss][Hh]|[Ss][Zz]|[Bb][Jj])?([0-9]{6})(?:\.(?:[Ss][Hh]|[Ss][Zz]|[Bb][Jj]))?"
+_DATE_DESCRIPTION = (
+    "YYYY-MM-DD（不晚于今日且 start_date <= end_date）。"
+    "未传 stock_code 时时间跨度不超过 30 天；传 stock_code 时不超过 1095 天。"
+)
 SCHEMA = {
     "type": "object",
     "properties": {
-        "query": {"type": "string", "minLength": 0, "maxLength": 80},
+        "query": {
+            "type": "string",
+            "minLength": 0,
+            "maxLength": 80,
+            "description": (
+                "公开检索短关键词（1-80字符）。"
+                "未传 stock_code，或 providers 含 sina/cls，或证券代码为北交所(4/8/92开头)时必填非空关键词。"
+            ),
+        },
         "providers": {
             "type": "array",
             "items": {"type": "string", "enum": list(PROVIDERS)},
             "minItems": 1,
             "maxItems": 2,
             "uniqueItems": True,
+            "description": (
+                "可选来源列表（最多2个不重复项：sse、szse、sina、cls）。"
+                "查新闻(sina/cls)须同时提供非空 query；仅传沪深 stock_code 不传 query 时请留空自动匹配交易所公告源。"
+            ),
         },
-        "stock_code": {"type": "string", "pattern": "^[0-9]{6}$"},
-        "start_date": {"type": "string", "format": "date"},
-        "end_date": {"type": "string", "format": "date"},
+        "stock_code": {
+            "type": "string",
+            "pattern": rf"^{_STOCK_CODE_PATTERN}$",
+            "description": "可选6位证券代码字符串（如 '600519'、'002195'，兼容 '002195.SZ'/'SZ002195' 自动归一化）。",
+        },
+        "start_date": {"type": "string", "format": "date", "description": _DATE_DESCRIPTION},
+        "end_date": {"type": "string", "format": "date", "description": _DATE_DESCRIPTION},
         "page": {"type": "integer", "minimum": 1, "maximum": 5, "default": 1},
         "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 12},
     },
@@ -49,14 +70,22 @@ SCHEMA = {
 }
 
 
+class DiscoveryArgumentError(ValueError):
+    def __init__(self, message: str, *, loc: str, error_type: str):
+        super().__init__(message)
+        self.loc = loc
+        self.error_type = error_type
+
+
 def validate(arguments, *, now=None):
-    if (
-        type(arguments) is not dict
-        or not set(arguments) <= set(SCHEMA["properties"])
-        or not set(arguments) & {"query", "stock_code"}
-    ):
-        raise ValueError("invalid discovery arguments")
-    query = arguments.get("query", "")
+    if not isinstance(arguments, dict) or not set(arguments) <= set(SCHEMA["properties"]):
+        raise DiscoveryArgumentError(
+            "invalid discovery arguments",
+            loc="arguments",
+            error_type="extra_forbidden" if isinstance(arguments, dict) else "dict_type",
+        )
+    cleaned = {key: value for key, value in arguments.items() if value is not None}
+    query = cleaned.get("query", "")
     if (
         type(query) is not str
         or len(query) > 80
@@ -64,22 +93,46 @@ def validate(arguments, *, now=None):
         or redact_source_text(query) != query
         or re.search(r"(?i)\b(?:api[_-]?key|password|token|secret)\s*[:=]", query)
     ):
-        raise ValueError("invalid discovery query")
-    code = arguments.get("stock_code")
-    if code is not None and (type(code) is not str or not re.fullmatch(r"[0-9]{6}", code)):
-        raise ValueError("invalid stock code")
-    if not query.strip() and not code:
-        raise ValueError("missing discovery query")
-    if "providers" in arguments:
-        providers = arguments["providers"]
+        raise DiscoveryArgumentError("invalid discovery query", loc="query", error_type="value_error")
+    query = query.strip()
+    code = cleaned.get("stock_code")
+    if code is not None:
+        if type(code) is not str:
+            raise DiscoveryArgumentError("invalid stock code", loc="stock_code", error_type="string_type")
+        code = code.strip() or None
+        if code is not None:
+            match = re.fullmatch(_STOCK_CODE_PATTERN, code)
+            if match is None:
+                raise DiscoveryArgumentError(
+                    "invalid stock code", loc="stock_code", error_type="string_pattern"
+                )
+            code = match.group(1)
+    if not query and not code:
+        raise DiscoveryArgumentError(
+            "missing discovery query", loc="query", error_type="missing_query_or_stock_code"
+        )
+    if "providers" in cleaned:
+        providers = cleaned["providers"]
     elif code:
-        if code.startswith(("0", "2", "3")):
+        if code.startswith(("0", "1", "2", "3")):
             providers = ["szse"]
-        elif code.startswith(("6", "9")):
+        elif code.startswith(("5", "6", "9")) and not code.startswith("92"):
             providers = ["sse"]
+        elif code.startswith(("4", "8", "92")):
+            if not query:
+                raise DiscoveryArgumentError(
+                    "no default disclosure source for this security code",
+                    loc="stock_code",
+                    error_type="bse_requires_query",
+                )
+            providers = ["sina"]
         else:
-            raise ValueError("no default disclosure source for this security code")
-        if query.strip():
+            raise DiscoveryArgumentError(
+                "no default disclosure source for this security code",
+                loc="stock_code",
+                error_type="unsupported_stock_code",
+            )
+        if query and "sina" not in providers:
             providers.append("sina")
     else:
         providers = list(DEFAULT_PROVIDERS)
@@ -89,25 +142,41 @@ def validate(arguments, *, now=None):
         or any(type(p) is not str or p not in PROVIDERS for p in providers)
         or len(set(providers)) != len(providers)
     ):
-        raise ValueError("invalid discovery providers")
-    if not query.strip() and any(p not in {"sse", "szse"} for p in providers):
-        raise ValueError("news discovery requires a public keyword")
-    page, limit = arguments.get("page", 1), arguments.get("limit", 12)
-    if type(page) is not int or not 1 <= page <= 5 or type(limit) is not int or not 1 <= limit <= 20:
-        raise ValueError("invalid discovery bounds")
+        raise DiscoveryArgumentError("invalid discovery providers", loc="providers", error_type="value_error")
+    if not query and any(p in {"sina", "cls"} for p in providers):
+        raise DiscoveryArgumentError(
+            "news discovery requires a public keyword", loc="query", error_type="news_requires_query"
+        )
+    page, limit = cleaned.get("page", 1), cleaned.get("limit", 12)
+    if type(page) is not int or not 1 <= page <= 5:
+        raise DiscoveryArgumentError("invalid discovery bounds", loc="page", error_type="int_range")
+    if type(limit) is not int or not 1 <= limit <= 20:
+        raise DiscoveryArgumentError("invalid discovery bounds", loc="limit", error_type="int_range")
     now = now or datetime.now(SHANGHAI)
     today = now.astimezone(SHANGHAI).date()
     dates = []
     for key, default in [("start_date", today - timedelta(days=30)), ("end_date", today)]:
-        value = arguments.get(key, default.isoformat())
+        value = cleaned.get(key, default.isoformat())
         if type(value) is not str or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-            raise ValueError("invalid discovery date")
-        dates.append(date.fromisoformat(value))
+            raise DiscoveryArgumentError("invalid discovery date", loc=key, error_type="date_format")
+        try:
+            dates.append(date.fromisoformat(value))
+        except ValueError:
+            raise DiscoveryArgumentError(
+                "invalid discovery date", loc=key, error_type="date_format"
+            ) from None
     start, end = dates
-    if start > end or end > today or (end - start).days > (1095 if code else 30):
-        raise ValueError("invalid discovery date range")
+    days = (end - start).days
+    if start > end or end > today or days > (1095 if code else 30):
+        raise DiscoveryArgumentError(
+            "invalid discovery date range",
+            loc="start_date",
+            error_type="date_range_exceeds_30d_without_stock_code"
+            if days > 30 and not code
+            else "date_range_invalid",
+        )
     return {
-        "query": query.strip(),
+        "query": query,
         "providers": providers,
         "stock_code": code,
         "start_date": start.isoformat(),

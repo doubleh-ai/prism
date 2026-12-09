@@ -1,4 +1,4 @@
-"""Prism Event Radar — Global + Domestic sentinel, Cross-Asset Tape, Gemini Search Grounding & Bark push.
+"""Prism Event Radar — Global + Domestic sentinel, Cross-Asset Tape, Gemini Search Grounding & Web Push.
 
 Architecture guarantees:
 1. Multi-region primary feeds (CLS telegraph, Sina 7x24, Eastmoney Global 7x24, Federal Reserve RSS,
@@ -9,7 +9,7 @@ Architecture guarantees:
 3. Optional Google Gemini official API (``generativelanguage.googleapis.com`` + ``google_search``
    grounding) runs ONLY through a strict funnel + 6h cluster lock + durable SQLite daily circuit breaker
    (``daily_limit``), with ``x-goog-api-key`` header auth and masked secret storage.
-4. SSRF-proof allowlisted mobile push with iOS Bark ``timeSensitive`` lock-screen delivery first-class.
+4. Web Push delivery for radar alerts and scheduled briefings.
 """
 
 from __future__ import annotations
@@ -21,20 +21,19 @@ import html
 import json
 import logging
 import re
-import sqlite3
+import threading
 import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Literal
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import background_monitor, config, model_network, public_network
+from . import background_monitor, config, model_network, public_network, web_push
 from .database import get_db
 from .work_lifecycle import LifecycleError, Manager
 
@@ -65,6 +64,14 @@ _DOMESTIC_WIRE_TIMEOUT = 4.5
 _OVERSEAS_WIRE_TIMEOUT = 8.5
 _DOMESTIC_FUTURE_TIMEOUT = 6.0
 _OVERSEAS_FUTURE_TIMEOUT = 10.0
+_DEFAULT_SYNC_CLIENT = public_network.sync_client
+_DEFAULT_HTTPX_CLIENT = httpx.Client
+_OVERSEAS_CACHE_HOSTS = frozenset({"www.sec.gov", "www.federalreserve.gov", "search.cnbc.com"})
+_OVERSEAS_FRESH_TTL = 90.0
+_OVERSEAS_STALE_GRACE_TTL = 300.0
+_OVERSEAS_CACHE_FORCE = False
+_overseas_feed_cache: dict[str, tuple[float, bytes]] = {}
+_overseas_feed_lock = threading.Lock()
 
 # ── Bilingual deterministic anti-noise & tier classification dictionaries ──
 _NOISE_RE = re.compile(
@@ -379,13 +386,6 @@ _MACRO_HEADWIND_RE = re.compile(
 )
 
 _TICKER_IN_TEXT_RE = re.compile(r"(?<!\d)(60\d{4}|00\d{4}|30\d{4}|688\d{3}|51\d{4}|159\d{3})(?!\d)")
-_BARK_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
-_NTFY_TOPIC_RE = re.compile(r"^[A-Za-z0-9_-]{4,80}$")
-_PUSHPLUS_TOKEN_RE = re.compile(r"^[A-Za-z0-9]{16,64}$")
-_SERVERCHAN_KEY_RE = re.compile(r"^SCT[A-Za-z0-9]{8,64}$")
-_TELEGRAM_SECRET_RE = re.compile(r"^(\d{6,16}:[A-Za-z0-9_-]{20,64})@(-?\d{5,20})$")
-_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]{12,180}$")
-WECHAT_MP_OPENID_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 _GEMINI_KEY_RE = re.compile(r"^[A-Za-z0-9_.:+/=-]{16,256}$")
 _INVISIBLE_UNICODE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\xa0]")
 _EMBEDDED_GOOGLE_KEY_RE = re.compile(r"(AIza[A-Za-z0-9_.-]{25,120}|AQ\.[A-Za-z0-9_.:+/=-]{20,200})")
@@ -395,141 +395,6 @@ _HEADER_OR_ENV_KEY_RE = re.compile(
 )
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 
-PushProviderLiteral = Literal[
-    "wechat_mp", "ntfy", "pushplus", "serverchan", "bark", "feishu", "wecom", "dingtalk", "telegram"
-]
-
-PUSH_PROVIDER_CATALOG: tuple[dict[str, object], ...] = (
-    {
-        "id": "wechat_mp",
-        "label": "微信官方直推 · 扫码一对一 (推荐 · 免填Token)",
-        "os": "个人微信全平台 (iOS/Android/鸿蒙/手表)",
-        "guide": "使用微信扫码绑定个人账号，或向已关注的公众号发送绑定码。",
-        "scan_bind": True,
-        "mode_label": "微信模板样式",
-        "modes": [["markdown", "标准微信模板卡片 (推荐)"], ["compact", "精简摘要"]],
-    },
-    {
-        "id": "ntfy",
-        "label": "ntfy · 全端开源锁屏 (安卓/iOS/桌面)",
-        "os": "Android / iOS / Web / 桌面",
-        "secret_label": "ntfy 专属订阅主题名 (Topic)",
-        "placeholder": "如 prism_ops_你的随机串 或 https://ntfy.sh/...",
-        "guide": "免注册零费用：Android / iOS / 桌面安装开源 ntfy 客户端，订阅同一专属随机主题名即可秒收高优锁屏提醒。",
-        "mode_label": "全端唤醒优先级",
-        "modes": [
-            ["high", "high · 高优直达锁屏 (P4 推荐)"],
-            ["urgent", "urgent · 最高强唤醒响铃 (P5)"],
-            ["default", "default · 标准通知 (P3)"],
-        ],
-    },
-    {
-        "id": "pushplus",
-        "label": "PushPlus · 个人微信直推 (免装App)",
-        "os": "个人微信 (Android / 鸿蒙 / iOS)",
-        "secret_label": "PushPlus 微信 Token",
-        "placeholder": "粘贴 pushplus.plus 的 32 位个人 Token",
-        "guide": "免装任何额外 App：用微信扫码登录 pushplus.plus 复制一对一 Token，风向战报直接推送至个人微信聊天窗。",
-        "mode_label": "微信消息排版",
-        "modes": [
-            ["markdown", "Markdown 战报卡片 (推荐)"],
-            ["compact", "精简纯文本摘要"],
-        ],
-    },
-    {
-        "id": "serverchan",
-        "label": "Server酱 · 微信服务号 / 安卓直推",
-        "os": "个人微信 / Android / iOS",
-        "secret_label": "Server酱 SendKey",
-        "placeholder": "粘贴 SCT 开头的 SendKey",
-        "guide": "从 sct.ftqq.com 微信扫码获取 SCT 开头的 SendKey，支持微信服务号与 Server酱 App 双通道强提醒。",
-        "mode_label": "消息排版模式",
-        "modes": [
-            ["markdown", "Markdown 详情战报 (推荐)"],
-            ["compact", "精简摘要"],
-        ],
-    },
-    {
-        "id": "bark",
-        "label": "Bark · 苹果原生锁屏 (iOS/macOS)",
-        "os": "iOS / iPadOS / macOS",
-        "secret_label": "Bark Device Key",
-        "placeholder": "粘贴 Bark 设备 Key 或 https://api.day.app/...",
-        "guide": "苹果 APNs 原生通道：支持 timeSensitive 穿破专注模式直达锁屏与 critical 紧急响铃。",
-        "mode_label": "iOS / macOS 锁屏级别",
-        "modes": [
-            ["timeSensitive", "timeSensitive · 穿破专注锁屏"],
-            ["critical", "critical · 紧急静音响铃"],
-            ["active", "active · 标准亮屏通知"],
-        ],
-    },
-    {
-        "id": "feishu",
-        "label": "飞书机器人 · 全端同步 (安卓/鸿蒙/iOS)",
-        "os": "飞书全平台客户端",
-        "secret_label": "飞书机器人 Webhook / Key",
-        "placeholder": "粘贴 https://open.feishu.cn/open-apis/bot/v2/hook/...",
-        "guide": "在飞书个人/投研群添加「自定义机器人」，复制完整官方 HTTPS Webhook 地址即可全端同步接收。",
-        "mode_label": "群卡片格式",
-        "modes": [
-            ["markdown", "结构化全文推送 (推荐)"],
-            ["compact", "精简纯文本"],
-        ],
-    },
-    {
-        "id": "wecom",
-        "label": "企业微信机器人 · 可联动个人微信",
-        "os": "企业微信 / 个人微信插件",
-        "secret_label": "企微机器人 Webhook / Key",
-        "placeholder": "粘贴 https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...",
-        "guide": "在企业微信群添加群机器人复制 Webhook；启用企微「微信插件」后可在个人微信直接收到提醒。",
-        "mode_label": "消息排版格式",
-        "modes": [
-            ["markdown", "Markdown 高亮战报 (推荐)"],
-            ["compact", "精简纯文本"],
-        ],
-    },
-    {
-        "id": "dingtalk",
-        "label": "钉钉机器人 · 全端同步 (安卓/鸿蒙/iOS)",
-        "os": "钉钉全平台客户端",
-        "secret_label": "钉钉机器人 Webhook / Token",
-        "placeholder": "粘贴 https://oapi.dingtalk.com/robot/send?access_token=...",
-        "guide": "在钉钉群添加自定义机器人（安全关键词建议设「Prism」或「风向」），复制官方 Webhook 地址粘贴即可。",
-        "mode_label": "消息排版格式",
-        "modes": [
-            ["markdown", "Markdown 战报卡片 (推荐)"],
-            ["compact", "精简摘要"],
-        ],
-    },
-    {
-        "id": "telegram",
-        "label": "Telegram Bot · 全端秒推 (安卓/iOS/桌面)",
-        "os": "Telegram 全平台客户端",
-        "secret_label": "BotToken@ChatID",
-        "placeholder": "格式：123456789:AAH...@987654321",
-        "guide": "向 @BotFather 获取 Bot Token 后拼接 @ 你的个人或频道 ChatID（例如 123456:AAH...@-100123456789）。",
-        "mode_label": "消息排版格式",
-        "modes": [
-            ["markdown", "完整剧本详情 (推荐)"],
-            ["compact", "精简快讯"],
-        ],
-    },
-)
-
-_SUPPORTED_PROVIDERS = {str(p["id"]) for p in PUSH_PROVIDER_CATALOG}
-_BARK_LEVELS = {"timeSensitive", "critical", "active"}
-_DELIVERY_MODES = {
-    "timeSensitive",
-    "critical",
-    "active",
-    "urgent",
-    "high",
-    "default",
-    "markdown",
-    "compact",
-}
-_MIN_TIERS = {"T0", "T1"}
 _GEMINI_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.6-flash",
@@ -556,7 +421,7 @@ _tape_cache: dict[str, object] = {"ts": 0.0, "items": []}
 
 
 def init_event_radar_db() -> None:
-    """Create Event Radar, Push, Gemini AI config, Daily Quota & Briefing tables idempotently."""
+    """Create Event Radar, Gemini AI configuration, quota and briefing tables."""
     with get_db() as db:
         db.executescript(
             """
@@ -582,27 +447,6 @@ def init_event_radar_db() -> None:
                 ON radar_events(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_radar_events_cluster
                 ON radar_events(cluster_key, created_at DESC);
-
-            CREATE TABLE IF NOT EXISTS user_radar_channels (
-                username TEXT PRIMARY KEY,
-                provider TEXT NOT NULL DEFAULT 'bark',
-                endpoint_secret TEXT NOT NULL DEFAULT '',
-                enabled INTEGER NOT NULL DEFAULT 0,
-                min_tier TEXT NOT NULL DEFAULT 'T0',
-                bark_level TEXT NOT NULL DEFAULT 'timeSensitive',
-                notify_watchlist INTEGER NOT NULL DEFAULT 1,
-                updated_at REAL NOT NULL,
-                last_sent_at REAL,
-                last_status TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS radar_deliveries (
-                event_id TEXT NOT NULL,
-                username TEXT NOT NULL,
-                status TEXT NOT NULL,
-                sent_at REAL NOT NULL,
-                PRIMARY KEY (event_id, username)
-            );
 
             CREATE TABLE IF NOT EXISTS user_radar_ai_config (
                 username TEXT PRIMARY KEY,
@@ -657,31 +501,6 @@ def init_event_radar_db() -> None:
                 input_usd_per_1m REAL NOT NULL DEFAULT 0.30,
                 output_usd_per_1m REAL NOT NULL DEFAULT 2.50,
                 updated_at REAL NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS radar_push_endpoints (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                owner TEXT NOT NULL DEFAULT '__system__',
-                label TEXT NOT NULL DEFAULT '',
-                provider TEXT NOT NULL,
-                endpoint_secret TEXT NOT NULL,
-                enabled INTEGER NOT NULL DEFAULT 1,
-                min_tier TEXT NOT NULL DEFAULT 'T0',
-                bark_level TEXT NOT NULL DEFAULT 'timeSensitive',
-                notify_watchlist INTEGER NOT NULL DEFAULT 1,
-                updated_at REAL NOT NULL,
-                last_sent_at REAL,
-                last_status TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_radar_push_endpoints_owner
-                ON radar_push_endpoints(owner, id);
-
-            CREATE TABLE IF NOT EXISTS radar_endpoint_deliveries (
-                event_id TEXT NOT NULL,
-                endpoint_key TEXT NOT NULL,
-                status TEXT NOT NULL,
-                sent_at REAL NOT NULL,
-                PRIMARY KEY (event_id, endpoint_key)
             );
             """
         )
@@ -1635,28 +1454,76 @@ def build_playbook(
 # ── Multi-Region Public Feed Fetchers (CN + Global Primary RSS/Atom) ──
 
 
+def reset_overseas_feed_cache_for_tests() -> None:
+    with _overseas_feed_lock:
+        _overseas_feed_cache.clear()
+
+
 def _fetch_bytes_public(
     url: str, *, timeout: float = 5.5, headers: dict[str, str] | None = None
 ) -> bytes | None:
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return None
+    native_client = (
+        public_network.sync_client is _DEFAULT_SYNC_CLIENT and httpx.Client is _DEFAULT_HTTPX_CLIENT
+    )
+    use_overseas_cache = host in _OVERSEAS_CACHE_HOSTS and (_OVERSEAS_CACHE_FORCE or native_client)
+    if use_overseas_cache:
+        with _overseas_feed_lock:
+            cached = _overseas_feed_cache.get(url)
+            if cached and time.monotonic() - cached[0] < _OVERSEAS_FRESH_TTL:
+                return cached[1]
+
     req_headers = {"User-Agent": "Mozilla/5.0 (compatible; PrismResearch/1.0)"}
     if headers:
         req_headers.update(headers)
-    try:
-        with (
-            public_network.sync_client(timeout=timeout) as client,
-            client.stream("GET", url, headers=req_headers) as resp,
-        ):
-            if resp.status_code != 200:
-                return None
-            parts, total = [], 0
-            for chunk in resp.iter_bytes():
-                total += len(chunk)
+    attempts = 2 if host in _OVERSEAS_CACHE_HOSTS and timeout >= 6.0 else 1
+    started = time.monotonic()
+    for attempt in range(attempts):
+        attempt_timeout = timeout
+        attempt_headers = req_headers
+        client_options = {}
+        if attempt == 1:
+            attempt_timeout = max(2.0, timeout - (time.monotonic() - started))
+            attempt_headers = {**req_headers, "Connection": "close"}
+            if native_client:
+                # An explicit limit bypasses the shared transport's idle sockets.
+                client_options["limits"] = httpx.Limits(max_connections=1, max_keepalive_connections=0)
+        elif attempts == 2:
+            attempt_timeout = round(timeout * 0.53, 2)
+        try:
+            with (
+                public_network.sync_client(timeout=attempt_timeout, **client_options) as client,
+                client.stream("GET", url, headers=attempt_headers) as resp,
+            ):
+                if resp.status_code != 200:
+                    if resp.status_code == 429 or resp.status_code >= 500:
+                        continue
+                    break
+                parts, total = [], 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_INDEX_BYTES:
+                        break
+                    parts.append(chunk)
                 if total > _MAX_INDEX_BYTES:
-                    return None
-                parts.append(chunk)
-            return b"".join(parts)
-    except Exception:
-        return None
+                    break
+                payload = b"".join(parts)
+        except Exception:
+            continue
+        if use_overseas_cache:
+            with _overseas_feed_lock:
+                _overseas_feed_cache[url] = (time.monotonic(), payload)
+        return payload
+
+    if use_overseas_cache:
+        with _overseas_feed_lock:
+            cached = _overseas_feed_cache.get(url)
+            if cached and time.monotonic() - cached[0] < _OVERSEAS_STALE_GRACE_TTL:
+                return cached[1]
+    return None
 
 
 def _fetch_json_public(url: str, *, timeout: float = 5.5) -> dict | None:
@@ -2989,652 +2856,8 @@ def _maybe_run_scheduled_briefing(now: datetime | None = None) -> None:
 
 
 def dispatch_briefing_to_channels(brief: dict[str, object]) -> int:
-    """Push scheduled morning/midday briefing digest across all enabled multi-platform endpoints."""
-    init_event_radar_db()
-    _sync_legacy_system_channel_if_needed()
-    with get_db() as db:
-        eps = db.execute(
-            "SELECT id, provider, endpoint_secret, bark_level "
-            "FROM radar_push_endpoints WHERE enabled=1 AND endpoint_secret != ''"
-        ).fetchall()
-    sent = 0
-    for ep in eps:
-        ok, _ = _deliver_radar_push(
-            f"ep:{ep['id']}",
-            ep["provider"],
-            ep["endpoint_secret"],
-            title=f"[全球简报] Prism · {brief['title']}",
-            subtitle=str(brief.get("engine") or "Prism 全球风向雷达"),
-            body=f"{brief.get('overview', '')}\n纪律：{brief.get('action_plan', '')}",
-            bark_level=ep["bark_level"],
-        )
-        if ok:
-            sent += 1
-    return sent
-
-
-# ── Strict SSRF-proof Cross-Platform Push Validation & Multi-Channel Delivery ──
-
-
-def list_push_providers() -> list[dict[str, object]]:
-    return [dict(item) for item in PUSH_PROVIDER_CATALOG]
-
-
-def _default_mode_for_provider(provider: str) -> str:
-    if provider == "bark":
-        return "timeSensitive"
-    if provider == "ntfy":
-        return "high"
-    return "markdown"
-
-
-def normalize_push_secret(provider: str, raw_value: str) -> str:
-    """Validate and extract canonical token/topic/key for strictly allowlisted official HTTPS push gateways."""
-    if provider not in _SUPPORTED_PROVIDERS:
-        raise ValueError("unsupported_push_provider")
-    val = str(raw_value or "").strip()
-    if not val:
-        raise ValueError("empty_push_secret")
-
-    if provider == "wechat_mp":
-        if not WECHAT_MP_OPENID_RE.fullmatch(val):
-            raise ValueError("invalid_wechat_mp_openid")
-        return val
-
-    if provider == "ntfy":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if parsed.scheme != "https" or parsed.hostname != "ntfy.sh" or parsed.port is not None:
-                raise ValueError("unsupported_push_endpoint")
-            segs = [s for s in parsed.path.split("/") if s]
-            if len(segs) != 1 or not _NTFY_TOPIC_RE.fullmatch(segs[0]):
-                raise ValueError("invalid_ntfy_topic")
-            return segs[0]
-        if not _NTFY_TOPIC_RE.fullmatch(val):
-            raise ValueError("invalid_ntfy_topic")
-        return val
-
-    if provider == "pushplus":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if parsed.scheme != "https" or parsed.hostname != "www.pushplus.plus" or parsed.port is not None:
-                raise ValueError("unsupported_push_endpoint")
-            tok = (parse_qs(parsed.query).get("token") or [""])[0]
-            if not _PUSHPLUS_TOKEN_RE.fullmatch(tok):
-                raise ValueError("invalid_pushplus_token")
-            return tok
-        if not _PUSHPLUS_TOKEN_RE.fullmatch(val):
-            raise ValueError("invalid_pushplus_token")
-        return val
-
-    if provider == "serverchan":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if parsed.scheme != "https" or parsed.hostname != "sctapi.ftqq.com" or parsed.port is not None:
-                raise ValueError("unsupported_push_endpoint")
-            key_seg = parsed.path.strip("/").removesuffix(".send")
-            if not _SERVERCHAN_KEY_RE.fullmatch(key_seg):
-                raise ValueError("invalid_serverchan_key")
-            return key_seg
-        val_clean = val.removesuffix(".send")
-        if not _SERVERCHAN_KEY_RE.fullmatch(val_clean):
-            raise ValueError("invalid_serverchan_key")
-        return val_clean
-
-    if provider == "bark":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if parsed.scheme != "https" or parsed.hostname != "api.day.app" or parsed.port is not None:
-                raise ValueError("unsupported_push_endpoint")
-            segs = [s for s in parsed.path.split("/") if s]
-            if not segs or not _BARK_KEY_RE.fullmatch(segs[0]):
-                raise ValueError("invalid_bark_device_key")
-            return segs[0]
-        if not _BARK_KEY_RE.fullmatch(val):
-            raise ValueError("invalid_bark_device_key")
-        return val
-
-    if provider == "wecom":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if (
-                parsed.scheme != "https"
-                or parsed.hostname != "qyapi.weixin.qq.com"
-                or parsed.port is not None
-                or parsed.path != "/cgi-bin/webhook/send"
-            ):
-                raise ValueError("unsupported_push_endpoint")
-            key = (parse_qs(parsed.query).get("key") or [""])[0]
-            if not _TOKEN_RE.fullmatch(key):
-                raise ValueError("invalid_wecom_key")
-            return key
-        if not _TOKEN_RE.fullmatch(val):
-            raise ValueError("invalid_wecom_key")
-        return val
-
-    if provider == "feishu":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if (
-                parsed.scheme != "https"
-                or parsed.hostname != "open.feishu.cn"
-                or parsed.port is not None
-                or not parsed.path.startswith("/open-apis/bot/v2/hook/")
-            ):
-                raise ValueError("unsupported_push_endpoint")
-            token = parsed.path.removeprefix("/open-apis/bot/v2/hook/").strip("/")
-            if not _TOKEN_RE.fullmatch(token):
-                raise ValueError("invalid_feishu_hook")
-            return token
-        if not _TOKEN_RE.fullmatch(val):
-            raise ValueError("invalid_feishu_hook")
-        return val
-
-    if provider == "dingtalk":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if (
-                parsed.scheme != "https"
-                or parsed.hostname != "oapi.dingtalk.com"
-                or parsed.port is not None
-                or parsed.path != "/robot/send"
-            ):
-                raise ValueError("unsupported_push_endpoint")
-            token = (parse_qs(parsed.query).get("access_token") or [""])[0]
-            if not _TOKEN_RE.fullmatch(token):
-                raise ValueError("invalid_dingtalk_token")
-            return token
-        if not _TOKEN_RE.fullmatch(val):
-            raise ValueError("invalid_dingtalk_token")
-        return val
-
-    if provider == "telegram":
-        if "://" in val:
-            parsed = urlsplit(val)
-            if (
-                parsed.scheme != "https"
-                or parsed.hostname != "api.telegram.org"
-                or parsed.port is not None
-                or not parsed.path.startswith("/bot")
-            ):
-                raise ValueError("unsupported_push_endpoint")
-            bot_part = parsed.path.removeprefix("/bot").split("/")[0]
-            chat_id = (parse_qs(parsed.query).get("chat_id") or [""])[0]
-            combined = f"{bot_part}@{chat_id}"
-            if not _TELEGRAM_SECRET_RE.fullmatch(combined):
-                raise ValueError("invalid_telegram_secret")
-            return combined
-        normalized_tg = val.replace("|", "@")
-        if not _TELEGRAM_SECRET_RE.fullmatch(normalized_tg):
-            raise ValueError("invalid_telegram_secret")
-        return normalized_tg
-
-    raise ValueError("unsupported_push_provider")
-
-
-def _sync_legacy_system_channel_if_needed(
-    owner: str = SYSTEM_OWNER, *, db: sqlite3.Connection | None = None
-) -> None:
-    """Ensure legacy single-channel config in user_radar_channels appears in radar_push_endpoints."""
-    with get_db() if db is None else contextlib.nullcontext(db) as db:
-        count = db.execute("SELECT COUNT(*) FROM radar_push_endpoints WHERE owner=?", [owner]).fetchone()[0]
-        if count > 0:
-            return
-        legacy = db.execute(
-            "SELECT provider, endpoint_secret, enabled, min_tier, bark_level, notify_watchlist, "
-            "updated_at, last_sent_at, last_status FROM user_radar_channels WHERE username=?",
-            [owner],
-        ).fetchone()
-        if legacy and legacy["endpoint_secret"]:
-            db.execute(
-                """INSERT INTO radar_push_endpoints
-                   (owner, label, provider, endpoint_secret, enabled, min_tier, bark_level,
-                    notify_watchlist, updated_at, last_sent_at, last_status)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-                [
-                    owner,
-                    "默认主设备",
-                    legacy["provider"],
-                    legacy["endpoint_secret"],
-                    int(legacy["enabled"]),
-                    legacy["min_tier"],
-                    legacy["bark_level"],
-                    int(legacy["notify_watchlist"]),
-                    legacy["updated_at"] or time.time(),
-                    legacy["last_sent_at"],
-                    legacy["last_status"] or "",
-                ],
-            )
-
-
-def _serialize_push_endpoint(row) -> dict[str, object]:
-    meta = next((p for p in PUSH_PROVIDER_CATALOG if p["id"] == row["provider"]), None)
-    return {
-        "id": int(row["id"]),
-        "label": row["label"] or (str(meta["label"]).split(" ")[0] if meta else row["provider"]),
-        "provider": row["provider"],
-        "provider_label": str(meta["label"]) if meta else row["provider"],
-        "os": str(meta["os"]) if meta else "",
-        "masked_secret": _mask_secret(row["endpoint_secret"]),
-        "enabled": bool(row["enabled"]),
-        "min_tier": row["min_tier"],
-        "bark_level": row["bark_level"],
-        "notify_watchlist": bool(row["notify_watchlist"]),
-        "last_sent_at": row["last_sent_at"],
-        "last_status": row["last_status"] or "",
-    }
-
-
-def list_ops_push_channels(
-    owner: str = SYSTEM_OWNER, *, db: sqlite3.Connection | None = None
-) -> list[dict[str, object]]:
-    if db is None:
-        init_event_radar_db()
-    _sync_legacy_system_channel_if_needed(owner, db=db)
-    with get_db() if db is None else contextlib.nullcontext(db) as db:
-        rows = db.execute(
-            "SELECT * FROM radar_push_endpoints WHERE owner=? ORDER BY id ASC",
-            [owner],
-        ).fetchall()
-    return [_serialize_push_endpoint(r) for r in rows]
-
-
-def add_ops_push_channel(
-    owner: str = SYSTEM_OWNER,
-    *,
-    label: str = "",
-    provider: str,
-    secret: str,
-    enabled: bool = True,
-    min_tier: str = "T0",
-    bark_level: str | None = None,
-    notify_watchlist: bool = True,
-    db: sqlite3.Connection | None = None,
-) -> dict[str, object]:
-    if db is None:
-        init_event_radar_db()
-    if provider not in _SUPPORTED_PROVIDERS:
-        raise ValueError("unsupported_push_provider")
-    if min_tier not in _MIN_TIERS:
-        raise ValueError("invalid_min_tier")
-    mode = bark_level if bark_level in _DELIVERY_MODES else _default_mode_for_provider(provider)
-    canonical = normalize_push_secret(provider, secret)
-    clean_label = str(label or "").strip()[:40]
-    if not clean_label:
-        meta = next((p for p in PUSH_PROVIDER_CATALOG if p["id"] == provider), None)
-        clean_label = str(meta["label"]).split(" ")[0] if meta else provider
-
-    now = time.time()
-    with get_db() if db is None else contextlib.nullcontext(db) as db:
-        cnt = db.execute("SELECT COUNT(*) FROM radar_push_endpoints WHERE owner=?", [owner]).fetchone()[0]
-        if int(cnt) >= 16:
-            raise ValueError("push_channel_limit_exceeded")
-        cur = db.execute(
-            """INSERT INTO radar_push_endpoints
-               (owner, label, provider, endpoint_secret, enabled, min_tier, bark_level,
-                notify_watchlist, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?)""",
-            [
-                owner,
-                clean_label,
-                provider,
-                canonical,
-                int(bool(enabled)),
-                min_tier,
-                mode,
-                int(bool(notify_watchlist)),
-                now,
-            ],
-        )
-        new_id = int(cur.lastrowid)
-        row = db.execute("SELECT * FROM radar_push_endpoints WHERE id=?", [new_id]).fetchone()
-    return _serialize_push_endpoint(row)
-
-
-def update_ops_push_channel(
-    channel_id: int,
-    owner: str = SYSTEM_OWNER,
-    *,
-    label: str | None = None,
-    provider: str | None = None,
-    secret: str | None = None,
-    enabled: bool | None = None,
-    min_tier: str | None = None,
-    bark_level: str | None = None,
-    notify_watchlist: bool | None = None,
-) -> dict[str, object]:
-    init_event_radar_db()
-    with get_db() as db:
-        existing = db.execute(
-            "SELECT * FROM radar_push_endpoints WHERE id=? AND owner=?",
-            [int(channel_id), owner],
-        ).fetchone()
-        if not existing:
-            raise ValueError("push_channel_not_found")
-        prov = provider if provider is not None else str(existing["provider"])
-        if prov not in _SUPPORTED_PROVIDERS:
-            raise ValueError("unsupported_push_provider")
-        tier = min_tier if min_tier is not None else str(existing["min_tier"])
-        if tier not in _MIN_TIERS:
-            raise ValueError("invalid_min_tier")
-        mode = bark_level if bark_level is not None else str(existing["bark_level"])
-        if mode not in _DELIVERY_MODES:
-            mode = _default_mode_for_provider(prov)
-        if secret is not None and secret.strip():
-            canonical = normalize_push_secret(prov, secret)
-        elif prov == existing["provider"]:
-            canonical = str(existing["endpoint_secret"])
-        else:
-            raise ValueError("empty_push_secret")
-        clean_label = (
-            str(label).strip()[:40] if (label is not None and str(label).strip()) else str(existing["label"])
-        )
-        en = int(bool(existing["enabled"] if enabled is None else enabled))
-        nw = int(bool(existing["notify_watchlist"] if notify_watchlist is None else notify_watchlist))
-        db.execute(
-            """UPDATE radar_push_endpoints
-               SET label=?, provider=?, endpoint_secret=?, enabled=?, min_tier=?,
-                   bark_level=?, notify_watchlist=?, updated_at=?
-               WHERE id=? AND owner=?""",
-            [clean_label, prov, canonical, en, tier, mode, nw, time.time(), int(channel_id), owner],
-        )
-        updated = db.execute("SELECT * FROM radar_push_endpoints WHERE id=?", [int(channel_id)]).fetchone()
-    return _serialize_push_endpoint(updated)
-
-
-def delete_ops_push_channel(channel_id: int, owner: str = SYSTEM_OWNER) -> bool:
-    init_event_radar_db()
-    with get_db() as db:
-        cur = db.execute(
-            "DELETE FROM radar_push_endpoints WHERE id=? AND owner=?",
-            [int(channel_id), owner],
-        )
-    return cur.rowcount > 0
-
-
-def get_user_push_config(username: str, *, db: sqlite3.Connection | None = None) -> dict[str, object]:
-    if db is None:
-        init_event_radar_db()
-    if username == SYSTEM_OWNER:
-        channels = list_ops_push_channels(SYSTEM_OWNER, db=db)
-        if channels:
-            active = next((c for c in channels if c["enabled"]), channels[0])
-            return {
-                "provider": active["provider"],
-                "has_secret": True,
-                "masked_secret": active["masked_secret"],
-                "enabled": any(bool(c["enabled"]) for c in channels),
-                "min_tier": active["min_tier"],
-                "bark_level": active["bark_level"],
-                "notify_watchlist": active["notify_watchlist"],
-                "last_sent_at": active["last_sent_at"],
-                "last_status": active["last_status"],
-                "channel_count": len(channels),
-                "enabled_count": sum(1 for c in channels if c["enabled"]),
-            }
-    with get_db() if db is None else contextlib.nullcontext(db) as db:
-        row = db.execute(
-            "SELECT provider, endpoint_secret, enabled, min_tier, bark_level, notify_watchlist, "
-            "updated_at, last_sent_at, last_status FROM user_radar_channels WHERE username=?",
-            [username],
-        ).fetchone()
-    if not row:
-        return {
-            "provider": "ntfy",
-            "has_secret": False,
-            "masked_secret": "",
-            "enabled": False,
-            "min_tier": "T0",
-            "bark_level": "high",
-            "notify_watchlist": True,
-            "last_sent_at": None,
-            "last_status": "",
-            "channel_count": 0,
-            "enabled_count": 0,
-        }
-    return {
-        "provider": row["provider"],
-        "has_secret": bool(row["endpoint_secret"]),
-        "masked_secret": _mask_secret(row["endpoint_secret"]),
-        "enabled": bool(row["enabled"]),
-        "min_tier": row["min_tier"],
-        "bark_level": row["bark_level"],
-        "notify_watchlist": bool(row["notify_watchlist"]),
-        "last_sent_at": row["last_sent_at"],
-        "last_status": row["last_status"] or "",
-        "channel_count": 1 if row["endpoint_secret"] else 0,
-        "enabled_count": 1 if (row["endpoint_secret"] and row["enabled"]) else 0,
-    }
-
-
-def save_user_push_config(
-    username: str,
-    *,
-    provider: str,
-    secret: str | None,
-    enabled: bool,
-    min_tier: str = "T0",
-    bark_level: str = "timeSensitive",
-    notify_watchlist: bool = True,
-    db: sqlite3.Connection | None = None,
-) -> dict[str, object]:
-    if db is None:
-        init_event_radar_db()
-    if provider not in _SUPPORTED_PROVIDERS:
-        raise ValueError("unsupported_push_provider")
-    if min_tier not in _MIN_TIERS:
-        raise ValueError("invalid_min_tier")
-    if bark_level not in _DELIVERY_MODES:
-        raise ValueError("invalid_bark_level")
-
-    now = time.time()
-    with get_db() if db is None else contextlib.nullcontext(db) as conn:
-        existing = conn.execute(
-            "SELECT endpoint_secret, provider FROM user_radar_channels WHERE username=?", [username]
-        ).fetchone()
-        if secret is not None and secret.strip():
-            canonical = normalize_push_secret(provider, secret)
-        elif existing and existing["endpoint_secret"] and existing["provider"] == provider:
-            canonical = existing["endpoint_secret"]
-        elif enabled:
-            raise ValueError("empty_push_secret")
-        else:
-            canonical = ""
-
-        conn.execute(
-            """INSERT INTO user_radar_channels
-               (username, provider, endpoint_secret, enabled, min_tier, bark_level, notify_watchlist, updated_at)
-               VALUES (?,?,?,?,?,?,?,?)
-               ON CONFLICT(username) DO UPDATE SET
-                 provider=excluded.provider,
-                 endpoint_secret=excluded.endpoint_secret,
-                 enabled=excluded.enabled,
-                 min_tier=excluded.min_tier,
-                 bark_level=excluded.bark_level,
-                 notify_watchlist=excluded.notify_watchlist,
-                 updated_at=excluded.updated_at""",
-            [
-                username,
-                provider,
-                canonical,
-                int(bool(enabled)),
-                min_tier,
-                bark_level,
-                int(bool(notify_watchlist)),
-                now,
-            ],
-        )
-        if username == SYSTEM_OWNER and canonical:
-            first_ep = conn.execute(
-                "SELECT id FROM radar_push_endpoints WHERE owner=? ORDER BY id ASC LIMIT 1",
-                [SYSTEM_OWNER],
-            ).fetchone()
-            meta = next((p for p in PUSH_PROVIDER_CATALOG if p["id"] == provider), None)
-            lbl = str(meta["label"]).split(" ")[0] if meta else provider
-            if first_ep:
-                conn.execute(
-                    """UPDATE radar_push_endpoints
-                       SET label=?, provider=?, endpoint_secret=?, enabled=?, min_tier=?,
-                           bark_level=?, notify_watchlist=?, updated_at=?
-                       WHERE id=?""",
-                    [
-                        lbl,
-                        provider,
-                        canonical,
-                        int(bool(enabled)),
-                        min_tier,
-                        bark_level,
-                        int(bool(notify_watchlist)),
-                        now,
-                        first_ep["id"],
-                    ],
-                )
-            else:
-                conn.execute(
-                    """INSERT INTO radar_push_endpoints
-                       (owner, label, provider, endpoint_secret, enabled, min_tier, bark_level,
-                        notify_watchlist, updated_at)
-                       VALUES (?,?,?,?,?,?,?,?,?)""",
-                    [
-                        SYSTEM_OWNER,
-                        lbl,
-                        provider,
-                        canonical,
-                        int(bool(enabled)),
-                        min_tier,
-                        bark_level,
-                        int(bool(notify_watchlist)),
-                        now,
-                    ],
-                )
-    return get_user_push_config(username, db=db)
-
-
-def send_push_notification(
-    provider: str,
-    secret: str,
-    *,
-    title: str,
-    subtitle: str,
-    body: str,
-    bark_level: str = "timeSensitive",
-    click_url: str | None = None,
-) -> tuple[bool, str]:
-    """Deliver one bounded HTTPS push notification to an allowlisted official cross-platform gateway."""
-    canonical = normalize_push_secret(provider, secret)
-    compact = bark_level == "compact"
-    if provider == "wechat_mp":
-        from .wechat_mp import send_template_alert
-
-        return send_template_alert(
-            canonical, title=title, subtitle=subtitle, body=body[:80] if compact else body
-        )
-
-    rendered_body = body[:240] if compact else body[:900]
-    if provider == "ntfy":
-        endpoint = "https://ntfy.sh"
-        prio = 5 if bark_level in {"urgent", "critical"} else (3 if bark_level == "default" else 4)
-        payload: dict[str, object] = {
-            "topic": canonical,
-            "title": f"{title} · {subtitle}"[:140],
-            "message": rendered_body,
-            "priority": prio,
-            "tags": ["rotating_light" if prio >= 5 else "chart_with_upwards_trend"],
-        }
-        if click_url and click_url.startswith("https://"):
-            payload["click"] = click_url
-    elif provider == "pushplus":
-        endpoint = "https://www.pushplus.plus/send"
-        payload = {
-            "token": canonical,
-            "title": title[:96],
-            "content": (
-                f"{subtitle}\n{rendered_body}"
-                if compact
-                else f"**{subtitle}**\n\n{rendered_body.replace(chr(10), chr(10) + chr(10))}"
-            ),
-            "template": "txt" if compact else "markdown",
-        }
-    elif provider == "serverchan":
-        endpoint = f"https://sctapi.ftqq.com/{canonical}.send"
-        payload = {
-            "title": title[:96],
-            "desp": f"> {subtitle}\n\n{rendered_body}",
-        }
-    elif provider == "bark":
-        endpoint = "https://api.day.app/push"
-        level = bark_level if bark_level in _BARK_LEVELS else "timeSensitive"
-        payload = {
-            "device_key": canonical,
-            "title": title[:120],
-            "subtitle": subtitle[:100],
-            "body": rendered_body[:600],
-            "group": "Prism 风向雷达",
-            "level": level,
-        }
-        if click_url and click_url.startswith("https://"):
-            payload["url"] = click_url
-    elif provider == "wecom":
-        endpoint = f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={canonical}"
-        payload = (
-            {"msgtype": "text", "text": {"content": f"{title}\n{subtitle}\n{rendered_body}"}}
-            if compact
-            else {
-                "msgtype": "markdown",
-                "markdown": {"content": f"**{title}**\n> {subtitle}\n\n{rendered_body}"},
-            }
-        )
-    elif provider == "feishu":
-        endpoint = f"https://open.feishu.cn/open-apis/bot/v2/hook/{canonical}"
-        payload = {
-            "msg_type": "text",
-            "content": {"text": f"{title}\n{subtitle}\n{rendered_body}"},
-        }
-    elif provider == "dingtalk":
-        endpoint = f"https://oapi.dingtalk.com/robot/send?access_token={canonical}"
-        safe_title = title if ("Prism" in title or "风向" in title) else f"[Prism风向] {title}"
-        payload = {
-            "msgtype": "markdown",
-            "markdown": {
-                "title": safe_title[:80],
-                "text": f"### {safe_title}\n> {subtitle}\n\n{rendered_body}",
-            },
-        }
-    elif provider == "telegram":
-        m = _TELEGRAM_SECRET_RE.fullmatch(canonical)
-        if not m:
-            raise ValueError("invalid_telegram_secret")
-        bot_token, chat_id = m.group(1), m.group(2)
-        endpoint = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": f"{title}\n{subtitle}\n\n{rendered_body}",
-            "disable_web_page_preview": True,
-        }
-    else:
-        raise ValueError("unsupported_push_provider")
-
-    try:
-        with public_network.sync_client(timeout=7.0) as client:
-            resp = client.post(endpoint, json=payload, headers={"Content-Type": "application/json"})
-            if not (200 <= resp.status_code < 300):
-                return False, f"http_{resp.status_code}"
-            with contextlib.suppress(Exception):
-                j = resp.json()
-                if isinstance(j, dict):
-                    if provider in {"bark", "pushplus"} and "code" in j and int(j["code"]) != 200:
-                        return False, f"api_code_{j['code']}"
-                    if provider == "serverchan" and "code" in j and int(j["code"]) not in {0, 200}:
-                        return False, f"api_code_{j['code']}"
-                    if provider in {"wecom", "dingtalk"} and "errcode" in j and int(j["errcode"]) != 0:
-                        return False, f"errcode_{j['errcode']}"
-                    if provider == "feishu" and "code" in j and int(j["code"]) != 0:
-                        return False, f"feishu_code_{j['code']}"
-                    if provider == "telegram" and "ok" in j and not bool(j["ok"]):
-                        return False, f"tg_err_{j.get('error_code', 'unknown')}"
-            return True, f"ok ({resp.status_code})"
-    except Exception as exc:
-        return False, type(exc).__name__
+    """Deliver the global briefing to devices subscribed to briefings."""
+    return web_push.dispatch_global_briefing(brief)
 
 
 def format_event_push_copy(event: dict[str, object]) -> tuple[str, str, str]:
@@ -3662,160 +2885,9 @@ def format_event_push_copy(event: dict[str, object]) -> tuple[str, str, str]:
     return title, subtitle, "\n".join(lines)
 
 
-_PUSH_ERROR_STATUS = re.compile(
-    r"(?:http_|api_code_|errcode_|feishu_code_|tg_err_|wechat_mp_err_|wechat_token_err_)-?[0-9]{1,10}"
-    r"|tg_err_unknown|wechat_mp_not_configured"
-)
-_PUSH_TRANSPORT_ERRORS = {
-    "ConnectError",
-    "ConnectTimeout",
-    "PoolTimeout",
-    "ReadError",
-    "ReadTimeout",
-    "RemoteProtocolError",
-    "TimeoutError",
-    "ValueError",
-    "WriteError",
-    "WriteTimeout",
-}
-
-
-def _deliver_radar_push(
-    key: str, provider: str, secret: str, *, title: str, subtitle: str, body: str, bark_level: str
-) -> tuple[bool, str]:
-    try:
-        ok, status_text = send_push_notification(
-            provider, secret, title=title, subtitle=subtitle, body=body, bark_level=bark_level
-        )
-    except Exception as exc:
-        # Invalid saved settings must not prevent unrelated channels from sending.
-        ok, status_text = False, type(exc).__name__
-    key = f"radar_push:{key}:{provider}"
-    if ok:
-        background_monitor.record_streak_success(key)
-    else:
-        safe_provider = provider if provider in _SUPPORTED_PROVIDERS else "unknown"
-        safe_status = (
-            status_text
-            if _PUSH_ERROR_STATUS.fullmatch(status_text) or status_text in _PUSH_TRANSPORT_ERRORS
-            else "delivery_error"
-        )
-        background_monitor.record_streak_failure(
-            key,
-            threshold=3,
-            kind="server_push_delivery_failed",
-            component=f"push.{safe_provider}",
-            page="/api/radar/feed",
-            message=f"Push delivery failed on provider '{safe_provider}': {safe_status}",
-            context={"route": "/api/radar/feed"},
-        )
-    return ok, status_text
-
-
 def dispatch_alerts_for_events(events: list[dict[str, object]]) -> int:
-    """Send notifications across all enabled multi-platform Ops endpoints for newly ingested T0/T1 events."""
-    if not events:
-        return 0
-    init_event_radar_db()
-    _sync_legacy_system_channel_if_needed()
-    sent_count = 0
-    with get_db() as db:
-        endpoints = db.execute(
-            "SELECT id, owner, provider, endpoint_secret, min_tier, bark_level, notify_watchlist "
-            "FROM radar_push_endpoints WHERE enabled=1 AND endpoint_secret != ''"
-        ).fetchall()
-        legacy_channels = db.execute(
-            "SELECT username, provider, endpoint_secret, min_tier, bark_level, notify_watchlist "
-            "FROM user_radar_channels WHERE enabled=1 AND endpoint_secret != '' AND username != ?",
-            [SYSTEM_OWNER],
-        ).fetchall()
-        if not endpoints and not legacy_channels:
-            return 0
-        all_watch_rows = db.execute("SELECT DISTINCT ticker FROM user_watchlist").fetchall()
-        global_watch = {str(r["ticker"]) for r in all_watch_rows}
-        watchlists: dict[str, set[str]] = {SYSTEM_OWNER: global_watch}
-        for ch in legacy_channels:
-            u = ch["username"]
-            rows = db.execute("SELECT ticker FROM user_watchlist WHERE username=?", [u]).fetchall()
-            watchlists[u] = {str(r["ticker"]) for r in rows}
-
-    for event in events:
-        tier = str(event.get("tier") or "T2")
-        if tier not in {"T0", "T1"}:
-            continue
-        ev_tickers = set(event.get("tickers") or [])
-        title, subtitle, body = format_event_push_copy(event)
-
-        for ep in endpoints:
-            owner = ep["owner"]
-            wset = global_watch if owner == SYSTEM_OWNER else watchlists.get(owner, global_watch)
-            wants_tier = tier == "T0" or ep["min_tier"] == "T1"
-            hits_watch = bool(ep["notify_watchlist"]) and bool(ev_tickers & wset)
-            if not (wants_tier or hits_watch):
-                continue
-            ep_key = f"ep:{ep['id']}"
-            with get_db() as db:
-                if db.execute(
-                    "SELECT 1 FROM radar_endpoint_deliveries WHERE event_id=? AND endpoint_key=?",
-                    [event["id"], ep_key],
-                ).fetchone():
-                    continue
-            ok, status_text = _deliver_radar_push(
-                ep_key,
-                ep["provider"],
-                ep["endpoint_secret"],
-                title=title,
-                subtitle=subtitle,
-                body=body,
-                bark_level=ep["bark_level"],
-            )
-            now_ts = time.time()
-            with get_db() as db:
-                db.execute(
-                    "INSERT OR IGNORE INTO radar_endpoint_deliveries(event_id, endpoint_key, status, sent_at) "
-                    "VALUES(?,?,?,?)",
-                    [event["id"], ep_key, status_text, now_ts],
-                )
-                db.execute(
-                    "UPDATE radar_push_endpoints SET last_sent_at=?, last_status=? WHERE id=?",
-                    [now_ts, status_text, ep["id"]],
-                )
-            if ok:
-                sent_count += 1
-
-        for ch in legacy_channels:
-            u = ch["username"]
-            wants_tier = tier == "T0" or ch["min_tier"] == "T1"
-            hits_watch = bool(ch["notify_watchlist"]) and bool(ev_tickers & watchlists.get(u, set()))
-            if not (wants_tier or hits_watch):
-                continue
-            with get_db() as db:
-                if db.execute(
-                    "SELECT 1 FROM radar_deliveries WHERE event_id=? AND username=?", [event["id"], u]
-                ).fetchone():
-                    continue
-            ok, status_text = _deliver_radar_push(
-                f"legacy:{u}",
-                ch["provider"],
-                ch["endpoint_secret"],
-                title=title,
-                subtitle=subtitle,
-                body=body,
-                bark_level=ch["bark_level"],
-            )
-            now_ts = time.time()
-            with get_db() as db:
-                db.execute(
-                    "INSERT OR IGNORE INTO radar_deliveries(event_id, username, status, sent_at) VALUES(?,?,?,?)",
-                    [event["id"], u, status_text, now_ts],
-                )
-                db.execute(
-                    "UPDATE user_radar_channels SET last_sent_at=?, last_status=? WHERE username=?",
-                    [now_ts, status_text, u],
-                )
-            if ok:
-                sent_count += 1
-    return sent_count
+    """Deliver fresh radar events to matching Web Push subscriptions."""
+    return web_push.dispatch_radar_events(events)
 
 
 def _parse_wire_payload(payload, parser, **kwargs) -> list[dict[str, object]]:
@@ -3829,7 +2901,7 @@ def _parse_wire_payload(payload, parser, **kwargs) -> list[dict[str, object]]:
 
 
 def poll_once() -> dict[str, object]:
-    """Parallel multi-region poll (CN + Global primary wires + live tape), auto-Gemini funnel & Bark push."""
+    """Poll regional market sources and live tape, enrich events and send Web Push alerts."""
     raw_items: list[dict[str, object]] = []
     sources_ok: list[str] = []
     sources_failed: list[str] = []
@@ -3879,7 +2951,7 @@ def poll_once() -> dict[str, object]:
         )
         return "sec8k", b is not None, _parse_wire_payload(b, _parse_sec_8k_atom, limit=20)
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         futs = {
             pool.submit(fn): name
             for name, fn in (
@@ -3932,7 +3004,7 @@ def poll_once() -> dict[str, object]:
     # Scheduled 08:45 / 12:45 Global Battle Briefing
     _maybe_run_scheduled_briefing()
 
-    # Funnel Layer 3: Push enriched playbook to iOS Bark / allowlisted mobile webhooks
+    # Send enriched alerts to matching Web Push subscriptions.
     pushed = dispatch_alerts_for_events(fresh_alerts)
     win = detect_trading_window()
     poll_meta = {
@@ -4048,9 +3120,8 @@ def get_radar_ops_summary() -> dict[str, object]:
         "counts": {"total": int(total), "T0": int(t0), "T1": int(t1)},
         "briefing": get_latest_briefing(),
         "ai": get_user_ai_config(SYSTEM_OWNER),
-        "push": get_user_push_config(SYSTEM_OWNER),
-        "push_channels": list_ops_push_channels(SYSTEM_OWNER),
-        "push_providers": list_push_providers(),
+        "web_push": web_push.get_web_push_ops_summary(),
+        "push_channels": [],
     }
 
 

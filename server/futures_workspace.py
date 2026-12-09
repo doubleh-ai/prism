@@ -99,6 +99,7 @@ _locks = {symbol: asyncio.Lock() for symbol in UNIVERSE}
 _overview: dict[str, dict] = {}
 _overview_fundamentals: dict[str, dict] | None = None
 _overview_fund_signals: dict[str, dict] = {}
+_overview_index_spots: dict[str, dict] = {}
 _overview_basis_dates: dict[str, str] = {}
 _overview_inventory_symbols: set[str] = set()
 _overview_warehouses: dict[str, dict] = {}
@@ -432,19 +433,49 @@ def _pick_tile_signal(
     return (None, None)
 
 
-def _basis_preview(symbol, observed, today):
+def _basis_preview(symbol, observed, today, bars=None):
     basis = (observed or {}).get("basis") or {}
     if basis.get("status") != "collected":
         signals = _overview_fund_signals.get(symbol, {})
         rate = signals.get("basis_rate_pct")
-        if rate is None:
+        if rate is not None:
+            basis = {
+                "status": "collected",
+                "data_as_of": _overview_basis_dates.get(symbol),
+                "source": signals.get("basis_source"),
+                "values": {"basis_rate_pct": rate},
+            }
+        elif symbol in _overview_index_spots and bars:
+            futures_day = futures._evidence_day(bars[-1].get("date"))
+            futures_close = _l1_number(bars[-1].get("close"))
+            spot_info = _overview_index_spots[symbol]
+            spot_close = _l1_number((spot_info.get("spot_by_date") or {}).get(futures_day))
+            if (
+                futures_day is None
+                or spot_close is None
+                or spot_close <= 0
+                or futures_close is None
+                or futures_close <= 0
+            ):
+                return {"status": "unavailable"}
+            basis_pts = round(spot_close - futures_close, 4)
+            index_rate = round(100.0 * basis_pts / spot_close, 2)
+            if not math.isfinite(index_rate):
+                return {"status": "unavailable"}
+            basis = {
+                "status": "collected",
+                "data_as_of": futures_day,
+                "source": futures_panel._source(spot_info.get("source")),
+                "values": {
+                    "spot_price": spot_close,
+                    "futures_price": futures_close,
+                    "basis": basis_pts,
+                    "basis_rate_pct": index_rate,
+                    "quote_unit": "点",
+                },
+            }
+        else:
             return {"status": "unavailable"}
-        basis = {
-            "status": "collected",
-            "data_as_of": _overview_basis_dates.get(symbol),
-            "source": signals.get("basis_source"),
-            "values": {"basis_rate_pct": rate},
-        }
     day = futures._evidence_day(basis.get("data_as_of"))
     if day is None:
         return {"status": "unavailable"}
@@ -512,7 +543,7 @@ def universe(*, include_basis: bool = False):
                     }
                 )
         if include_basis:
-            row["basis_preview"] = _basis_preview(symbol, observed, now.date())
+            row["basis_preview"] = _basis_preview(symbol, observed, now.date(), bars=bars)
         products.append(row)
     return {
         "count": len(products),
@@ -550,8 +581,10 @@ def peek_cached_universe() -> dict | None:
 def cached_universe_with_basis() -> dict:
     """Share short-lived read-only observations across market sensors."""
     global _universe_cache
+    reader = universe
+    if reader is _ORIGINAL_UNIVERSE and _overview_fundamentals is None:
+        return reader(include_basis=True)
     with _universe_cache_lock:
-        reader = universe
         if _universe_cache is not None:
             cached_reader, expires, result = _universe_cache
             if cached_reader is reader and time.monotonic() < expires:
@@ -589,7 +622,7 @@ async def _refresh_overview():
                     await asyncio.sleep(0.25)
 
         async def scan_fundamentals():
-            global _benchmarks, _overview_fundamentals, _overview_fund_signals
+            global _benchmarks, _overview_fundamentals, _overview_fund_signals, _overview_index_spots
             global _overview_basis_dates, _overview_inventory_symbols, _overview_warehouses
             async with asyncio.TaskGroup() as sources:
                 basis = sources.create_task(futures_basis.latest_table(UNIVERSE, now.date()))
@@ -598,8 +631,12 @@ async def _refresh_overview():
             warehouses = warrants.result()
             apple = warehouses.pop("AP", None)
             benchmarks = {"EC": _freight_benchmark(now)}
+            index_spots = {}
             for symbol, raw in agriculture.result().items():
                 benchmarks[symbol] = _observed(raw["data_as_of"], raw["source"], raw["values"])
+                spot_by_date = raw.get("spot_by_date")
+                if isinstance(spot_by_date, dict) and spot_by_date:
+                    index_spots[symbol] = {"spot_by_date": dict(spot_by_date), "source": raw.get("source")}
             if apple:
                 benchmarks["AP"] = _observed(
                     apple["data_as_of"],
@@ -664,8 +701,14 @@ async def _refresh_overview():
             if apple and apple.get("status") == "collected":
                 _overview_inventory_symbols.add("AP")
             _overview_fund_signals = sig_map
+            _overview_index_spots = index_spots
             _overview_warehouses = dict(warehouses)
             _overview_fundamentals = result
+            reset_universe_cache_for_tests()
+            from . import market_thermometer
+
+            market_thermometer.reset_thermometer_caches_for_tests()
+            futures_equity_bridge._SUPPLY_CHAIN_SWR.clear()
 
         async with asyncio.TaskGroup() as scans:
             scans.create_task(scan_series())

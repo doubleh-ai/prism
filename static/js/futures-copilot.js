@@ -91,6 +91,12 @@
     pageContext: { surface: 'futures_radar', summary: '期货极值与对账雷达' }
   };
 
+  if (typeof window.addEventListener === 'function') {
+    var detachFuturesStream = function () { state.abortCtrl?.abort(); };
+    window.addEventListener('pagehide', detachFuturesStream);
+    window.addEventListener('beforeunload', detachFuturesStream);
+  }
+
   function esc(str) {
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
@@ -948,11 +954,13 @@
   }
 
   function captureSseDisconnect(err, route, signal) {
-    if (err && err.name !== 'AbortError' && !signal?.aborted && window.PrismDiagnostics) {
-      window.PrismDiagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
-        severity:'warning', component:'sse', context:{route:route}
-      });
-    }
+    var diagnostics = window.PrismDiagnostics;
+    if (!diagnostics || diagnostics.isUnloading?.() ||
+        (typeof navigator !== 'undefined' && navigator && navigator.onLine === false)) return;
+    if (!err || err.name === 'AbortError' || signal?.aborted) return;
+    diagnostics.capture('api_network_error', err.message || 'SSE stream interrupted', {
+      severity:'warning', component:'sse', context:{route:route}
+    });
   }
 
   function setFuturesStreaming(streaming) {
@@ -968,21 +976,27 @@
   }
 
   async function followSavedRun(run) {
+    if (window.PrismDiagnostics?.isUnloading?.()) return;
     state.replayingRun = run;
     setFuturesStreaming(true);
+    state.abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var signal = state.abortCtrl?.signal;
     var prose = run.row.querySelector('.fcp-prose-slot');
     if (!run.snapshot) prose.textContent = '正在同步本轮推演…';
     var route = '/api/agent/runs/' + encodeURIComponent(run.id) + '/stream';
     var readingBody = false;
     try {
-      var res = await api(route);
+      var res = await api(route, { signal: signal });
       if (!res.ok || !res.body) throw new Error('无法继续读取当前研究');
       readingBody = true;
       await readFuturesResponse(res, run.row, run.snapshot);
     } catch (err) {
-      if (readingBody && !run.cancelPending) captureSseDisconnect(err, route);
-      appendRunNotice(prose, '研究进度暂时无法同步，已保留已读取的内容。');
+      if (!signal?.aborted) {
+        if (readingBody && !run.cancelPending) captureSseDisconnect(err, route, signal);
+        appendRunNotice(prose, '研究进度暂时无法同步，已保留已读取的内容。');
+      }
     } finally {
+      state.abortCtrl = null;
       state.replayingRun = null;
       setFuturesStreaming(false);
     }
@@ -1005,7 +1019,7 @@
   }
 
   async function sendPrompt(overrideText, responseMode) {
-    if (state.streaming) return;
+    if (state.streaming || window.PrismDiagnostics?.isUnloading?.()) return;
     var input = document.getElementById('futuresCopilotInput');
     var attachedImg = overrideText == null ? (state.pendingImageDataUrl || '') : '';
     var question = (overrideText != null ? overrideText : (input ? input.value : '')).trim();
@@ -1013,7 +1027,7 @@
     if (!question) return;
     if (state.restoringConv) await state.restoringConv;
     if (!state.model) await loadModels();
-    if (state.streaming) return;
+    if (state.streaming || window.PrismDiagnostics?.isUnloading?.()) return;
     if (!state.model) {
       var fallbackCard = appendAssistantCard(question);
       if (fallbackCard) fallbackCard.querySelector('.fcp-prose-slot').textContent = '当前尚未配置可用研究模型，请先检查模型路由。';
@@ -1035,10 +1049,12 @@
     setFuturesStreaming(true);
     var route = '/api/agent/chat/stream';
     var readingBody = false;
+    state.abortCtrl = new AbortController();
+    var signal = state.abortCtrl.signal;
 
     try {
       var cid = await ensureConv();
-      state.abortCtrl = new AbortController();
+      if (signal.aborted) return;
       var reqId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ('fcp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10));
       var fcpReqBody = {
         conv_id: cid,
@@ -1052,7 +1068,7 @@
       if (attachedImg) fcpReqBody.image_data_url = attachedImg;
       var res = await api(route, {
         method: 'POST',
-        signal: state.abortCtrl.signal,
+        signal: signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(fcpReqBody)
       });
@@ -1066,7 +1082,8 @@
       readingBody = false;
       await loadPersona();
     } catch (err) {
-      if (readingBody) captureSseDisconnect(err, route, state.abortCtrl?.signal);
+      if (window.PrismDiagnostics?.isUnloading?.()) return;
+      if (readingBody) captureSseDisconnect(err, route, signal);
       if (err && err.name === 'AbortError') {
         proseSlot.innerHTML += '<p class="muted">[已停止本轮推演]</p>';
       } else {

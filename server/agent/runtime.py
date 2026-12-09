@@ -830,6 +830,7 @@ class NativeAgent:
         chunks, refs, calls, ui_intents = [], [], [], []
         friction_signals = set()
         tool_failures = Counter()
+        tool_failure_turns = Counter()
         review_packet = review_result = review_skip = None
         review_pending = review_attempted = reviewing = False
         review_call_number = None
@@ -1597,6 +1598,7 @@ class NativeAgent:
                             separators=(",", ":"),
                         )
                         capped_count = max(0, results_left - max(0, limits.tool_calls - usage["tool_calls"]))
+                        turn_failed_pairs: set[tuple[str, str]] = set()
                         for call in requested:
                             call_id = _tool_call_id(call)
                             if usage["tool_calls"] >= limits.tool_calls:
@@ -1636,6 +1638,7 @@ class NativeAgent:
                                 code = error.get("code")
                                 if isinstance(name, str) and isinstance(code, str) and code in _ERRORS:
                                     tool_failures[name, code] += 1
+                                    turn_failed_pairs.add((name, code))
                                 failure = {
                                     "tool": name,
                                     "error_code": code,
@@ -1687,6 +1690,8 @@ class NativeAgent:
                                     "is_error": not result["ok"],
                                 }
                             )
+                        # Count sibling failures once per assistant turn in call order.
+                        tool_failure_turns.update(pair for pair in tool_failures if pair in turn_failed_pairs)
                         messages.append({"role": "user", "content": results})
                         registered_here = any(
                             call.get("name") == "research_record_claims" and not result.get("is_error")
@@ -1951,7 +1956,7 @@ class NativeAgent:
                 signals = [(signal, "", "") for signal in sorted(friction_signals)]
                 signals.extend(
                     ("tool_call_conflict" if code == "conflict" else "tool_data_insufficient", name, code)
-                    for (name, code), count in tool_failures.items()
+                    for (name, code), count in tool_failure_turns.items()
                     if code in {"conflict", "data_insufficient"} or count >= 2
                 )
                 if signals:

@@ -81,8 +81,6 @@ _SKIP_PREFIXES = (
     "/api/admin/diagnostics",
     "/api/diagnostics/",
     "/api/internal/",
-    "/api/wechat/mp/bind-session/",
-    "/api/admin/wechat-mp/bind-ops-qr/",
 )
 
 _SKIP_PATHS = {
@@ -95,8 +93,14 @@ _SKIP_PATHS = {
     "/api/admin/health",
     "/api/admin/futures-ops",
     "/api/admin/mcp-ops",
-    "/api/wechat/mp/callback",
-    "/api/wechat/mp/status",
+}
+
+
+_WEB_PUSH_ACTIONS = {
+    ("POST", "/api/web-push/subscribe"): "web_push_subscribe",
+    ("POST", "/api/web-push/unsubscribe"): "web_push_unsubscribe",
+    ("PUT", "/api/web-push/preferences"): "web_push_preferences",
+    ("POST", "/api/web-push/test"): "web_push_test",
 }
 
 
@@ -126,17 +130,6 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return None  # logout is recorded inside auth.logout() before the session is deleted
     if path == "/api/releases":
         return ActivityEventSpec("release", "open_changelog")
-
-    if path == "/api/admin/wechat-mp":
-        return ActivityEventSpec("admin", "wechat_mp_config") if method == "PUT" else None
-    if path == "/api/admin/wechat-mp/test-token":
-        return ActivityEventSpec("admin", "wechat_mp_test_token")
-    if path == "/api/admin/wechat-mp/bind-ops-qr":
-        return ActivityEventSpec("admin", "wechat_mp_bind_ops")
-    if path == "/api/wechat/mp/bind-session":
-        return ActivityEventSpec("private_agent", "wechat_mp_bind")
-    if path == "/api/wechat/mp/unbind":
-        return ActivityEventSpec("private_agent", "wechat_mp_unbind")
 
     if path == "/api/admin/users-batch/quota" and method == "PUT":
         return ActivityEventSpec("admin", "batch_user_quota")
@@ -323,10 +316,14 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("private_agent", "save_position" if method != "GET" else "open_hub")
     if path.startswith("/api/private-agent/watchman"):
         return ActivityEventSpec("private_agent", "watchman")
-    if path.startswith("/api/private-agent/push"):
-        return ActivityEventSpec("private_agent", "push")
     if path.startswith("/api/private-agent"):
         return ActivityEventSpec("private_agent", _part(path, 2) or method.lower())
+
+    if path.startswith("/api/web-push/"):
+        action = _WEB_PUSH_ACTIONS.get((method, path))
+        if method == "DELETE" and re.fullmatch(r"/api/web-push/subscriptions/[0-9]+", path):
+            action = "web_push_delete_device"
+        return ActivityEventSpec("private_agent", action) if action else None
 
     if path.startswith("/api/futures"):
         if path == "/api/futures/global/quotes":
@@ -394,9 +391,7 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
             return ActivityEventSpec("admin", "discover_radar_models")
         if path.endswith("/ai"):
             return ActivityEventSpec("admin", "save_radar_ai")
-        if path.endswith("/push/test") or "/push/channels/" in path and path.endswith("/test"):
-            return ActivityEventSpec("admin", "test_radar_push")
-        return ActivityEventSpec("admin", "save_radar_push")
+        return None
     if path.startswith("/api/admin/billing-ops"):
         if method == "GET":
             return None

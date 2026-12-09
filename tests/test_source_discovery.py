@@ -92,6 +92,70 @@ def test_closed_arguments_and_real_shanghai_date_boundary(changes):
         args(**changes)
 
 
+def test_null_optional_fields_and_blank_stock_code_use_defaults():
+    optional = dict.fromkeys(D.SCHEMA["properties"])
+    assert D.validate({**optional, "stock_code": "600001"}, now=NOW) == D.validate(
+        {"stock_code": "600001"}, now=NOW
+    )
+    assert D.validate({**optional, "query": "算力"}, now=NOW) == D.validate(
+        {"query": "算力", "stock_code": ""}, now=NOW
+    )
+    with pytest.raises(D.DiscoveryArgumentError) as captured:
+        D.validate({"query": "", "stock_code": ""}, now=NOW)
+    assert (captured.value.loc, captured.value.error_type) == ("query", "missing_query_or_stock_code")
+
+
+@pytest.mark.parametrize(
+    ("code", "normalized", "providers"),
+    [
+        (" 002195.SZ ", "002195", ["szse"]),
+        ("sh688449", "688449", ["sse"]),
+        ("510300", "510300", ["sse"]),
+        ("159915", "159915", ["szse"]),
+    ],
+)
+def test_security_codes_normalize_and_select_exchange(code, normalized, providers):
+    inputs = D.validate({"stock_code": code}, now=NOW)
+    assert inputs["stock_code"] == normalized
+    assert inputs["providers"] == providers
+
+
+@pytest.mark.parametrize("code", ["830799", "920001", "430001"])
+def test_bse_codes_require_a_public_keyword_for_the_default_news_provider(code):
+    inputs = D.validate({"stock_code": code, "query": "业绩"}, now=NOW)
+    assert (inputs["stock_code"], inputs["query"], inputs["providers"]) == (code, "业绩", ["sina"])
+    with pytest.raises(D.DiscoveryArgumentError) as captured:
+        D.validate({"stock_code": code}, now=NOW)
+    assert (captured.value.loc, captured.value.error_type) == ("stock_code", "bse_requires_query")
+
+
+@pytest.mark.parametrize(
+    ("arguments", "loc", "error_type"),
+    [
+        (None, "arguments", "dict_type"),
+        ({"query": "合成", "unknown": None}, "arguments", "extra_forbidden"),
+        ({"stock_code": 600001}, "stock_code", "string_type"),
+        ({"stock_code": "600001.XY"}, "stock_code", "string_pattern"),
+        ({"stock_code": "700001"}, "stock_code", "unsupported_stock_code"),
+        ({"stock_code": "600001", "providers": ["sina"]}, "query", "news_requires_query"),
+        ({"query": "合成", "providers": ["sse", "sse"]}, "providers", "value_error"),
+        ({"query": "合成", "page": True}, "page", "int_range"),
+        ({"query": "合成", "limit": 0}, "limit", "int_range"),
+        ({"query": "合成", "start_date": "2026-02-30"}, "start_date", "date_format"),
+        (
+            {"query": "合成", "start_date": "2020-01-01"},
+            "start_date",
+            "date_range_exceeds_30d_without_stock_code",
+        ),
+        ({"stock_code": "600001", "end_date": "2026-11-04"}, "start_date", "date_range_invalid"),
+    ],
+)
+def test_discovery_argument_errors_report_fixed_field_paths(arguments, loc, error_type):
+    with pytest.raises(D.DiscoveryArgumentError) as captured:
+        D.validate(arguments, now=NOW)
+    assert (captured.value.loc, captured.value.error_type) == (loc, error_type)
+
+
 def test_fixed_encoded_provider_requests_do_not_accept_arbitrary_hosts_or_headers():
     inputs = args(query="合成 & announcement", stock_code="600001", start_date="2025-11-03")
     url = D.index_url("sse", inputs)

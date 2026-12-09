@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 
 from server import (
@@ -16,6 +17,8 @@ from server import (
     futures_basis,
     futures_inventory,
     futures_spot_history,
+    futures_workspace,
+    futures_workspace_fundamentals,
     internal_tokens,
     mcp_provider,
     warehouse_receipts,
@@ -740,3 +743,159 @@ async def test_mcp_spot_history_items_use_series_unit_and_source_defaults(client
     ]
     for field in ("observations", "aligned_basis", "missing_dates"):
         assert data[field] == series[field]
+
+
+@pytest.mark.parametrize(
+    ("symbol", "settlement_type", "reason_code"),
+    [
+        ("IH", "cash_settled", "cash_settled_no_warrant"),
+        ("EC", "cash_settled", "cash_settled_no_warrant"),
+        *((symbol, "physical_delivery", "bond_delivery_no_warrant") for symbol in ("T", "TF", "TS", "TL")),
+    ],
+)
+async def test_mcp_futures_explain_warrant_applicability(
+    client, mcp_headers, monkeypatch, symbol, settlement_type, reason_code
+):
+    snapshot = {"symbol": symbol, "status": "partial"}
+    if symbol == "IH":
+        snapshot["warehouse_receipt"] = {"status": "not_covered"}
+    monkeypatch.setattr(mcp_provider.futures, "snapshot", AsyncMock(return_value=snapshot))
+    inventory = AsyncMock()
+    monkeypatch.setattr(futures_inventory, "snapshot", inventory)
+
+    response = await _mcp(client, mcp_headers, "futures_snapshot", {"symbol": symbol})
+
+    assert response["ok"]
+    assert response["data"]["warehouse_receipt"] == {
+        "status": "not_covered",
+        "applicable": False,
+        "settlement_type": settlement_type,
+        "reason_code": reason_code,
+        "reason": futures_inventory.UNCOVERED_REASONS[symbol],
+    }
+    inventory.assert_not_awaited()
+
+
+@pytest.fixture
+def isolated_futures_overview(monkeypatch):
+    now = datetime(2026, 12, 8, 18, tzinfo=MARKET_TZ)
+    monkeypatch.setattr(futures_workspace, "_now", lambda: now)
+    for field, value in {
+        "_cards": {},
+        "_benchmarks": {},
+        "_overview": {},
+        "_overview_fundamentals": None,
+        "_overview_fund_signals": {},
+        "_overview_index_spots": {},
+        "_overview_basis_dates": {},
+        "_overview_inventory_symbols": set(),
+        "_overview_warehouses": {},
+        "_universe_cache": None,
+        "_refreshing": False,
+    }.items():
+        monkeypatch.setattr(futures_workspace, field, value)
+    monkeypatch.setattr(futures_basis, "latest_table", AsyncMock(return_value={}))
+    monkeypatch.setattr(futures_inventory, "latest_exchange_tables", AsyncMock(return_value={}))
+
+
+@pytest.mark.parametrize("aligned", [True, False])
+async def test_mcp_index_basis_requires_same_day_spot_close(
+    client, mcp_headers, monkeypatch, isolated_futures_overview, aligned
+):
+    futures_day = "2026-12-07"
+    monkeypatch.setattr(futures_workspace, "UNIVERSE", {"IH": futures_workspace.UNIVERSE["IH"]})
+    monkeypatch.setattr(futures_workspace.futures, "_continuous", AsyncMock(return_value=(None, None)))
+    monkeypatch.setattr(
+        futures_workspace.futures,
+        "series_history",
+        lambda symbol: [
+            {"date": "2026-12-04", "open": 3030.0, "high": 3050.0, "low": 3000.0, "close": 3020.0},
+            {"date": futures_day, "open": 3010.0, "high": 3030.0, "low": 2980.0, "close": 3000.0},
+        ],
+    )
+    queried = set()
+
+    def respond(request):
+        index_code = request.url.params["symbol"]
+        queried.add(index_code)
+        assert str(request.url).split("?", 1)[0] == tencent_provider._SINA_KLINE_URL
+        assert dict(request.url.params) == {"symbol": index_code, "scale": "240", "ma": "no", "datalen": "10"}
+        assert request.headers["Referer"] == "https://finance.sina.com.cn/"
+        if index_code != "sh000016":
+            return httpx.Response(503)
+        return httpx.Response(
+            200,
+            json=[
+                {"day": "2026-12-04", "close": "3030"},
+                {"day": futures_day, "close": "3125" if aligned else "NaN"},
+                {"day": "2026-12-08", "close": "3200"},
+                {"day": "2026-12-09", "close": "3300"},
+                {"day": "2026-11-31", "close": "3400"},
+                {"day": "2026-12-01", "close": "0"},
+            ],
+        )
+
+    monkeypatch.setattr(
+        futures_workspace_fundamentals.public_network,
+        "async_client",
+        lambda **kwargs: httpx.AsyncClient(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    monkeypatch.setattr(futures_workspace_fundamentals, "_livestock", AsyncMock(return_value={}))
+    monkeypatch.setattr(futures_workspace_fundamentals, "_soybean", AsyncMock(return_value={}))
+
+    await futures_workspace._refresh_overview()
+
+    assert queried == {"sh000016", "sh000300", "sh000905", "sh000852"}
+    assert futures_workspace._overview_index_spots["IH"]["spot_by_date"] == {
+        "2026-12-04": 3030.0,
+        "2026-12-08": 3200.0,
+        **({futures_day: 3125.0} if aligned else {}),
+    }
+    (row,) = futures_workspace.cached_universe_with_basis()["products"]
+    response = await _mcp(client, mcp_headers, "futures_wind_vane", {"limit": 1})
+    assert response["ok"]
+    (preview,) = response["data"]
+    assert preview["symbol"] == "IH"
+    assert preview["basis_preview"] == row["basis_preview"]
+    if aligned:
+        assert preview["basis_preview"] == {
+            "status": "collected",
+            "data_as_of": futures_day,
+            "source": {
+                "name": "中证与上证现货指数（新浪财经）",
+                "url": "https://finance.sina.com.cn/realstock/company/sh000016/nc.shtml",
+            },
+            "values": {
+                "spot_price": 3125.0,
+                "futures_price": 3000.0,
+                "basis": 125.0,
+                "basis_rate_pct": 4.0,
+                "quote_unit": "点",
+            },
+        }
+    else:
+        assert preview["basis_preview"] == {"status": "unavailable"}
+
+
+async def test_overview_leaves_cold_reads_uncached_and_invalidates_cache_after_refresh(
+    monkeypatch, isolated_futures_overview
+):
+    monkeypatch.setattr(futures_workspace, "UNIVERSE", {})
+    monkeypatch.setattr(futures_workspace_fundamentals, "read", AsyncMock(return_value={}))
+    cached = futures_workspace.cached_universe_with_basis
+
+    cold = cached()
+    assert futures_workspace.peek_cached_universe() is None
+    assert cached() is not cold
+
+    monkeypatch.setattr(futures_workspace, "_overview_fundamentals", {})
+    before_refresh = cached()
+    assert futures_workspace.peek_cached_universe() is before_refresh
+
+    await futures_workspace._refresh_overview()
+
+    assert futures_workspace._overview_fundamentals is not None
+    assert futures_workspace.peek_cached_universe() is None
+    warm = cached()
+    assert warm is not before_refresh
+    assert futures_workspace.peek_cached_universe() is warm

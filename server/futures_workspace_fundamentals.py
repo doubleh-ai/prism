@@ -1,6 +1,8 @@
 """Additional product-specific readings for the futures workspace."""
 
 import asyncio
+import json
+import math
 import re
 from datetime import date
 from urllib.parse import urljoin, urlsplit
@@ -9,9 +11,16 @@ import httpx
 
 from . import futures_soybean, public_network
 from .futures_fundamentals import _HTML, _text
+from .market.tencent_provider import _SINA_KLINE_URL
 
 LIVESTOCK = "https://xmsyj.moa.gov.cn/jcyj/"
 LABELS = {"LH": "全国生猪平均价格", "JD": "全国鸡蛋平均价格"}
+INDEX_SPOT_BENCHMARKS = {
+    "IH": ("sh000016", "上证50指数"),
+    "IF": ("sh000300", "沪深300指数"),
+    "IC": ("sh000905", "中证500指数"),
+    "IM": ("sh000852", "中证1000指数"),
+}
 ERRORS = (httpx.HTTPError, ValueError, TypeError, TimeoutError, RecursionError)
 
 
@@ -116,6 +125,63 @@ async def _soybean(client, today):
     }
 
 
+async def _equity_index_spots(client, today) -> dict:
+    result = {}
+
+    async def read_spot(symbol, index_code, index_name):
+        try:
+            async with asyncio.timeout(6):
+                response = await client.get(
+                    _SINA_KLINE_URL,
+                    params={"symbol": index_code, "scale": 240, "ma": "no", "datalen": 10},
+                    headers={"Referer": "https://finance.sina.com.cn/"},
+                )
+            response.raise_for_status()
+            rows = json.loads(response.content)
+        except ERRORS:
+            return
+        if not isinstance(rows, list):
+            return
+
+        spot_by_date = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            day, raw_close = row.get("day"), row.get("close")
+            if not isinstance(day, str) or isinstance(raw_close, bool):
+                continue
+            try:
+                parsed_day = date.fromisoformat(day)
+                close = float(raw_close)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if day == parsed_day.isoformat() and parsed_day <= today and math.isfinite(close) and close > 0:
+                spot_by_date[day] = close
+        if not spot_by_date:
+            return
+
+        latest_day = max(spot_by_date)
+        result[symbol] = {
+            **_reading(
+                latest_day,
+                "中证与上证现货指数（新浪财经）",
+                f"https://finance.sina.com.cn/realstock/company/{index_code}/nc.shtml",
+                "标的现货指数",
+                [{"label": index_name, "value": spot_by_date[latest_day], "unit": "点"}],
+                "与中金所股指期货按同日同单位（点）对齐计算现期基差。",
+            ),
+            "spot_by_date": spot_by_date,
+        }
+
+    await asyncio.gather(
+        *(
+            read_spot(symbol, index_code, index_name)
+            for symbol, (index_code, index_name) in INDEX_SPOT_BENCHMARKS.items()
+        )
+    )
+    return result
+
+
 def _starch_reference(today):
     # The dated release can be read as a recent reference while the automatic
     # price reader has yet to be verified. Expire it at the weekly boundary.
@@ -145,4 +211,5 @@ async def read(today):
     async with asyncio.TaskGroup() as reads:
         livestock = reads.create_task(bounded(_livestock))
         soybean = reads.create_task(bounded(_soybean))
-    return {**livestock.result(), **soybean.result(), **_starch_reference(today)}
+        index_spots = reads.create_task(bounded(_equity_index_spots))
+    return {**livestock.result(), **soybean.result(), **index_spots.result(), **_starch_reference(today)}

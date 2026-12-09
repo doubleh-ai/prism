@@ -130,6 +130,81 @@ async def test_failed_claim_arguments_emit_sanitised_tool_failed_event(engine, m
     assert "秘密值" not in content
 
 
+@pytest.mark.parametrize("calls_per_turn", [(2,), (1, 1)], ids=["siblings", "repeated_turns"])
+async def test_source_find_validation_failures_are_counted_by_assistant_turn(
+    engine, monkeypatch, calls_per_turn
+):
+    marker = "合成参数标记值"
+    turns = iter(calls_per_turn)
+    call_number = 0
+    tool_results = {}
+
+    async def script(messages, **kwargs):
+        nonlocal call_number
+        prior_content = messages[-1]["content"]
+        if isinstance(prior_content, list):
+            for block in prior_content:
+                if block.get("type") == "tool_result":
+                    tool_results[block["tool_use_id"]] = json.loads(block["content"])
+        count = next(turns, 0)
+        if not count:
+            yield {"type": "text_delta", "text": "合成答案：检索参数无效，暂未取得资料。"}
+            yield done()
+            return
+        assert "source_find" in {spec["name"] for spec in kwargs["tools"]}
+        calls = []
+        for _ in range(count):
+            call_number += 1
+            call_id = f"discovery-invalid-{call_number}"
+            arguments = {"stock_code": marker}
+            yield {"type": "tool_call", "id": call_id, "name": "source_find", "arguments": arguments}
+            calls.append({"type": "tool_use", "id": call_id, "name": "source_find", "input": arguments})
+        yield done("tool_use", content=calls)
+
+    monkeypatch.setattr(runtime, "model_stream", script)
+    outcome = await execute(engine)
+    assert outcome.status in {"completed", "partial"}
+    failures = [event for event in events(engine) if event["type"] == "tool_failed"]
+    assert [event["tool"] for event in failures] == ["source_find", "source_find"]
+    for event in failures:
+        assert event["ui"]["error_code"] == "invalid_arguments"
+        assert event["ui"]["error_kind"] == "pydantic"
+        assert event["ui"]["error_paths"] == ["stock_code:string_pattern"]
+    assert len(tool_results) == 2
+    for result in tool_results.values():
+        assert result["error"]["details"] == [{"loc": "stock_code", "type": "string_pattern"}]
+    assert marker not in json.dumps([failures, tool_results], ensure_ascii=False)
+
+    clusters = [
+        item
+        for item in build_iteration_digest()["clusters"]
+        if item["cluster_id"] == "agent.tool_data_insufficient"
+    ]
+    assert [item["occurrences"] for item in clusters] == ([1] if len(calls_per_turn) == 2 else [])
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "loc", "error_type"),
+    [
+        ("source_find", ["合成字段值"], "arguments", "dict_type"),
+        ("source_find", {"合成字段名": "合成字段值"}, "arguments", "extra_forbidden"),
+        ("source_original", {"query": "合成字段值", "start_date": "2026-02-30"}, "end_date", "missing"),
+        ("source_original", {"query": "合成字段值", "contains": []}, "contains", "value_error"),
+        ("source_read", {"url": "合成字段值"}, "url", "url_format"),
+        ("source_read", {"url": "https://www.sse.com.cn/", "first_page": True}, "first_page", "int_range"),
+        ("workbench_action", {"action_id": "合成字段值", "params": []}, "params", "dict_type"),
+        ("workbench_action", {"action_id": " "}, "action_id", "string_type"),
+    ],
+)
+async def test_custom_tool_validation_returns_only_safe_fields(native, name, arguments, loc, error_type):
+    result = await native.tools.execute(name, arguments, "invalid-custom")
+    assert not result["ok"]
+    assert result["error"]["code"] == "invalid_arguments"
+    assert result["error"]["kind"] == "pydantic"
+    assert result["error"]["details"] == [{"loc": loc, "type": error_type}]
+    assert "合成字段" not in json.dumps(result, ensure_ascii=False)
+
+
 async def test_successful_tools_do_not_emit_tool_failed(engine, monkeypatch):
     calls = []
 

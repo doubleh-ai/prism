@@ -34,35 +34,33 @@ def _serialize_bar(bar: KLine, *, include_provenance: bool = True) -> dict:
     return payload
 
 
-async def _attach_unadjusted_prices(
+async def _read_unadjusted_by_date(
     chain,
     symbol: str,
     mcp_period: str,
     limit: int,
-    bars: list[KLine],
-    effective_adjustment: PriceAdjustment,
     *,
-    deadline: float | None = None,
-) -> list[KLine]:
-    if effective_adjustment not in {"qfq", "hfq"} or not bars or is_index_symbol(symbol):
-        return bars
+    deadline: float | None,
+) -> dict:
     now = asyncio.get_running_loop().time()
     raw_deadline = now + _RAW_PRICE_TIMEOUT
     if deadline is not None:
         raw_deadline = min(deadline, raw_deadline)
     if raw_deadline <= now:
-        return bars
+        return {}
     try:
         async with asyncio.timeout_at(raw_deadline):
             raw_bars, _, _ = await chain.get_kline_with_cache(
                 symbol, period=mcp_period, limit=limit, adjustment="none"
             )
-        by_date = {
+        return {
             bar_date(bar): bar for bar in raw_bars if bar.adjustment not in {"qfq", "hfq"} and _valid_bar(bar)
         }
     except Exception:
-        return bars
+        return {}
 
+
+def _attach_unadjusted_prices(bars: list[KLine], by_date: dict) -> list[KLine]:
     paired = []
     for bar in bars:
         raw = by_date.get(bar_date(bar))
@@ -91,17 +89,36 @@ async def ashare_kline(
     provider_period = {"daily": "1d", "weekly": "1w", "monthly": "1m"}[period]
     effective_adjustment = effective_kline_adjustment(symbol, adjustment)
     chain = get_chain()
-    try:
-        async with asyncio.timeout_at(deadline):
-            raw, stale, cache_hit = await chain.get_kline_with_cache(
-                symbol, period=provider_period, limit=limit, adjustment=effective_adjustment
-            )
-    except (NoProviderAvailable, ProviderError):
-        raw, stale, cache_hit = [], False, False
-    bars = sorted((bar for bar in raw if _valid_bar(bar)), key=lambda bar: bar.timestamp)[-limit:]
-    bars = await _attach_unadjusted_prices(
-        chain, symbol, provider_period, limit, bars, effective_adjustment, deadline=deadline
-    )
+
+    async def _read_primary():
+        try:
+            async with asyncio.timeout_at(deadline):
+                primary_bars, stale, cache_hit = await chain.get_kline_with_cache(
+                    symbol, period=provider_period, limit=limit, adjustment=effective_adjustment
+                )
+        except (NoProviderAvailable, ProviderError):
+            primary_bars, stale, cache_hit = [], False, False
+        bars = sorted((bar for bar in primary_bars if _valid_bar(bar)), key=lambda bar: bar.timestamp)[
+            -limit:
+        ]
+        return bars, stale, cache_hit
+
+    need_raw = effective_adjustment in {"qfq", "hfq"} and not is_index_symbol(symbol)
+    if need_raw:
+        primary_task = asyncio.create_task(_read_primary())
+        raw_task = asyncio.create_task(
+            _read_unadjusted_by_date(chain, symbol, provider_period, limit, deadline=deadline)
+        )
+        try:
+            bars, stale, cache_hit = await primary_task
+            if bars:
+                bars = _attach_unadjusted_prices(bars, await raw_task)
+        finally:
+            if not raw_task.done():
+                raw_task.cancel()
+                await asyncio.gather(raw_task, return_exceptions=True)
+    else:
+        bars, stale, cache_hit = await _read_primary()
     return _kline_payload(symbol, period, adjustment, effective_adjustment, bars, stale, cache_hit)
 
 
@@ -129,7 +146,7 @@ def _kline_payload(symbol, period, adjustment, effective_adjustment, bars, stale
 async def ashare_kline_batch(
     symbols: list[str], period: str = "daily", limit: int = 250, adjustment: PriceAdjustment = "none"
 ) -> dict:
-    slots = asyncio.Semaphore(8)
+    slots = asyncio.Semaphore(16)
     deadline = asyncio.get_running_loop().time() + _BATCH_SECONDS
 
     async def read(symbol: str) -> dict:

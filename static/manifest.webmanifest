@@ -1,0 +1,21 @@
+{
+  "id": "/prism",
+  "name": "Prism · 投研工作台",
+  "short_name": "Prism",
+  "start_url": "/prism",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0E1B15",
+  "theme_color": "#1f6f54",
+  "icons": [
+    {"src": "/static/icons/pwa-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/pwa-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+    {"src": "/static/icons/pwa-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
+    {"src": "/static/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
+  ],
+  "shortcuts": [
+    {"name": "风向雷达", "url": "/prism?mode=radar"},
+    {"name": "期货研究", "url": "/futures"},
+    {"name": "行情工作区", "url": "/prism?mode=market"}
+  ]
+}

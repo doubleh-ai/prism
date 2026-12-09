@@ -1,6 +1,8 @@
 """Regression coverage for browser, background, and administrative diagnostics."""
 
 import asyncio
+import base64
+import hashlib
 import json
 import shutil
 import subprocess
@@ -10,10 +12,19 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from starlette.requests import Request
 
-from server import activity, background_monitor, event_radar, internal_tokens, model_routes, private_agent
+from server import (
+    activity,
+    background_monitor,
+    event_radar,
+    internal_tokens,
+    model_routes,
+    private_agent,
+    web_push,
+)
 from server.database import get_db
 from server.diagnostics import build_iteration_digest, record_diagnostic
 from server.indicators import scanner
@@ -45,7 +56,7 @@ async def test_futures_page_supplies_account_for_standalone_diagnostics(client, 
     response = await client.get(f"/futures{query}", cookies=auth_cookies)
     assert response.status_code == 200
     assert 'id="futures-content" data-account="testuser"' in response.text
-    assert 'src="/static/js/app.diagnostics.js?v=239" defer' in response.text
+    assert 'src="/static/js/app.diagnostics.js?v=241" defer' in response.text
     assert response.headers["Cache-Control"] == "no-store"
 
 
@@ -301,70 +312,94 @@ def test_briefing_streak_requires_two_failed_generations(monkeypatch):
     assert event["component"] == "radar.briefing"
 
 
-def _add_legacy_push(owner, provider):
+def _add_web_push_device(owner, name):
+    endpoint = f"https://fcm.googleapis.com/fcm/send/{name}"
+    # The public P-256 generator is a valid synthetic subscription key.
+    point = bytes.fromhex(
+        "04"
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296"
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"
+    )
+    p256dh = base64.urlsafe_b64encode(point).decode().rstrip("=")
+    auth = base64.urlsafe_b64encode(bytes(16)).decode().rstrip("=")
+    endpoint_id = hashlib.sha256(endpoint.encode()).hexdigest()[:24]
+    web_push.init_web_push_db()
     with get_db() as db:
         db.execute(
-            "INSERT INTO user_radar_channels(username, provider, endpoint_secret, enabled, updated_at) "
-            "VALUES (?, ?, 'synthetic-gateway-credential', 1, 0)",
-            [owner, provider],
+            """
+            INSERT INTO web_push_subscriptions
+                (username, endpoint, endpoint_id, p256dh, auth, device_label, enabled,
+                 min_tier, notify_watchlist, notify_watchman, notify_briefing, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, 1, 'T0', 1, 1, 0, 0, 0)
+            """,
+            [owner, endpoint, endpoint_id, p256dh, auth, name],
         )
 
 
-def test_push_streaks_are_per_endpoint_and_legacy_channel_and_redact_status(monkeypatch):
-    event_radar.init_event_radar_db()
-    leaked_value = "https://example.test/push?token=synthetic-gateway-credential"
-    with get_db() as db:
-        db.executemany(
-            "INSERT INTO radar_push_endpoints(provider, endpoint_secret, updated_at) VALUES('bark', ?, 0)",
-            [("endpoint-with-errors",), ("working-endpoint",)],
-        )
-    _add_legacy_push("sample", "ntfy")
+def _mock_web_push_gateway(monkeypatch, handler):
+    monkeypatch.setattr(
+        web_push.public_network,
+        "sync_client",
+        lambda **kwargs: httpx.Client(transport=httpx.MockTransport(handler), **kwargs),
+    )
 
-    def deliver(provider, secret, **_):
-        if secret == "working-endpoint":
-            return True, "ok"
-        return False, "http_502" if provider == "bark" else leaked_value
 
-    monkeypatch.setattr(event_radar, "send_push_notification", deliver)
+def test_web_push_streaks_are_per_device_and_redact_failures(monkeypatch, test_user):
+    for name in ("fixture-failing", "fixture-working", "fixture-expired"):
+        _add_web_push_device(test_user["username"], name)
+
+    def respond(request):
+        name = request.url.path.rsplit("/", 1)[-1]
+        if name == "fixture-failing":
+            raise httpx.ConnectError(str(request.url), request=request)
+        return httpx.Response(201 if name == "fixture-working" else 410)
+
+    _mock_web_push_gateway(monkeypatch, respond)
     for index in range(4):
-        assert event_radar.dispatch_alerts_for_events([{"id": str(index), "tier": "T0"}]) == 1
-        assert len(_diagnostics("server_push_delivery_failed")) == (0 if index < 2 else 2)
-    events = {row["component"]: row for row in _diagnostics("server_push_delivery_failed")}
-    assert set(events) == {"push.bark", "push.ntfy"}
-    assert "http_502" in events["push.bark"]["message"]
-    assert "example.test" not in events["push.ntfy"]["message"]
-    assert "synthetic-gateway-credential" not in events["push.ntfy"]["message"]
+        events = [{"id": str(index), "tier": "T0"}]
+        assert event_radar.dispatch_alerts_for_events(events) == 1
+        assert event_radar.dispatch_alerts_for_events(events) == 0
+        assert len(_diagnostics("server_push_delivery_failed")) == int(index >= 2)
+
+    (event,) = _diagnostics("server_push_delivery_failed")
+    assert event["component"] == "push.web_push"
+    assert "fcm.googleapis.com" not in event["message"]
+    assert "fixture-failing" not in event["message"]
+    with get_db() as db:
+        assert not db.execute(
+            "SELECT 1 FROM web_push_subscriptions WHERE device_label='fixture-expired'"
+        ).fetchone()
 
 
-def test_watchman_only_counts_attempted_pushes_and_resets_after_success(monkeypatch):
-    event_radar.init_event_radar_db()
+def test_watchman_only_counts_attempted_pushes_and_resets_after_success(monkeypatch, test_user):
+    owner = test_user["username"]
     monkeypatch.setattr(
         private_agent, "fetch_fast_quotes", lambda _: {"600519": {"price": 1465, "change_pct": -2.1}}
     )
     attempted = []
-    outcomes = iter([False, False, True, False, False, False])
+    outcomes = iter([502, 502, 201, 502, 502, 502])
 
-    def deliver(*_args, **_kwargs):
-        attempted.append(True)
-        return next(outcomes), "http_502"
+    def respond(request):
+        attempted.append(request)
+        return httpx.Response(next(outcomes))
 
-    monkeypatch.setattr(event_radar, "send_push_notification", deliver)
+    _mock_web_push_gateway(monkeypatch, respond)
 
     def trigger():
-        private_agent.create_watchman_rule("sample", "600519 跌破 1480 提醒我")
-        assert private_agent.evaluate_watchman_once("sample") == {"checked": 1, "triggered": 1}
+        private_agent.create_watchman_rule(owner, "600519 跌破 1480 提醒我")
+        assert private_agent.evaluate_watchman_once(owner) == {"checked": 1, "triggered": 1}
 
     for _ in range(3):
         trigger()
     assert not attempted and not _diagnostics("server_push_delivery_failed")
-    _add_legacy_push("sample", "bark")
+    _add_web_push_device(owner, "fixture-watchman")
     for _ in range(5):
         trigger()
         assert not _diagnostics("server_push_delivery_failed")
     trigger()
     (event,) = _diagnostics("server_push_delivery_failed")
-    assert event["component"] == "push.watchman"
-    assert event["page"] == "/api/private-agent/state"
+    assert event["component"] == "push.web_push"
+    assert len(attempted) == 6
 
 
 def _set_model_route(*, enabled, model_id):

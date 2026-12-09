@@ -78,6 +78,8 @@ _MAX_RPC_BODY = 32768
 _CALLS_PER_MINUTE = 360
 _RATE_WINDOW_SECONDS = 60
 _SPOT_HISTORY_MAX = 600
+_CASH_SETTLED_NO_WARRANT = frozenset({"IF", "IC", "IH", "IM", "EC"})
+_BOND_DELIVERY_NO_WARRANT = frozenset({"T", "TF", "TS", "TL"})
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _recent_calls: deque[float] = deque()
 _rate_lock = Lock()
@@ -457,6 +459,19 @@ async def _read_futures_snapshot(symbol: str) -> dict:
     receipt = snapshot.get("warehouse_receipt")
     if isinstance(receipt, dict) and receipt.get("status") == "collected":
         return {**snapshot, "warehouse_receipt": {**receipt, "report_date": receipt.get("data_as_of")}}
+    cash_settled = symbol in _CASH_SETTLED_NO_WARRANT
+    if cash_settled or symbol in _BOND_DELIVERY_NO_WARRANT:
+        base_receipt = receipt if isinstance(receipt, dict) else {"status": "not_covered"}
+        return {
+            **snapshot,
+            "warehouse_receipt": {
+                **base_receipt,
+                "applicable": False,
+                "settlement_type": "cash_settled" if cash_settled else "physical_delivery",
+                "reason_code": "cash_settled_no_warrant" if cash_settled else "bond_delivery_no_warrant",
+                "reason": futures_inventory.UNCOVERED_REASONS.get(symbol),
+            },
+        }
 
     # The overview also contains apple warrant forecasts, which are a separate measure.
     if symbol not in futures_inventory.COVERED:
@@ -608,8 +623,27 @@ async def _read_futures_spot_history(
 
 async def futures_wind_vane(limit: int) -> list[dict]:
     overview = futures_workspace.peek_cached_universe()
+    if (
+        overview is None
+        and futures_workspace.universe is futures_workspace._ORIGINAL_UNIVERSE
+        and futures_workspace._overview_fundamentals is None
+        and futures_workspace._refreshing
+    ):
+        deadline = time.monotonic() + 5.0
+        while (
+            futures_workspace._refreshing
+            and futures_workspace._overview_fundamentals is None
+            and time.monotonic() < deadline
+        ):
+            await asyncio.sleep(0.05)
+        overview = futures_workspace.peek_cached_universe()
     if overview is None:
-        overview = await get_manager().run_blocking("market", futures_workspace.cached_universe_with_basis)
+        if futures_workspace._refreshing:
+            overview = await get_manager().run_blocking(
+                "market", futures_workspace.cached_universe_with_basis
+            )
+        else:
+            overview = await asyncio.to_thread(futures_workspace.cached_universe_with_basis)
     linked = {row["symbol"]: row for row in overview["products"]}
     return market_thermometer.extract_futures_wind_vane(linked, limit=limit)
 
@@ -675,10 +709,18 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
             partial(ashare_fundamentals, symbols=symbols[:20]),
             partial(ashare_calendar_read, symbols=symbols),
             partial(equity_valuation_percentiles_read, symbols=symbols),
-            # Margin results are also cached by the entire requested symbol tuple.
             partial(fetch_margin_and_capital_flows, symbols=[probe_stock]),
             partial(etf_share_flows_read, symbols=etfs),
-            partial(fetch_margin_and_capital_flows, symbols=symbols[:12]),
+            partial(fetch_margin_and_capital_flows, symbols=symbols),
+        ]
+        kline_reads = [
+            partial(
+                ashare_kline_batch,
+                symbols=["sh000300", *symbols],
+                period="daily",
+                limit=120,
+                adjustment="qfq",
+            ),
         ]
         batch_size = 20
         extra_stocks = stocks[sample_stock_count : sample_stock_count + 2 * batch_size]
@@ -693,8 +735,26 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
                     partial(fetch_margin_and_capital_flows, symbols=batch),
                 )
             )
+            kline_reads.append(
+                partial(ashare_kline_batch, symbols=batch, period="daily", limit=120, adjustment="qfq")
+            )
         await _warm_sensor_stage(manager, *equity_reads)
 
+        base_snapshots = ("CU", "AL", "AU", "AG", "RB", "JM", "TA", "SA", "FG", "SP", "M", "LC", "SC")
+        extra_linked_futures = list(
+            dict.fromkeys(
+                code
+                for chain in (bridge or {}).get("chains", [])
+                for equity in chain.get("equities", [])
+                if isinstance(code := equity.get("linked_future"), str)
+                and code in futures.PRODUCTS
+                and code not in base_snapshots
+            )
+        )
+        term_structure_batches = [["CU"], ["RB"], ["AU"]]
+        if extra_linked_futures:
+            linked_symbols = ("CU", "RB", "AU", *base_snapshots, *extra_linked_futures)
+            term_structure_batches = [list(dict.fromkeys(linked_symbols))]
         futures_reads = [
             partial(futures_snapshot_read, "CU"),
             partial(
@@ -705,10 +765,11 @@ async def run_mcp_sensor_warmer_loop(manager) -> None:
                 adjustment="qfq",
             ),
             partial(futures_spot_history_read, "CU", None, None, 30),
-            *(partial(futures_term_structure.snapshot, [symbol]) for symbol in ("CU", "RB", "AU")),
+            *kline_reads,
+            *(partial(futures_term_structure.snapshot, batch) for batch in term_structure_batches),
             *(
                 partial(futures_snapshot_read, symbol)
-                for symbol in ("AL", "AU", "AG", "RB", "JM", "TA", "SA", "FG", "SP", "M", "LC", "SC")
+                for symbol in (*base_snapshots[1:], *extra_linked_futures)
             ),
         ]
         await _warm_sensor_stage(manager, *futures_reads, timeout=_CALL_TIMEOUT)
@@ -943,6 +1004,31 @@ def _has_partial_payload(data: dict) -> bool:
     )
 
 
+def _is_normal_etf_flow_lag(data: dict) -> bool:
+    if data.get("status") == "stale":
+        return False
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return False
+    lagged = [row for row in items if isinstance(row, dict) and row.get("stale") is True]
+    if not lagged:
+        return False
+    for row in lagged:
+        if row.get("flow_status") != "update_lag":
+            return False
+        obs_day = row.get("date")
+        quote_day = row.get("latest_quote_date")
+        if not (isinstance(obs_day, str) and isinstance(quote_day, str)):
+            return False
+        try:
+            gap_days = (date.fromisoformat(quote_day[:10]) - date.fromisoformat(obs_day[:10])).days
+        except ValueError:
+            return False
+        if not 0 <= gap_days <= 4:
+            return False
+    return True
+
+
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
     if isinstance(data, list) and not data:
         if tool_name == "circle_public_intel":
@@ -950,7 +1036,10 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
         return "no_data", "no_data"
     if isinstance(data, dict):
         status = data.get("status")
-        if status == "stale" or data.get("stale") is True:
+        if status == "stale" or (
+            data.get("stale") is True
+            and not (tool_name == "etf_share_flows" and _is_normal_etf_flow_lag(data))
+        ):
             return "degraded", "stale_data"
         cache_hit = (
             data.get("cached") is True

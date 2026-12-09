@@ -132,6 +132,10 @@ class NativeToolError(RuntimeError):
         super().__init__(self.code)
 
 
+def _invalid_tool_arguments(loc: str, error_type: str) -> NativeToolError:
+    return NativeToolError("invalid_arguments", details=[{"loc": loc, "type": error_type}], kind="pydantic")
+
+
 def _clean_details(details):
     cleaned = []
     for item in details or ():
@@ -738,19 +742,21 @@ class NativeTools:
     def _validate(self, name, arguments, call_id):
         if type(name) is not str or name not in {*PLATFORM_TOOLS, *_CUSTOM}:
             raise NativeToolError("unknown_tool")
+        has_field_details = name in {"workbench_action", "source_find", "source_original", "source_read"}
         if type(arguments) is not dict:
             # The provider substitutes None when a streamed tool_use input JSON
             # cannot be parsed; keep that distinguishable from schema failures.
+            if has_field_details and arguments is not None:
+                raise _invalid_tool_arguments("arguments", "dict_type")
             raise NativeToolError(
                 "invalid_arguments",
                 details=[{"loc": "arguments", "type": "invalid_json"}],
             )
-        if (
-            type(call_id) is not str
-            or re.fullmatch(r"[A-Za-z0-9_-]{1,200}", call_id) is None
-            or not all(type(k) is str for k in arguments)
-            or len(arguments) > 30
-        ):
+        if type(call_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,200}", call_id) is None:
+            raise NativeToolError("invalid_arguments")
+        if len(arguments) > 30 or not all(type(key) is str for key in arguments):
+            if has_field_details:
+                raise _invalid_tool_arguments("arguments", "extra_forbidden")
             raise NativeToolError("invalid_arguments")
         if len(_encoded(arguments)) > _ARGUMENT_BYTES.get(name, MAX_ARGUMENT_BYTES):
             # Distinguishable from an opaque rejection: the same claims in a
@@ -789,7 +795,13 @@ class NativeTools:
                 raise NativeToolError("invalid_arguments")
         elif name == "workbench_action":
             if not set(arguments) <= {"action_id", "params"}:
-                raise NativeToolError("invalid_arguments")
+                raise _invalid_tool_arguments("arguments", "extra_forbidden")
+            action_id = arguments.get("action_id")
+            if not isinstance(action_id, str) or not action_id.strip():
+                raise _invalid_tool_arguments("action_id", "string_type")
+            params = arguments.get("params")
+            if params is not None and type(params) is not dict:
+                raise _invalid_tool_arguments("params", "dict_type")
         elif name in ("portfolio_risk", "market_thermometer", "etf_opportunity_pool"):
             if arguments:
                 raise NativeToolError("invalid_arguments")
@@ -889,42 +901,44 @@ class NativeTools:
             ):
                 raise NativeToolError("invalid_arguments")
         elif name == "source_find":
-            from .discovery import validate
+            from .discovery import DiscoveryArgumentError, validate
 
             try:
                 validate(arguments)
+            except DiscoveryArgumentError as error:
+                raise _invalid_tool_arguments(error.loc, error.error_type) from None
             except (ValueError, TypeError, OverflowError):
-                raise NativeToolError("invalid_arguments") from None
+                raise _invalid_tool_arguments("arguments", "value_error") from None
         elif name == "source_original":
-            if (
-                not {"query"} <= set(arguments) <= {"query", "start_date", "end_date", "contains"}
-                or type(arguments["query"]) is not str
-                or not arguments["query"].strip()
-                or len(arguments["query"]) > 160
-                or ("start_date" in arguments) != ("end_date" in arguments)
-                or any(
-                    key in arguments and not _iso_date(arguments[key]) for key in ("start_date", "end_date")
-                )
-                or ("start_date" in arguments and arguments["start_date"] > arguments["end_date"])
-                or (
-                    "contains" in arguments
-                    and (
-                        type(arguments["contains"]) is not str
-                        or not arguments["contains"].strip()
-                        or len(arguments["contains"]) > 100
-                    )
-                )
-            ):
-                raise NativeToolError("invalid_arguments")
-        elif (
-            not {"url"} <= set(arguments) <= {"url", "first_page", "page_count"}
-            or not _valid_url(arguments["url"])
-            or any(
-                key in arguments and (type(arguments[key]) is not int or not 1 <= arguments[key] <= maximum)
-                for key, maximum in (("first_page", 2000), ("page_count", 20))
-            )
-        ):
-            raise NativeToolError("invalid_arguments")
+            if not set(arguments) <= {"query", "start_date", "end_date", "contains"}:
+                raise _invalid_tool_arguments("arguments", "extra_forbidden")
+            if "query" not in arguments:
+                raise _invalid_tool_arguments("query", "missing")
+            for key, maximum in (("query", 160), ("contains", 100)):
+                if key in arguments:
+                    value = arguments[key]
+                    if type(value) is not str or not value.strip() or len(value) > maximum:
+                        raise _invalid_tool_arguments(key, "value_error")
+            if ("start_date" in arguments) != ("end_date" in arguments):
+                missing = "end_date" if "start_date" in arguments else "start_date"
+                raise _invalid_tool_arguments(missing, "missing")
+            for key in ("start_date", "end_date"):
+                if key in arguments and not _iso_date(arguments[key]):
+                    raise _invalid_tool_arguments(key, "date_format")
+            if "start_date" in arguments and arguments["start_date"] > arguments["end_date"]:
+                raise _invalid_tool_arguments("start_date", "date_range_invalid")
+        elif name == "source_read":
+            if not set(arguments) <= {"url", "first_page", "page_count"}:
+                raise _invalid_tool_arguments("arguments", "extra_forbidden")
+            if "url" not in arguments:
+                raise _invalid_tool_arguments("url", "missing")
+            if not _valid_url(arguments["url"]):
+                raise _invalid_tool_arguments("url", "url_format")
+            for key, maximum in (("first_page", 2000), ("page_count", 20)):
+                if key in arguments and (
+                    type(arguments[key]) is not int or not 1 <= arguments[key] <= maximum
+                ):
+                    raise _invalid_tool_arguments(key, "int_range")
 
     def _error(self, code, *, source_kind="unknown", call=None, details=(), kind="other"):
         code = code if code in _ERRORS else "unavailable"
@@ -1417,15 +1431,8 @@ class NativeTools:
         if name == "workbench_action":
             from ..workbench_actions import WorkbenchActionError, execute_workbench_action
 
-            action_id = arguments.get("action_id")
-            params = arguments.get("params")
-            if not isinstance(action_id, str) or not action_id.strip():
-                raise NativeToolError("invalid_arguments")
-            if params is None:
-                params = {}
-            if not isinstance(params, dict):
-                raise NativeToolError("invalid_arguments")
-            action_id = action_id.strip()
+            action_id = arguments["action_id"].strip()
+            params = arguments.get("params") or {}
             try:
                 data = await execute_workbench_action(
                     self.context, action_id, params, emit_intent=self.emit_intent

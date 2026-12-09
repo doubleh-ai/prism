@@ -1,7 +1,8 @@
-"""Prism V4.1 tests: Event Radar classifier, dedup, SSRF-proof Bark push, topbar chrome & Option C brand."""
+"""Event Radar classification, deduplication, notification integration and workbench branding."""
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
@@ -9,7 +10,7 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from server import event_radar, public_network
+from server import event_radar, public_network, web_push
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
@@ -17,6 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 def test_poll_uses_source_timeouts_and_current_sec_feed_query_and_headers(monkeypatch):
     requests = {}
     futures = {}
+    executor_sizes = []
 
     def fetch_bytes(url, *, timeout, headers=None):
         requests[url] = (timeout, headers)
@@ -28,6 +30,10 @@ def test_poll_uses_source_timeouts_and_current_sec_feed_query_and_headers(monkey
         return []
 
     class RecordingExecutor(ThreadPoolExecutor):
+        def __init__(self, *, max_workers):
+            super().__init__(max_workers=max_workers)
+            executor_sizes.append(max_workers)
+
         def submit(self, fn, /, *args, **kwargs):
             future = super().submit(fn, *args, **kwargs)
             if fn is fetch_bytes:
@@ -44,6 +50,7 @@ def test_poll_uses_source_timeouts_and_current_sec_feed_query_and_headers(monkey
     result = event_radar.poll_once()
 
     assert result["sources_ok"] == ["cnbc"]
+    assert executor_sizes == [7, 2]
     assert {url: timeout for url, (timeout, _) in requests.items()} == {
         event_radar._CLS_URL: 4.5,
         event_radar._SINA_URL: 4.5,
@@ -76,6 +83,61 @@ def test_poll_uses_source_timeouts_and_current_sec_feed_query_and_headers(monkey
         "User-Agent": "PrismResearch/1.0 (contact@prism-research.org)",
         "Accept": "application/atom+xml,application/xml,*/*",
     }
+
+
+@pytest.mark.parametrize("transient_status", [429, 503, None])
+def test_overseas_feed_retry_and_cache_lifetimes(monkeypatch, transient_status):
+    url = event_radar._SEC_8K_ATOM_URL
+    payload = b"<feed/>"
+    clock = Mock(return_value=1000.0)
+    replies = iter([transient_status, 200, 503, 503, 403, 403])
+    requests = []
+    timeouts = []
+
+    def handler(request):
+        requests.append(request)
+        if len(requests) == 1:
+            clock.return_value += 4.5
+        status = next(replies)
+        if status is None:
+            raise httpx.ReadTimeout("test timeout", request=request)
+        return httpx.Response(status, content=payload if status == 200 else b"")
+
+    def sync_client(*, timeout):
+        timeouts.append(timeout)
+        return httpx.Client(transport=httpx.MockTransport(handler), timeout=timeout)
+
+    event_radar.reset_overseas_feed_cache_for_tests()
+    monkeypatch.setattr(event_radar, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(event_radar, "_OVERSEAS_CACHE_FORCE", True)
+    monkeypatch.setattr(public_network, "sync_client", sync_client)
+    try:
+        assert (
+            event_radar._fetch_bytes_public(url, timeout=8.5, headers={"Accept": "application/atom+xml"})
+            == payload
+        )
+        assert timeouts == [4.5, 4.0]
+        assert [request.headers["Connection"] for request in requests] == ["keep-alive", "close"]
+        assert all(request.headers["Accept"] == "application/atom+xml" for request in requests)
+        stored_at = clock.return_value
+
+        clock.return_value = stored_at + 89.9
+        assert event_radar._fetch_bytes_public(url, timeout=8.5) == payload
+        assert len(requests) == 2
+
+        clock.return_value = stored_at + 90.0
+        assert event_radar._fetch_bytes_public(url, timeout=8.5) == payload
+        assert len(requests) == 4
+
+        clock.return_value = stored_at + 299.9
+        assert event_radar._fetch_bytes_public(url, timeout=8.5) == payload
+        assert len(requests) == 5
+
+        clock.return_value = stored_at + 300.0
+        assert event_radar._fetch_bytes_public(url, timeout=8.5) is None
+        assert len(requests) == 6
+    finally:
+        event_radar.reset_overseas_feed_cache_for_tests()
 
 
 def test_state_council_midday_flash_scores_t0_and_builds_midday_playbook():
@@ -135,59 +197,6 @@ def test_six_hour_topic_cluster_deduplicates_echoes():
     assert matched and matched[0]["echo_count"] == 2
 
 
-@pytest.mark.parametrize(
-    "provider,bad",
-    [
-        ("ntfy", "http://127.0.0.1:8088/my_topic"),
-        ("ntfy", "https://evil.example.com/my_topic"),
-        ("pushplus", "https://evil.example.com/send?token=abcdef1234567890abcd"),
-        ("serverchan", "https://evil.example.com/SCT1234567890.send"),
-        ("bark", "http://127.0.0.1:8088/api/admin"),
-        ("bark", "https://169.254.169.254/latest/meta-data/"),
-        ("bark", "https://evil.example.com/mykey123456"),
-        ("wecom", "https://evil.example.com/cgi-bin/webhook/send?key=123456789012"),
-        ("feishu", "https://evil.example.com/open-apis/bot/v2/hook/123456789012"),
-        ("dingtalk", "https://evil.example.com/robot/send?access_token=123456789012"),
-        (
-            "telegram",
-            "https://evil.example.com/bot123456:AAH_valid_looking_token_12345/sendMessage?chat_id=123456",
-        ),
-    ],
-)
-def test_push_endpoint_rejects_ssrf_and_non_allowlisted_hosts(provider, bad):
-    with pytest.raises(ValueError):
-        event_radar.normalize_push_secret(provider, bad)
-
-
-def test_cross_platform_push_secret_normalization_accepts_all_official_providers():
-    assert event_radar.normalize_push_secret("ntfy", "prism_android_topic_01") == "prism_android_topic_01"
-    assert (
-        event_radar.normalize_push_secret("ntfy", "https://ntfy.sh/prism_android_topic_01")
-        == "prism_android_topic_01"
-    )
-    assert (
-        event_radar.normalize_push_secret(
-            "pushplus", "https://www.pushplus.plus/send?token=1234567890abcdef1234567890abcdef"
-        )
-        == "1234567890abcdef1234567890abcdef"
-    )
-    assert (
-        event_radar.normalize_push_secret("serverchan", "https://sctapi.ftqq.com/SCT1234567890abcdef.send")
-        == "SCT1234567890abcdef"
-    )
-    assert event_radar.normalize_push_secret("bark", "MyDeviceKey_98765432") == "MyDeviceKey_98765432"
-    assert (
-        event_radar.normalize_push_secret("bark", "https://api.day.app/MyDeviceKey_98765432/")
-        == "MyDeviceKey_98765432"
-    )
-    assert (
-        event_radar.normalize_push_secret(
-            "telegram", "123456789:AAH_valid_bot_token_0123456789|-100987654321"
-        )
-        == "123456789:AAH_valid_bot_token_0123456789@-100987654321"
-    )
-
-
 def _ops_headers(monkeypatch, tmp_path) -> dict[str, str]:
     import os
 
@@ -210,107 +219,32 @@ def _ops_headers(monkeypatch, tmp_path) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_radar_push_config_is_ops_only_masks_secret_and_sends_bark_timesensitive_test(
-    client, auth_cookies, monkeypatch, tmp_path
-):
-    sent_requests = []
+async def test_radar_ops_exposes_aggregate_web_push_status_only(client, auth_cookies, monkeypatch, tmp_path):
+    aggregate = {"subscriptions": 2, "enabled_subscriptions": 1, "subscribed_users": 1, "last_sent_at": None}
+    monkeypatch.setattr(web_push, "get_web_push_ops_summary", lambda: aggregate)
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        sent_requests.append(request)
-        return httpx.Response(200, json={"code": 200, "message": "success"})
-
-    class Adapter:
-        def sync_transport(self):
-            return httpx.MockTransport(handler)
-
-        def async_transport(self):
-            return httpx.MockTransport(handler)
-
-        def connect_tls(self, *args):
-            raise AssertionError("not used")
-
-    monkeypatch.setattr(public_network, "_network", None)
-    public_network.install(Adapter())
-
-    # Regular user cookies MUST be rejected on Ops radar endpoints (403)!
-    denied = await client.get(
-        "/api/admin/radar-ops", cookies=auth_cookies, headers={"X-Requested-With": "XMLHttpRequest"}
-    )
+    denied = await client.get("/api/admin/radar-ops", cookies=auth_cookies)
     assert denied.status_code == 403
 
-    ops_hdrs = _ops_headers(monkeypatch, tmp_path)
-    monkeypatch.setattr(event_radar.config, "GEMINI_API_KEY", "")
-    save_resp = await client.put(
-        "/api/admin/radar-ops/push",
-        headers=ops_hdrs,
-        json={
-            "provider": "bark",
-            "secret": "https://api.day.app/BarkTestKey_12345678",
-            "enabled": True,
-            "min_tier": "T0",
-            "bark_level": "timeSensitive",
-            "notify_watchlist": True,
-        },
-    )
-    assert save_resp.status_code == 200, save_resp.text
-    saved = save_resp.json()
-    assert saved["has_secret"] is True
-    assert "BarkTestKey_12345678" not in save_resp.text
-    assert saved["masked_secret"].endswith("5678")
+    ops_headers = _ops_headers(monkeypatch, tmp_path)
+    response = await client.get("/api/admin/radar-ops", headers=ops_headers)
+    assert response.status_code == 200
+    assert response.json()["web_push"] == aggregate
+    assert response.json()["push_channels"] == []
+    assert {"ai", "collector"} <= response.json().keys()
+    assert {"push", "push_providers"}.isdisjoint(response.json())
 
-    test_resp = await client.post("/api/admin/radar-ops/push/test", headers=ops_hdrs)
-    assert test_resp.status_code == 200, test_resp.text
-    assert len(sent_requests) == 1
-    assert str(sent_requests[0].url) == "https://api.day.app/push"
-    import json
+    legacy = await client.put("/api/admin/radar-ops/push", headers=ops_headers, json={})
+    assert legacy.status_code == 404
 
-    body = json.loads(sent_requests[0].content.decode("utf-8"))
-    assert body["device_key"] == "BarkTestKey_12345678"
-    assert body["level"] == "timeSensitive"
-    assert body["group"] == "Prism 风向雷达"
 
-    # Add Android ntfy + Personal WeChat PushPlus channels simultaneously & broadcast test!
-    c_ntfy = await client.post(
-        "/api/admin/radar-ops/push/channels",
-        headers=ops_hdrs,
-        json={
-            "label": "主力安卓手机",
-            "provider": "ntfy",
-            "secret": "prism_android_topic_99",
-            "bark_level": "urgent",
-            "min_tier": "T0",
-            "enabled": True,
-            "notify_watchlist": True,
-        },
-    )
-    assert c_ntfy.status_code == 200, c_ntfy.text
-    assert "prism_android_topic_99" not in c_ntfy.text
+def test_scheduled_briefing_delegates_to_web_push(monkeypatch):
+    briefing = {"id": "briefing-sample", "title": "全球简报", "overview": "国债收益率回落"}
+    dispatch = Mock(return_value=2)
+    monkeypatch.setattr(web_push, "dispatch_global_briefing", dispatch)
 
-    c_wx = await client.post(
-        "/api/admin/radar-ops/push/channels",
-        headers=ops_hdrs,
-        json={
-            "label": "个人微信免装App",
-            "provider": "pushplus",
-            "secret": "abcdef0123456789abcdef0123456789",
-            "bark_level": "markdown",
-            "min_tier": "T0",
-            "enabled": True,
-            "notify_watchlist": True,
-        },
-    )
-    assert c_wx.status_code == 200, c_wx.text
-    assert len(c_wx.json()["push_channels"]) == 3
-
-    sent_requests.clear()
-    multi_test = await client.post("/api/admin/radar-ops/push/test", headers=ops_hdrs)
-    assert multi_test.status_code == 200, multi_test.text
-    assert multi_test.json()["delivered"] == 3
-    hosts = [r.url.host for r in sent_requests]
-    assert hosts == ["api.day.app", "ntfy.sh", "www.pushplus.plus"]
-    ntfy_payload = json.loads(sent_requests[1].content.decode("utf-8"))
-    assert ntfy_payload["topic"] == "prism_android_topic_99"
-    assert ntfy_payload["priority"] == 5
+    assert event_radar.dispatch_briefing_to_channels(briefing) == 2
+    dispatch.assert_called_once_with(briefing)
 
 
 def test_top_level_shell_chrome_and_option_c_brand_contract():
