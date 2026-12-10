@@ -312,3 +312,44 @@ async def test_acknowledge_rejects_invalid_payload(client, ops_headers, content)
     response = await client.post(_ACKNOWLEDGE, headers=ops_headers, content=content)
     assert response.status_code == 422
     assert _by_cluster(build_iteration_digest())["api.server_5xx"]["event_ids"] == [event_id]
+
+
+def test_digest_reports_only_structural_evidence_for_latest_observation():
+    for kind in ("js_error", "api_network_error"):
+        record_diagnostic(kind=kind, version=APP_VERSION, message="private diagnostic message")
+    for feature, status, duration, code in (
+        ("private-feature", "failed", 41, 429),
+        ("market", "slow", 3456, 200),
+    ):
+        record_activity(
+            feature=feature,
+            action="private-action",
+            status=status,
+            duration_ms=duration,
+            meta={"app_version": APP_VERSION, "status_code": code},
+            created_at=int(time.time()) + 1,
+        )
+
+    digest = build_iteration_digest()
+    brief = digest["markdown_brief"]
+    assert "js_error" in brief
+    assert "HTTP 429" in brief
+    assert "market" in brief and "3456 ms" in brief
+    assert "private" not in brief
+    assert iteration_digest.digest_from_snapshot(digest) == digest
+    for cluster in digest["clusters"]:
+        cluster["latest_observation"] = {"kind": "private", "feature": "private", "status_code": "private"}
+    assert "private" not in json.dumps(iteration_digest.digest_from_snapshot(digest))
+
+
+def test_browser_sandbox_signature_keeps_other_js_errors_actionable():
+    message = 'SecurityError: Sandbox access violation: Blocked a frame at "example"'
+    for component, msg in [
+        ("/u.c.b.r.o.w.s.e.r/ucbrowser_script.js", message),
+        ("/static/js/app.market.js", message),
+        ("/u.c.b.r.o.w.s.e.r/ucbrowser_script.js", "ReferenceError: unknown"),
+    ]:
+        record_diagnostic(kind="js_error", version=APP_VERSION, component=component, message=msg)
+    clusters = _by_cluster(build_iteration_digest())
+    assert clusters["frontend.browser_script"]["occurrences"] == 1
+    assert clusters["frontend.runtime_error"]["occurrences"] == 2

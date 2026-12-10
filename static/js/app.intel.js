@@ -1076,7 +1076,7 @@
       '<p class="pa-pwa-feedback" id="paPwaStatus" role="status">' + esc(paState.pushFeedback) + '</p>' +
       '<section class="pa-pwa-card" aria-labelledby="paPwaInstallTitle">' +
         '<div class="pa-pwa-install">' +
-          '<img src="/static/icons/pwa-192.png?v=241" width="42" height="42" alt="">' +
+          '<img src="/static/icons/pwa-192.png?v=242" width="42" height="42" alt="">' +
           '<div><h3 id="paPwaInstallTitle">PWA 应用安装</h3>' +
             '<p class="pa-pwa-note">' + (state.isInstalled ? '已安装 Prism 应用' : '将 Prism 添加到主屏幕或应用列表。') + '</p></div>' +
           (state.canInstall && !state.isInstalled ?

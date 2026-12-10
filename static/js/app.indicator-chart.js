@@ -239,7 +239,7 @@
   }
 
   App.renderKlineChart = function(container, kline) {
-    if (typeof echarts === 'undefined') { container.innerHTML = '图表库未加载'; return; }
+    if (this._waitForKlineLibrary(container, kline)) return;
     if (this._klineChart) { try { this._klineChart.dispose(); } catch (e) {} this._klineChart = null; }
     var subMode = this._klineSubPane || 'macd';
     var hasOscPane = (subMode === 'macd' || subMode === 'kdj' || subMode === 'rsi');

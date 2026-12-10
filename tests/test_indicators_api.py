@@ -776,3 +776,33 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403
     nav_lab = await client.get("/prism?mode=indicators", cookies=reg_cookies, follow_redirects=False)
     assert nav_lab.status_code == 200
+
+
+def test_current_indicator_library_is_read_only_and_failed_upgrade_rolls_back(test_user, monkeypatch):
+    import importlib
+    import sqlite3
+    from contextlib import closing
+
+    from server.database import DB_PATH, get_db
+
+    library = importlib.import_module("server.indicators.router")
+    username = test_user["username"]
+    original = library._insert_builtin
+    with get_db() as db:
+
+        def interrupt(db, username, definition, now):
+            original(db, username, definition, now)
+            raise RuntimeError("interrupted seed")
+
+        monkeypatch.setattr(library, "_insert_builtin", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted seed"):
+            library._ensure_builtin_library(db, username, allow_pro=True)
+        assert not db.execute("SELECT 1 FROM indicators WHERE username=?", [username]).fetchone()
+        assert not db.execute("SELECT 1 FROM indicator_seed_versions WHERE username=?", [username]).fetchone()
+        monkeypatch.setattr(library, "_insert_builtin", original)
+        library._ensure_builtin_library(db, username, allow_pro=True)
+        total = db.total_changes
+        with closing(sqlite3.connect(DB_PATH)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            library._ensure_builtin_library(db, username, allow_pro=True)
+        assert total == db.total_changes

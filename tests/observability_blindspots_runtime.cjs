@@ -153,11 +153,11 @@ function standaloneDiagnostics() {
   assert.equal(event.version, 'v0.30.2');
   assert.equal(event.page, '/futures');
   assert.equal(event.context.mode, 'futures');
-  assert.equal(event.context.client_asset_version, '241');
+  assert.equal(event.context.client_asset_version, '242');
   api.scanUi();
   assert.equal(diagnostics.length, 3, 'unchanged watchdog findings are deduplicated');
   windowEvents.dispatchEvent(Object.assign(new Event('error'), {
-    filename: 'http://localhost/static/js/futures.js?v=241', message: 'Render failed', lineno: 7,
+    filename: 'http://localhost/static/js/futures.js?v=242', message: 'Render failed', lineno: 7,
   }));
   assert.equal(diagnostics.at(-1).context.source, '/static/js/futures.js');
 
@@ -237,7 +237,7 @@ function prismWatchdog() {
   assert.equal(event.version, 'v0.30.2');
   assert.equal(event.context.server_revision, 'synthetic-revision');
   assert.equal(event.context.repair_scope, 'market');
-  assert.equal(event.context.client_asset_version, '241');
+  assert.equal(event.context.client_asset_version, '242');
 }
 
 async function fetchMonitor() {

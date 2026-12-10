@@ -527,7 +527,7 @@ Object.assign(App, {
     if (!payload.markets.length || !payload.boards.length) { this._toast("请至少选择一个市场和一个板块"); return; }
     var sequence = this._scanSelectionSeq = (this._scanSelectionSeq || 0) + 1;
     this._scanCreateBusy = true;
-    this._setScanBusy(true);
+    this._setScanBusy(true, false);
     this._setScanStatus("正在创建后台扫描任务", "running");
     try {
       var r = await this.api("/api/indicators/" + encodeURIComponent(id) + "/scan-jobs", {
@@ -544,7 +544,13 @@ Object.assign(App, {
         this._toast("已接入正在运行的扫描任务");
         return;
       }
-      if (!r.ok || !data.job) throw new Error(data.error || data.detail || "创建任务失败");
+      if (r.status >= 400 && r.status < 500) {
+        this._setScanBusy(false);
+        var reason = typeof data.error === "string" ? data.error : data.detail;
+        this._setScanStatus(typeof reason === "string" ? reason : "创建请求被拒绝（HTTP " + r.status + "）", "unavailable");
+        return;
+      }
+      if (!r.ok || !data.job) throw new Error("创建结果未确认");
       this._scanJobId = data.job.id;
       this._renderScanJob(data.job);
       this._scheduleScanPoll(300);
@@ -552,16 +558,17 @@ Object.assign(App, {
       if (this._trackUiEvent) this._trackUiEvent("market", "screener_start", "indicator", id, payload.scope);
     } catch (e) {
       if (sequence !== this._scanSelectionSeq) return;
-      this._setScanBusy(false);
-      this._setScanStatus("创建请求未确认，请先刷新历史核对后再重试", "unavailable");
+      this._setScanStatus("创建结果未确认，请在最近任务中核对", "unavailable");
+      await this._loadRecentScans({historyOnly:true, sequence:sequence});
+      if (sequence === this._scanSelectionSeq) this._setScanBusy(false);
     } finally { this._scanCreateBusy = false; }
   },
 
-  _setScanBusy: function(busy) {
+  _setScanBusy: function(busy, canCancel) {
     var start = document.getElementById("marketScanStart");
     var cancel = document.getElementById("marketScanCancel");
     if (start) start.disabled = !!busy;
-    if (cancel) cancel.disabled = !busy;
+    if (cancel) cancel.disabled = !busy || canCancel === false;
   },
 
   _setScanStatus: function(text, status) {
@@ -745,13 +752,14 @@ Object.assign(App, {
     } catch (error) { this._toast('取消请求未确认，请读取任务状态后重试'); }
   },
 
-  _loadRecentScans: async function() {
+  _loadRecentScans: async function(options) {
     var el = document.getElementById("marketScanHistory");
     if (!el) return;
     try {
       var r = await this.api("/api/indicators/scan-jobs?limit=8");
       if (!r.ok) return;
       var jobs = (await r.json()).jobs || [];
+      if (options && options.sequence !== this._scanSelectionSeq) return;
       if (!jobs.length) { el.innerHTML = '<div class="market-scan-empty compact">暂无历史任务</div>'; return; }
       var html = "";
       for (var i = 0; i < jobs.length; i++) {
@@ -760,7 +768,7 @@ Object.assign(App, {
         html += '<div class="market-scan-history-item' + (job.id === this._scanJobId ? " active" : "") + '" data-job-id="' + escAttr(job.id) + '"><button type="button" class="market-scan-history-open" onclick="App._openScanJob(' + jobArg + ')"><b>' + esc(this._shortScanIndName(job.indicator_name)) + '</b><span>' + esc(this._scanScopeLabel(job.config)) + " · " + esc(String(job.processed || 0)) + "/" + esc(String(job.total || 0)) + " · 命中 " + esc(String(job.matched || 0)) + '</span></button><button type="button" class="market-scan-history-del" title="删除任务" onclick="App._deleteScanJob(' + jobArg + ',event)">×</button></div>';
       }
       el.innerHTML = html;
-      if (!this._scanJobId) {
+      if (!this._scanJobId && !(options && options.historyOnly)) {
         for (var j = 0; j < jobs.length; j++) {
           if (["queued", "running", "cancelling"].indexOf(jobs[j].status) >= 0) {
             this._scanJobId = jobs[j].id;
