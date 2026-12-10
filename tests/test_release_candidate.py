@@ -96,6 +96,19 @@ def repack(path, items):
     return path
 
 
+def test_pwa_manifest_is_packaged_from_the_selected_commit(source, tmp_path):
+    repo, _ = source
+    path = "static/manifest.webmanifest"
+    write(repo, path, b'{"start_url":"/"}\n')
+    commit = commit_all(repo)
+    result = candidate.build_candidate(repo, commit, tmp_path / "bundle")
+    with tarfile.open(result["archive"], "r:gz") as archive:
+        assert archive.extractfile(path).read() == b'{"start_url":"/"}\n'
+    assert candidate.verify_candidate(
+        Path(result["archive"]), Path(result["manifest"]), expected_commit=commit, repo=repo
+    )["provenance_verified"]
+
+
 def replace_manifest(items, manifest):
     payload = candidate._json_bytes(manifest)
     items[0] = (candidate._tar_info(candidate.MANIFEST_NAME, len(payload), 0o644), payload)
