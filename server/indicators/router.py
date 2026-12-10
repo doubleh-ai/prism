@@ -920,7 +920,7 @@ async def indicator_universe_summary(
 @router.get("/scan-jobs")
 async def indicator_scan_jobs(request: Request, limit: int = 10):
     u = require_auth(request)
-    require_user_feature(u, "quant_screener")
+    require_user_feature(u, "quant_screener", request=request)
     return {"jobs": scanner.list_jobs(u, limit)}
 
 

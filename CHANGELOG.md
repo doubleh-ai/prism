@@ -6,6 +6,12 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.32.2] - 2026-12-10
+
+### Fixed
+
+- 沪深融资总额、北交所拆分和个股结果独立缓存。单路超时保留其余可用数据，MCP 健康探针只在实际缓存命中时更新热延迟。
+- 扫描历史权限拒绝保留在活动记录里，诊断迭代摘要排除预期拒绝。
 - 候选安装包包含 PWA 清单，安装后可从 `/manifest.webmanifest` 读取。
 
 ## [v0.32.1] - 2026-12-10

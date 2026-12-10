@@ -353,3 +353,19 @@ def test_browser_sandbox_signature_keeps_other_js_errors_actionable():
     clusters = _by_cluster(build_iteration_digest())
     assert clusters["frontend.browser_script"]["occurrences"] == 1
     assert clusters["frontend.runtime_error"]["occurrences"] == 2
+
+
+async def test_scan_history_entitlement_denial_is_retained_without_incident(client, auth_cookies, test_user):
+    from server.billing_ops import set_user_feature_flags
+
+    set_user_feature_flags(test_user["username"], {"quant_screener": False})
+    response = await client.get("/api/indicators/scan-jobs", cookies=auth_cookies)
+
+    assert response.status_code == 403
+    with get_db() as db:
+        event = db.execute(
+            "SELECT status, meta_json FROM activity_events WHERE feature='screener' AND action='list_scan_jobs'"
+        ).fetchone()
+    assert event["status"] == "failed"
+    assert json.loads(event["meta_json"])["policy_rejection"] is True
+    assert "api.request_failed" not in _by_cluster(build_iteration_digest())

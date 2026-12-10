@@ -231,6 +231,7 @@ async def test_health_probe_tracks_safe_per_tool_transitions(client, mcp_headers
         "last_latency_ms": None,
         "cold_latency_ms": None,
         "warm_latency_ms": None,
+        "last_cache_hit": None,
         "latency_warning": False,
         "error_code": None,
         "retryable": None,

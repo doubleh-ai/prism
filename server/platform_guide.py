@@ -79,7 +79,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
                 "高频查询按交易阶段调整内存 SWR 的有效期，合并后台刷新并保留原始观测日期与缺数状态。"
                 "配置只读令牌后按交易时段自动预热（PRISM_DISABLE_MCP_WARMER=1 可关闭，维护排空时暂停）。"
                 "每进程每分钟限 360 次工具调用，platform_health_probe 免扣配额。"
-                "platform_health_probe 区分空结果（no_data）、缓存命中（cache_hit）与故障恢复（recovered），返回冷热延迟、800ms 告警与错误可重试标记。"
+                "platform_health_probe 区分空结果（no_data）、缓存命中（cache_hit）与故障恢复（recovered），仅在实际缓存命中时更新热延迟，返回 800ms 告警和错误可重试标记。"
             ),
         ],
     },

@@ -1,11 +1,15 @@
 """Offline financing disclosure, turnover alignment and eligibility tests."""
 
+import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from server import internal_tokens, mcp_provider
 from server.market import margin_flows as flows
+from server.market import swr_cache
 from server.market.clock import MARKET_TZ
 
 
@@ -169,6 +173,8 @@ async def test_market_only_bounded_cache_and_short_history(disclosures):
     calls, _, _ = disclosures
     first = await flows.fetch_margin_and_capital_flows(days=5)
     second = await flows.fetch_margin_and_capital_flows(days=5)
+    assert first.pop("cache_hit") is False
+    assert second.pop("cache_hit") is True
     assert first == second
     assert first["items"] == []
     assert first["market_margin"]["net_change_5d_yi"] == 0.5
@@ -201,7 +207,7 @@ async def test_overlapping_margin_batches_reuse_available_and_noneligible_symbol
     superset = await flows.fetch_margin_and_capital_flows(symbols)
     assert [item["symbol"] for item in superset["items"]] == symbols
     assert superset["unavailable_symbols"] == ["830799"]
-    assert quote_batches == [["600519", "600070"], ["000001", "830799"], ["830799", "510300"]]
+    assert quote_batches == [["600519", "600070"], ["000001", "830799"], ["510300"]]
 
     disclosure_calls = [call.url.params for call in calls if call.url.host == "datacenter-web.eastmoney.com"]
     assert [params["reportName"] for params in disclosure_calls[:2]] == [
@@ -213,7 +219,6 @@ async def test_overlapping_margin_batches_reuse_available_and_noneligible_symbol
         "600070",
         "000001",
         "830799",
-        "830799",
         "510300",
     ]
 
@@ -224,3 +229,86 @@ def test_excluding_bse_preserves_gaps_and_true_zero():
     assert flows._exclude_bse(rows, []) == [(day, {"RZYE": None, "RZRQYE": None})]
     bse = [(day, {"RZYE": 20, "RZRQYE": 20})]
     assert flows._exclude_bse(rows, bse) == [(day, {"RZYE": 0, "RZRQYE": 10})]
+
+
+async def test_market_feed_timeout_keeps_other_data_and_retries_only_missing_feed(disclosures, monkeypatch):
+    calls, _, _ = disclosures
+    original = flows._read_payload
+    wait_for_symbol = asyncio.Event()
+    bse_started = asyncio.Event()
+    upstream_bse_calls = 0
+    tick = 100.0
+    monkeypatch.setattr(swr_cache, "time", SimpleNamespace(monotonic=lambda: tick))
+
+    async def read(client, budget, url, referer, params):
+        nonlocal upstream_bse_calls
+        if params.get("reportName") == "RPTA_WEB_RZRQ_LSSH":
+            upstream_bse_calls += 1
+            bse_started.set()
+            await wait_for_symbol.wait()
+            if upstream_bse_calls == 1:
+                return None
+        if params.get("filter") == '(SCODE="600519")':
+            await bse_started.wait()
+            wait_for_symbol.set()
+        return await original(client, budget, url, referer, params)
+
+    monkeypatch.setattr(flows, "_read_payload", read)
+    tool = flows.fetch_margin_and_capital_flows
+    first, concurrent = await asyncio.wait_for(
+        asyncio.gather(tool(["600519", "600002"]), tool(["600519", "600002"])), timeout=5
+    )
+    assert first == concurrent
+    assert first["status"] == "partial" and first["cache_hit"] is False
+    assert first["market_margin"]["margin_balance_cny"] is None
+    assert first["items"][0]["margin_balance_cny"] == 1000
+    assert first["unavailable_symbols"] == ["600002"]
+    assert upstream_bse_calls == 1
+
+    requests = len(calls)
+    assert (await tool(["600519", "600002"]))["cache_hit"] is True
+    assert len(calls) == requests and upstream_bse_calls == 1
+
+    tick += flows._MISSING_TTL + 1
+    recovered = await tool(["600519"])
+    assert recovered["market_margin"]["margin_balance_cny"] == 2.8e9
+    assert recovered["cache_hit"] is False
+    assert len(calls) == requests + 1 and upstream_bse_calls == 2
+
+
+async def test_margin_mcp_health_reports_three_observed_warm_reads(client, disclosures, monkeypatch):
+    token = "synthetic-acceptance-token-not-a-real-secret"
+    monkeypatch.delenv(internal_tokens.DIRECTORY_ENV, raising=False)
+    monkeypatch.setenv("PRISM_MCP_READ_TOKEN", token)
+    mcp_provider.reset_tool_telemetry_for_tests()
+    headers = {"Authorization": f"Bearer {token}"}
+    tool = "margin_and_capital_flows"
+    calls, _, _ = disclosures
+
+    async def call(name, **arguments):
+        response = await client.post(
+            "/api/internal/mcp/call", headers=headers, json={"name": name, "arguments": arguments}
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["ok"] is True
+        return payload["data"]
+
+    async def read_health():
+        health = await call("platform_health_probe")
+        return next(row for row in health["tools"] if row["name"] == tool)
+
+    market_only = await call(tool)
+    assert market_only["market_margin"]["status"] == "available"
+    assert (await read_health())["status"] == "healthy"
+
+    cold = await call(tool, symbols=["600519"])
+    assert cold["cache_hit"] is False
+    assert (await read_health())["warm_latency_ms"] is None
+    requests = len(calls)
+    for _ in range(3):
+        result = await call(tool, symbols=["600519"])
+        row = await read_health()
+        assert row["status"] == "cache_hit" and row["last_cache_hit"] is True
+        assert row["warm_latency_ms"] <= 800
+        assert result["cache_hit"] is True and len(calls) == requests

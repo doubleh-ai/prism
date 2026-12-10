@@ -37,7 +37,9 @@ _SSE_LIST_CACHE_SECONDS = 3600
 _CACHE_LIMIT = 2048
 _CACHE: OrderedDict[tuple, tuple[float, object]] = OrderedDict()
 _CACHE_LOCK = Lock()
-_MARKET_MARGIN_CACHE = AsyncSWRCache()
+_MARKET_DISCLOSURE_CACHE = AsyncSWRCache()
+_MISSING_TTL = 30.0
+_UPSTREAM_ERRORS = (httpx.HTTPError, TimeoutError)
 _SYMBOL_MARGIN_CACHE = AsyncSWRCache()
 _PUBLIC_ASYNC_CLIENT = public_network.async_client
 
@@ -78,7 +80,7 @@ async def _read_payload(client, budget, url, referer, params):
         async with (
             asyncio.timeout_at(budget.deadline),
             budget.slots,
-            asyncio.timeout(3.5),
+            asyncio.timeout(2.75),
             client.stream("GET", url, params=params, headers={"Referer": referer}) as response,
         ):
             response.raise_for_status()
@@ -117,9 +119,9 @@ async def _read_payload(client, budget, url, referer, params):
 
 async def _current_quotes(codes):
     try:
-        async with asyncio.timeout(4):
+        async with asyncio.timeout(1.5):
             return await market_thermometer.fetch_autopilot_quotes(codes)
-    except TimeoutError:
+    except _UPSTREAM_ERRORS:
         return {}
 
 
@@ -276,9 +278,9 @@ async def _historical_turnover(client, budget, symbol, day):
     exchange = _exchange(symbol)
     if exchange in {"SH", "SZ"}:
         try:
-            async with asyncio.timeout_at(budget.deadline), budget.slots:
+            async with asyncio.timeout_at(budget.deadline), budget.slots, asyncio.timeout(2.75):
                 amounts, source_url = await fetch_exchange_daily_turnover(symbol, exchange)
-        except TimeoutError:
+        except _UPSTREAM_ERRORS:
             amounts, source_url = {}, None
         amount = amounts.get(day)
         if amount is not None:
@@ -438,16 +440,18 @@ async def fetch_margin_and_capital_flows(symbols: list[str] | None = None, days:
         market_thermometer.fetch_autopilot_quotes,
         _read_payload,
     )
-    _, _, anchor, market = await _MARKET_MARGIN_CACHE.get_or_fetch(
-        (days, today, sources),
-        fresh_ttl=300.0,
-        swr_ttl=3600.0,
-        loader=lambda: _collect_market_margin(days, today),
-        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
-        mark_cached=False,
-        can_cache=lambda bundle: bundle[3]["status"] == "available",
-    )
-    items = await _read_symbol_margins(codes, days, anchor, today, sources) if codes else []
+    async with asyncio.TaskGroup() as reads:
+        bse_read = reads.create_task(_read_market_disclosure(days, today, sources, bse_only=True))
+        totals = await _read_market_disclosure(days, today, sources, bse_only=False)
+        rows = totals["rows"]
+        anchor = rows[0][0] if rows and (today - rows[0][0]).days <= 7 else None
+        items = await _read_symbol_margins(codes, days, anchor, today, sources) if codes else []
+    bse = bse_read.result()
+    market = _market_margin(_exclude_bse(rows, bse["rows"]), today)
+    symbol_hits = [item.pop("cache_hit", False) for item in items]
+    for item in items:
+        item.pop("cached", None)
+    cache_hit = bool(totals.get("cache_hit") and bse.get("cache_hit") and all(symbol_hits))
     unavailable = [row["symbol"] for row in items if row["status"] == "unavailable"]
     if market["status"] == "available" and not unavailable:
         status = "available"
@@ -457,6 +461,7 @@ async def fetch_margin_and_capital_flows(symbols: list[str] | None = None, days:
         status = "unavailable"
     return {
         "status": status,
+        "cache_hit": cache_hit,
         "timezone": "Asia/Shanghai",
         "days": days,
         "market_margin": market,
@@ -475,19 +480,24 @@ async def fetch_margin_and_capital_flows(symbols: list[str] | None = None, days:
     }
 
 
-async def _collect_market_margin(days, today):
-    slots = _RequestBudget(asyncio.Semaphore(2), asyncio.get_running_loop().time() + 22)
-    async with (
-        public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client,
-        asyncio.TaskGroup() as reads,
-    ):
-        totals_read = reads.create_task(_disclosures(client, slots, symbol=None, size=days + 1, today=today))
-        bse_read = reads.create_task(
-            _disclosures(client, slots, symbol=None, size=days + 1, today=today, bse_only=True)
-        )
-    totals, bse = totals_read.result(), bse_read.result()
-    anchor = totals[0][0] if totals and (today - totals[0][0]).days <= 7 else None
-    return totals, bse, anchor, _market_margin(_exclude_bse(totals, bse), today)
+async def _read_market_disclosure(days, today, sources, *, bse_only):
+    async def load():
+        budget = _RequestBudget(asyncio.Semaphore(1), asyncio.get_running_loop().time() + 4)
+        async with public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client:
+            rows = await _disclosures(
+                client, budget, symbol=None, size=days + 1, today=today, bse_only=bse_only
+            )
+        return {"rows": rows}
+
+    return await _MARKET_DISCLOSURE_CACHE.get_or_fetch(
+        (bse_only, days, today, sources),
+        fresh_ttl=300.0,
+        swr_ttl=3600.0,
+        loader=load,
+        allow_background_refresh=public_network.async_client is _PUBLIC_ASYNC_CLIENT,
+        can_cache=lambda part: bool(part["rows"] and _amount(part["rows"][0][1].get("RZYE")) is not None),
+        failure_ttl=_MISSING_TTL,
+    )
 
 
 async def _read_symbol_margins(codes, days, anchor, today, sources):
@@ -526,8 +536,7 @@ async def _read_symbol_margins(codes, days, anchor, today, sources):
                     swr_ttl=_CACHE_SECONDS,
                     loader=lambda code=code: load(code),
                     allow_background_refresh=False,
-                    mark_cached=False,
-                    can_cache=lambda item: item["status"] in {"available", "not_margin_eligible"},
+                    failure_ttl=_MISSING_TTL,
                 )
             )
             for code in codes
@@ -536,7 +545,7 @@ async def _read_symbol_margins(codes, days, anchor, today, sources):
 
 
 async def _collect_symbol_margins(codes, days, anchor, today):
-    slots = _RequestBudget(asyncio.Semaphore(16), asyncio.get_running_loop().time() + 22)
+    slots = _RequestBudget(asyncio.Semaphore(20), asyncio.get_running_loop().time() + 15)
     async with (
         public_network.async_client(timeout=2.5, headers={"User-Agent": "Mozilla/5.0"}) as client,
         asyncio.TaskGroup() as reads,

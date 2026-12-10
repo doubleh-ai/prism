@@ -911,6 +911,7 @@ class _ToolTelemetry:
     cold_latency_ms: float | None = None
     warm_latency_ms: float | None = None
     error_code: str | None = None
+    last_cache_hit: bool | None = None
 
     def snapshot(self, name: str) -> dict:
         return {
@@ -923,6 +924,7 @@ class _ToolTelemetry:
             "last_latency_ms": self.last_latency_ms,
             "cold_latency_ms": self.cold_latency_ms,
             "warm_latency_ms": self.warm_latency_ms,
+            "last_cache_hit": self.last_cache_hit,
             "latency_warning": self.last_latency_ms is not None
             and self.last_latency_ms > _LATENCY_WARNING_MS,
             "error_code": self.error_code,
@@ -1029,6 +1031,14 @@ def _is_normal_etf_flow_lag(data: dict) -> bool:
     return True
 
 
+def _is_cache_hit(data) -> bool:
+    return isinstance(data, dict) and (
+        data.get("cached") is True
+        or data.get("cache_hit") is True
+        or (bool(data.get("symbol_count")) and data.get("cache_hit_count") == data["symbol_count"])
+    )
+
+
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
     if isinstance(data, list) and not data:
         if tool_name == "circle_public_intel":
@@ -1041,11 +1051,7 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
             and not (tool_name == "etf_share_flows" and _is_normal_etf_flow_lag(data))
         ):
             return "degraded", "stale_data"
-        cache_hit = (
-            data.get("cached") is True
-            or data.get("cache_hit") is True
-            or (bool(data.get("symbol_count")) and data.get("cache_hit_count") == data["symbol_count"])
-        )
+        cache_hit = _is_cache_hit(data)
         if status == "partial":
             if cache_hit:
                 return "cache_hit", None
@@ -1065,6 +1071,7 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
                 data.get("items") == []
                 and not data.get("checked_symbols")
                 and not data.get("unavailable_symbols")
+                and not _has_partial_payload(data)
             )
         ):
             return "no_data", "no_data"
@@ -1073,25 +1080,26 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
     return "healthy", None
 
 
-def _record_telemetry(name: str, started: float, status: str, error_code: str | None) -> None:
+def _record_telemetry(
+    name: str, started: float, status: str, error_code: str | None, *, cache_hit: bool = False
+) -> None:
     latency = (time.monotonic() - started) * 1000
     rounded = round(latency, 3)
     with _telemetry_lock:
         record = _telemetry.setdefault(name, _ToolTelemetry())
         record.last_call_at = int(time.time())
-        cache_hit = status == "cache_hit"
+        record.last_cache_hit = cache_hit if error_code != "rate_limited" else None
         if record.status in _RECOVERABLE_STATES and (
-            status == "healthy" or (cache_hit and record.error_code == "rate_limited")
+            status == "healthy" or (status == "cache_hit" and record.error_code == "rate_limited")
         ):
             status = "recovered"
         # A rejected request has latency and a status but no sensor read.
         if error_code != "rate_limited":
-            was_read = record.cold_latency_ms is not None or record.warm_latency_ms is not None
             if status in {"healthy", "recovered", "cache_hit", "degraded"}:
                 record.last_success_at = record.last_call_at
             if not cache_hit and record.cold_latency_ms is None:
                 record.cold_latency_ms = rounded
-            if cache_hit or (was_read and status in {"healthy", "recovered", "degraded"}):
+            if cache_hit and status in {"healthy", "recovered", "cache_hit", "degraded"}:
                 record.warm_latency_ms = rounded
         record.calls += 1
         record.total_latency_ms += latency
@@ -1446,7 +1454,7 @@ async def _execute(call: ToolCall) -> dict:
         _record_telemetry(call.name, started, "error", "unavailable")
         return _tool_error("unavailable", "MCP 工具数据暂不可用")
     status, error_code = _observe_result(data, call.name)
-    _record_telemetry(call.name, started, status, error_code)
+    _record_telemetry(call.name, started, status, error_code, cache_hit=_is_cache_hit(data))
     return {"ok": True, "tool": call.name, "data": data}
 
 
