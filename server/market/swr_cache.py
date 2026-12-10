@@ -47,7 +47,7 @@ class AsyncSWRCache:
         with _REGISTRY_LOCK:
             _CACHES.add(self)
 
-    def _start(self, key, flight_key, loader, can_cache, *, background):
+    def _start(self, key, flight_key, loader, can_cache, failure_ttl, *, background):
         loop, manager, _ = flight_key
         # Refreshes outlive the caller's lease and may only start while accepting work.
         context = Context() if background else None
@@ -70,7 +70,9 @@ class AsyncSWRCache:
                 started = time.monotonic()
                 value = await loader()
                 if _usable(value) and (can_cache is None or can_cache(value)):
-                    saved = (started, deepcopy(value))
+                    saved = (started, deepcopy(value), None)
+                elif failure_ttl and not background:
+                    saved = (time.monotonic(), deepcopy(value), failure_ttl)
                 return value
 
         def completed(task):
@@ -114,24 +116,30 @@ class AsyncSWRCache:
         allow_background_refresh: bool = True,
         mark_cached: bool = True,
         can_cache=None,
+        failure_ttl: float = 0,
     ):
-        """Return a copied result and refresh stale entries up to the total SWR age limit."""
+        """Return a copy, refreshing stale results within the SWR age limit.
+
+        A positive failure_ttl briefly caches an unusable foreground result.
+        An unusable refresh leaves the last usable value in place.
+        """
         with self._lock:
             entry = self._entries.get(key)
             age = time.monotonic() - entry[0] if entry is not None else float("inf")
-            if entry is not None and age <= max(fresh_ttl, swr_ttl):
+            limit = entry[2] if entry is not None and entry[2] is not None else max(fresh_ttl, swr_ttl)
+            if entry is not None and age <= limit:
                 self._entries.move_to_end(key)
-                if age > fresh_ttl and allow_background_refresh:
+                if entry[2] is None and age > fresh_ttl and allow_background_refresh:
                     flight_key = (asyncio.get_running_loop(), get_manager(), key)
                     if flight_key not in self._inflight:
-                        self._start(key, flight_key, loader, can_cache, background=True)
+                        self._start(key, flight_key, loader, can_cache, failure_ttl, background=True)
                 cached = True
             else:
                 cached = False
                 flight_key = (asyncio.get_running_loop(), get_manager(), key)
                 flight = self._inflight.get(flight_key)
                 if flight is None:
-                    flight = self._start(key, flight_key, loader, can_cache, background=False)
+                    flight = self._start(key, flight_key, loader, can_cache, failure_ttl, background=False)
                 flight.waiters += 1
 
         if cached:

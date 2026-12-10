@@ -547,7 +547,9 @@ class ActivityMiddleware(BaseHTTPMiddleware):
             }
             if diagnostic_recorded:
                 meta["diagnostic_recorded"] = True
-            if expected_policy_rejection:
+            if expected_policy_rejection or (
+                response.status_code == 403 and getattr(request.state, "feature_access_denied", False) is True
+            ):
                 meta["policy_rejection"] = True
             ops_principal = getattr(request.state, "ops_principal", "")
             if ops_principal:

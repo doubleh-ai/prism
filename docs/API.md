@@ -251,9 +251,11 @@ degraded result is `recovered`.
 
 Per-tool telemetry reports `calls`, `last_success_at`, `latency_ms` (the same
 value as `last_latency_ms`), `avg_latency_ms`, `cold_latency_ms` (first non-cache
-read) and `warm_latency_ms` (latest cache hit or subsequent healthy or degraded
-read). Quota rejections leave the latest successful read and the cold and warm
-read latencies intact.
+read), and `warm_latency_ms` (latest successful read served from the cache,
+including stale cached data). `last_cache_hit` identifies whether the latest
+call used the cache and is null before the first call or on quota rejection.
+Quota rejections leave the latest successful read and the cold and warm read
+latencies intact.
 `latency_warning` is true when the latest latency exceeds 800 ms. `error_code`
 is a bounded public code. `retryable` is null without an error, true for
 `timeout`, `unavailable`, `upstream_error`, `rate_limited`, `stale_data`,

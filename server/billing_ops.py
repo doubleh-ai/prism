@@ -238,8 +238,10 @@ def has_user_feature(username: str | None, feature_key: str) -> bool:
     return bool(get_user_features(username).get(feature_key, False))
 
 
-def require_user_feature(username: str | None, feature_key: str) -> None:
+def require_user_feature(username: str | None, feature_key: str, *, request: Request | None = None) -> None:
     if not has_user_feature(username, feature_key):
+        if request is not None:
+            request.state.feature_access_denied = True
         label = next((d["label"] for d in USER_FEATURE_DEFS if d["key"] == feature_key), feature_key)
         raise HTTPException(
             status_code=403,

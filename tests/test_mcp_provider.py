@@ -1086,6 +1086,7 @@ async def test_health_probe_only_reports_aggregate_diagnostics(client, mcp_heade
                 "last_latency_ms": None,
                 "cold_latency_ms": None,
                 "warm_latency_ms": None,
+                "last_cache_hit": None,
                 "latency_warning": False,
                 "error_code": None,
                 "retryable": None,
@@ -1447,7 +1448,7 @@ async def test_large_futures_term_structure_reports_health_probe_lifecycle(
         None,
         103,
     )
-    assert (recovered["cold_latency_ms"], recovered["warm_latency_ms"], recovered["calls"]) == (350, 15, 4)
+    assert (recovered["cold_latency_ms"], recovered["warm_latency_ms"], recovered["calls"]) == (350, 10, 4)
 
 
 @pytest.mark.parametrize(
@@ -1511,7 +1512,7 @@ async def test_tool_latency_and_recovery(client, mcp_headers, monkeypatch, outco
     await call_tool(client, mcp_headers, tool, arguments)
     recovered = await health()
     assert (recovered["status"], recovered["error_code"], recovered["retryable"]) == ("recovered", None, None)
-    assert recovered["cold_latency_ms"] == 800 and recovered["warm_latency_ms"] == 15
+    assert recovered["cold_latency_ms"] == 800 and recovered["warm_latency_ms"] is None
     assert recovered["last_success_at"] == 102 and recovered["latency_warning"] is False
 
 
@@ -1592,11 +1593,49 @@ async def test_health_probe_is_exempt_from_quota_and_tracks_recovery(
         None,
         None,
     )
-    assert recovered["last_success_at"] == clock.wall and recovered["warm_latency_ms"] == 10
+    assert recovered["last_success_at"] == clock.wall and recovered["warm_latency_ms"] == (
+        10 if recovery_cache_hit else None
+    )
     assert mcp_provider.get_mcp_ops_summary()["rate_limit"]["recent_1m_calls"] == 1
 
 
-async def test_health_probe_records_warm_latency_for_stale_reads(client, mcp_headers, monkeypatch):
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "expected_error"),
+    [
+        ({"status": "unavailable"}, "no_data", "no_data"),
+        ({"status": "available", "stale": True}, "degraded", "stale_data"),
+    ],
+)
+async def test_cache_hit_after_rate_limit_preserves_unavailability(
+    client, mcp_headers, monkeypatch, outcome, expected_status, expected_error
+):
+    tool = "margin_and_capital_flows"
+    arguments = {"symbols": ["600519"]}
+
+    async def read(**_):
+        return {**outcome, "cache_hit": True}
+
+    monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
+    monkeypatch.setattr(mcp_provider, "_admit_call", lambda: False)
+    rejected = await client.post(
+        f"{PREFIX}/call", headers=mcp_headers, json={"name": tool, "arguments": arguments}
+    )
+    assert rejected.json()["error"]["code"] == "rate_limited"
+
+    monkeypatch.setattr(mcp_provider, "_admit_call", lambda: True)
+    await call_tool(client, mcp_headers, tool, arguments)
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    row = next(row for row in probe["tools"] if row["name"] == tool)
+    assert (row["status"], row["error_code"]) == (expected_status, expected_error)
+    assert row["last_cache_hit"] is True
+    if expected_status == "no_data":
+        assert row["last_success_at"] is None and row["warm_latency_ms"] is None
+
+
+@pytest.mark.parametrize("cache_hit", [False, True])
+async def test_health_probe_records_warm_latency_only_for_cached_stale_reads(
+    client, mcp_headers, monkeypatch, cache_hit
+):
     tool = "ashare_quotes"
     clock = SimpleNamespace(ticks=20.0)
     monkeypatch.setattr(mcp_provider, "time", SimpleNamespace(monotonic=lambda: clock.ticks, time=time.time))
@@ -1605,7 +1644,7 @@ async def test_health_probe_records_warm_latency_for_stale_reads(client, mcp_hea
     async def read(symbols):
         stale, duration = next(outcomes)
         clock.ticks += duration
-        return {symbols[0]: {"price": 1}, "stale": stale}
+        return {symbols[0]: {"price": 1}, "stale": stale, "cache_hit": stale and cache_hit}
 
     monkeypatch.setitem(mcp_provider._TOOLS, tool, replace(mcp_provider._TOOLS[tool], read=read))
     for _ in range(2):
@@ -1614,7 +1653,7 @@ async def test_health_probe_records_warm_latency_for_stale_reads(client, mcp_hea
     probe = await call_tool(client, mcp_headers, "platform_health_probe")
     health = next(row for row in probe["tools"] if row["name"] == tool)
     assert (health["status"], health["error_code"]) == ("degraded", "stale_data")
-    assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == 12
+    assert health["cold_latency_ms"] == 350 and health["warm_latency_ms"] == (12 if cache_hit else None)
 
 
 async def test_quiet_circle_remains_healthy_in_probe_and_ops_summary(client, mcp_headers):
