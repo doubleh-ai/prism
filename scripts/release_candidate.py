@@ -213,7 +213,7 @@ def allowed_path(path: str) -> bool:
         or filename in {"secret_key", "credentials", "credentials.json"}
     ):
         return False
-    if path in TOP_FILES or path in BUILTIN_FILES:
+    if path in TOP_FILES or path in BUILTIN_FILES or path == "static/manifest.webmanifest":
         return True
     return (
         (parts[0] == "server" and path.endswith(".py"))

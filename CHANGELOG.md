@@ -6,6 +6,8 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 候选安装包包含 PWA 清单，安装后可从 `/manifest.webmanifest` 读取。
+
 ## [v0.32.1] - 2026-12-10
 
 ### Fixed
