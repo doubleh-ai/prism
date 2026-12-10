@@ -1210,14 +1210,31 @@ Object.assign(App, {
       ? {rise:'#ef5350', fall:'#26a69a', up:'#ef5350', dn:'#26a69a', ma1:'#fbbf24', ma2:'#a78bfa', grid:'#202228', axl:'#282a32', txt:'#706c64', cross:'#706c64', tipBg:'#18191e', tipBd:'#282a32', tipTxt:'#d8d5cd', zoomBd:'#282a32', zoomFill:'#202228'}
       : {rise:'#d6332f', fall:'#1f9d83', up:'#d6332f', dn:'#1f9d83', ma1:'#cf8a3a', ma2:'#7c5fd0', grid:'#d2cec3', axl:'#c8c2b4', txt:'#8a8478', cross:'#9d9890', tipBg:'#ffffff', tipBd:'#e2e0da', tipTxt:'#1c1a16', zoomBd:'#d5d2cb', zoomFill:'#ebe9e4'};
   },
-  renderKlineChart: function(container, kline) {
-    if (typeof echarts === 'undefined') {
-      var retrySelf = this;
-      setTimeout(function() {
-        if (retrySelf._currentTicker === ticker) retrySelf._renderKline(ticker, period);
-      }, 100);
-      return;
+  _waitForKlineLibrary: function(container, kline) {
+    if (typeof echarts !== 'undefined') {
+      this._pendingKlineRender = null;
+      return false;
     }
+    if (document.readyState === 'complete') {
+      container.textContent = '图表库未加载';
+      return true;
+    }
+    if (!this._pendingKlineRender) {
+      window.addEventListener('load', () => {
+        var pending = this._pendingKlineRender;
+        this._pendingKlineRender = null;
+        if (pending && pending.container.isConnected) {
+          pending.container.textContent = '';
+          this.renderKlineChart(pending.container, pending.kline);
+        }
+      }, {once:true});
+    }
+    this._pendingKlineRender = {container:container, kline:kline};
+    container.textContent = '加载图表中…';
+    return true;
+  },
+  renderKlineChart: function(container, kline) {
+    if (this._waitForKlineLibrary(container, kline)) return;
     if (this._klineChart) { try { this._klineChart.dispose(); } catch (e) {} this._klineChart = null; }
     var chart = echarts.init(container, null, {renderer: 'canvas'});
     this._klineChart = chart;

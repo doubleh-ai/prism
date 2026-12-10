@@ -11,7 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from ..auth import require_active_account, require_auth
-from ..billing_ops import has_user_feature, require_user_feature
+from ..billing_ops import get_user_features, require_user_feature
 from ..config import RATE_EXPLAIN_PER_MIN
 from ..database import check_rate_limit, get_db
 from ..work_lifecycle import get_manager
@@ -452,7 +452,8 @@ _QUANT_PRO_BUILTIN_NAMES = frozenset(d["name"] for d in BUILTIN if int(d.get("se
 
 
 def _has_quant_formula_access(username: str) -> bool:
-    return has_user_feature(username, "quant_screener") or has_user_feature(username, "indicator_lab")
+    features = get_user_features(username)
+    return features["quant_screener"] or features["indicator_lab"]
 
 
 def _require_quant_formula_access(username: str) -> None:
@@ -460,43 +461,44 @@ def _require_quant_formula_access(username: str) -> None:
         require_user_feature(username, "indicator_lab")
 
 
-def _ensure_builtin_library(db, username):
-    """Seed new accounts and backfill newly released templates according to feature grants."""
-    allow_pro = _has_quant_formula_access(username)
+def _ensure_builtin_library(db, username, *, allow_pro=None):
+    """Read-only for current libraries. Publish all missing templates and their version atomically."""
+    if allow_pro is None:
+        allow_pro = _has_quant_formula_access(username)
     max_ver = INDICATOR_SEED_VERSION if allow_pro else 1
-    eligible = [d for d in BUILTIN if int(d.get("seed_version") or 0) <= max_ver]
-
-    count = db.execute("SELECT COUNT(*) FROM indicators WHERE username=?", [username]).fetchone()[0]
-    seed_row = db.execute(
-        "SELECT version FROM indicator_seed_versions WHERE username=?", [username]
-    ).fetchone()
-    current = int(seed_row["version"] or 0) if seed_row else 0
-
-    if seed_row is None and count == 0:
-        pending = eligible
-    else:
-        pending = [
-            definition for definition in eligible if int(definition.get("seed_version") or 0) > current
-        ]
+    version_sql = "SELECT version FROM indicator_seed_versions WHERE username=?"
+    seed = db.execute(version_sql, [username]).fetchone()
+    if seed and seed["version"] >= max_ver:
+        return
 
     now = int(time.time())
-    for definition in pending:
-        exists = db.execute(
-            "SELECT 1 FROM indicators WHERE username=? AND name=?",
-            [username, definition["name"]],
-        ).fetchone()
-        if not exists:
-            _insert_builtin(db, username, definition, now)
-
-    new_ver = max(current, max_ver)
-    db.execute(
-        """
-        INSERT INTO indicator_seed_versions(username,version,updated_at)
-        VALUES(?,?,?)
-        ON CONFLICT(username) DO UPDATE SET version=excluded.version,updated_at=excluded.updated_at
-        """,
-        [username, new_ver, now],
-    )
+    db.execute("SAVEPOINT seed_indicators")
+    try:
+        # Take the writer lock before rechecking: another request may have finished the upgrade.
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO indicator_seed_versions(username,version,updated_at) VALUES (?,0,?)",
+            [username, now],
+        ).rowcount
+        current = db.execute(version_sql, [username]).fetchone()["version"]
+        if current < max_ver:
+            existing = {
+                r["name"] for r in db.execute("SELECT name FROM indicators WHERE username=?", [username])
+            }
+            fresh = inserted and not existing
+            for definition in BUILTIN:
+                version = int(definition.get("seed_version") or 0)
+                if version <= max_ver and (fresh or version > current) and definition["name"] not in existing:
+                    _insert_builtin(db, username, definition, now)
+                    existing.add(definition["name"])
+            db.execute(
+                "UPDATE indicator_seed_versions SET version=?,updated_at=? WHERE username=?",
+                [max_ver, now, username],
+            )
+    except BaseException:
+        db.execute("ROLLBACK TO seed_indicators")
+        raise
+    finally:
+        db.execute("RELEASE seed_indicators")
 
 
 def _coerce_num(value):
@@ -797,11 +799,11 @@ async def translate_endpoint(req: TranslateRequest, request: Request):
 
 
 @router.get("")
-async def list_indicators(request: Request):
+def list_indicators(request: Request):
     u = require_auth(request)
     allow_pro = _has_quant_formula_access(u)
     with get_db() as db:
-        _ensure_builtin_library(db, u)
+        _ensure_builtin_library(db, u, allow_pro=allow_pro)
         rows = db.execute(
             "SELECT * FROM indicators WHERE username=? ORDER BY updated_at DESC", [u]
         ).fetchall()

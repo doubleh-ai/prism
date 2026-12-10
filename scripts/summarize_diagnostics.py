@@ -44,6 +44,9 @@ def _legacy_activity_rows(requests: list, version: str | None) -> list[dict]:
         activity.append(
             {
                 "cluster_id": cluster,
+                "feature": row.get("feature"),
+                "duration_ms": row.get("duration_ms"),
+                "status_code": status,
                 "created_at": row["created_at"],
                 "is_current": version is not None and meta.get("app_version") == version,
             }
@@ -79,6 +82,9 @@ def _from_legacy_bundle(bundle: dict) -> dict:
                 "version": version if row.get("version") == version else None,
                 "gap_code": context.get("gap_code") if isinstance(context, dict) else None,
                 "provider_failure": provider_failure,
+                "uc_sandbox": row.get("component") == "/u.c.b.r.o.w.s.e.r/ucbrowser_script.js"
+                and isinstance(message, str)
+                and message.startswith("SecurityError: Sandbox access violation: Blocked a frame "),
             }
         )
     return summarize_iteration_rows(

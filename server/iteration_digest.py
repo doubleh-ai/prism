@@ -64,6 +64,12 @@ _CLUSTERS = {
         "运行执行失败、输出提前终止或达到预算上限。",
         "在 `server/agent/runtime.py` 与 `server/agent/diagnostic_delivery.py` 核查终态与输出保存。",
     ),
+    "frontend.browser_script": (
+        "P2",
+        "浏览器注入脚本访问受限",
+        "UC 浏览器注入的脚本访问了受沙箱保护的跨域窗口。",
+        "在 `static/js/app.diagnostics.js` 核对脚本来源与错误类型，并保留页面沙箱。",
+    ),
     "frontend.runtime_error": (
         "P1",
         "浏览器脚本或渲染异常",
@@ -138,8 +144,10 @@ _VERSION_LABELS = {
 }
 
 
-def _diagnostic_cluster(row: sqlite3.Row | dict[str, Any]) -> str:
+def _diagnostic_cluster(row: dict[str, Any]) -> str:
     kind = row["kind"]
+    if kind == "js_error" and row.get("uc_sandbox"):
+        return "frontend.browser_script"
     if kind == "agent_quality_friction" and isinstance(row["gap_code"], str):
         return _FRICTION_CLUSTERS.get(row["gap_code"], "diagnostics.other_anomaly")
     if kind in {"server_native_run_failed", "server_native_run_incomplete"}:
@@ -162,12 +170,12 @@ def _activity_rows(connection: sqlite3.Connection, include_historical: bool, lim
     # activity rows without a version use the deployment/start time as a hint.
     return connection.execute(
         """WITH activity AS (
-                SELECT id, created_at, status, username, feature,
+                SELECT id, created_at, status, username, feature, duration_ms,
                        CASE WHEN json_valid(meta_json) THEN meta_json ELSE '{}' END AS meta
                 FROM activity_events
                 WHERE id > ? AND (status IN ('failed', 'slow') OR duration_ms >= ?)
             ), classified AS (
-                SELECT id, created_at,
+                SELECT id, created_at, feature, duration_ms, json_extract(meta, '$.status_code') AS status_code,
                        COALESCE(json_extract(meta, '$.app_version') = ?, created_at >= ?) AS is_current,
                        CASE
                            WHEN json_extract(meta, '$.diagnostic_recorded') = 1 THEN NULL
@@ -181,7 +189,7 @@ def _activity_rows(connection: sqlite3.Connection, include_historical: bool, lim
                        END AS cluster_id
                 FROM activity
             )
-            SELECT created_at, is_current, cluster_id FROM classified
+            SELECT created_at, is_current, cluster_id, feature, duration_ms, status_code FROM classified
             WHERE cluster_id IS NOT NULL AND (? OR is_current)
             ORDER BY created_at DESC, id DESC LIMIT ?""",
         [
@@ -193,6 +201,61 @@ def _activity_rows(connection: sqlite3.Connection, include_historical: bool, lim
             limit,
         ],
     ).fetchall()
+
+
+# Only publish known module names; historical activity and imported bundles can contain arbitrary text.
+_ACTIVITY_MODULES = frozenset(
+    [
+        "admin",
+        "analysis",
+        "api",
+        "auth",
+        "chat",
+        "conversation",
+        "copilot",
+        "feedback",
+        "futures",
+        "graph",
+        "indicator",
+        "industry",
+        "intel",
+        "journal",
+        "lhb",
+        "market",
+        "mcp",
+        "model",
+        "preferences",
+        "private_agent",
+        "radar",
+        "release",
+        "report",
+        "research",
+        "screener",
+        "watchlist",
+    ]
+)
+
+
+def _safe_observation(cluster_id: str, fields: dict) -> dict:
+    result = {}
+    kind = fields.get("kind")
+    if (
+        isinstance(kind, str)
+        and _DIAGNOSTIC_CLUSTERS.get(kind) == cluster_id
+        and cluster_id in {"frontend.runtime_error", "api.request_failed"}
+    ):
+        return {"kind": kind}
+    if cluster_id in {"api.request_failed", "api.slow_request"}:
+        feature = fields.get("feature")
+        if isinstance(feature, str) and feature in _ACTIVITY_MODULES:
+            result["feature"] = feature
+        status = fields.get("status_code")
+        if type(status) is int and 100 <= status <= 599:
+            result["status_code"] = status
+        duration = fields.get("duration_ms")
+        if type(duration) is int and 0 <= duration <= _MAX_SQLITE_INT:
+            result["duration_ms"] = duration
+    return result
 
 
 def _markdown_brief(summary: dict, clusters: list[dict]) -> str:
@@ -215,6 +278,14 @@ def _markdown_brief(summary: dict, clusters: list[dict]) -> str:
                 f"  - {item['suggested_action']}",
             ]
         )
+        obs = item.get("latest_observation", {})
+        details = [obs[k] for k in ("kind", "feature") if k in obs]
+        if "status_code" in obs:
+            details.append(f"HTTP {obs['status_code']}")
+        if "duration_ms" in obs:
+            details.append(f"{obs['duration_ms']} ms")
+        if details:
+            lines.append("  - 最近一次观测：" + " · ".join(details))
     return "\n".join(lines)
 
 
@@ -256,6 +327,8 @@ def build_iteration_digest(
     limit = max(1, min(_MAX_DIGEST_ROWS, limit))
     diagnostics = connection.execute(
         """SELECT id, kind, version, occurrences, last_seen,
+                  component = '/u.c.b.r.o.w.s.e.r/ucbrowser_script.js'
+                    AND message GLOB 'SecurityError: Sandbox access violation: Blocked a frame *' AS uc_sandbox,
                   CASE WHEN json_valid(context_json) THEN json_extract(context_json, '$.gap_code') END AS gap_code,
                   message GLOB 'Native outcome: provider_*' AS provider_failure
            FROM diagnostic_events
@@ -281,7 +354,12 @@ def summarize_iteration_rows(
     scopes: dict[str, set[bool]] = {}
 
     def add(
-        cluster_id: str, is_current: bool, last_seen: int, occurrences: int, event_id: int | None
+        cluster_id: str,
+        is_current: bool,
+        last_seen: int,
+        occurrences: int,
+        event_id: int | None,
+        fields: dict,
     ) -> None:
         if cluster_id not in grouped:
             grouped[cluster_id] = {
@@ -292,22 +370,29 @@ def summarize_iteration_rows(
             }
             scopes[cluster_id] = set()
         item = grouped[cluster_id]
+        if not item["occurrences"] or last_seen > item["last_seen"]:
+            item["last_seen"] = last_seen
+            observation = _safe_observation(cluster_id, fields)
+            if observation:
+                item["latest_observation"] = observation
+            else:
+                item.pop("latest_observation", None)
         item["occurrences"] += occurrences
-        item["last_seen"] = max(item["last_seen"], last_seen)
         if event_id is not None:
             item["event_ids"].append(event_id)
         scopes[cluster_id].add(is_current)
 
     for row in diagnostic_rows:
         add(
-            _diagnostic_cluster(row),
+            _diagnostic_cluster(dict(row)),
             row["version"] == current_version,
             row["last_seen"],
             row["occurrences"],
             row["id"],
+            {"kind": row["kind"]},
         )
     for row in activity_rows:
-        add(row["cluster_id"], bool(row["is_current"]), row["created_at"], 1, None)
+        add(row["cluster_id"], bool(row["is_current"]), row["created_at"], 1, None, dict(row))
 
     for item in grouped.values():
         versions = scopes[item["cluster_id"]]
@@ -359,10 +444,13 @@ def digest_from_snapshot(snapshot: object) -> dict:
             raise ValueError("duplicate diagnostic event IDs")
         seen_clusters.add(cluster_id)
         seen_events.update(event_ids)
+        observation = row.get("latest_observation")
+        safe = _safe_observation(cluster_id, observation) if isinstance(observation, dict) else {}
         clusters.append(
             {
                 **_cluster_details(cluster_id),
                 "occurrences": occurrences,
+                **({"latest_observation": safe} if safe else {}),
                 "event_ids": sorted(event_ids),
                 "last_seen": last_seen,
                 "version_scope": scope if version is not None else "historical_version",

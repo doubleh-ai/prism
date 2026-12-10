@@ -29,6 +29,34 @@ const tick=()=>new Promise(setImmediate);
 function delayed(app){const queue=[];app.api=(url,options)=>new Promise(resolve=>queue.push({url,options,resolve}));return queue;}
 const bar=close=>({ts:Date.parse('2026-10-21T00:00:00+08:00')/1000,open:close,close,low:close,high:close,volume:1});
 
+function delayedKlineLibraryResumesLatestChart() {
+  const {ctx, app, charts} = env();
+  const library = ctx.echarts;
+  delete ctx.echarts;
+  const callbacks = [];
+  ctx.document.readyState = 'interactive';
+  ctx.addEventListener = (event, fn) => {
+    if (event === 'load') callbacks.push(fn);
+  };
+  const stale = element(), latest = element();
+  stale.isConnected = true;
+  latest.isConnected = true;
+  app.renderKlineChart(stale, [bar(1)]);
+  stale.isConnected = false;
+  app.renderKlineChart(latest, [bar(2)]);
+  assert.equal(charts.length, 0);
+  assert.equal(callbacks.length, 1);
+  ctx.document.readyState = 'complete';
+  ctx.echarts = library;
+  callbacks[0]();
+  assert.equal(charts.length, 1);
+  assert.equal(app._lastKline[0].close, 2);
+  delete ctx.echarts;
+  app.renderKlineChart(latest, [bar(3)]);
+  assert.equal(latest.textContent, '图表库未加载');
+  assert.equal(callbacks.length, 1);
+}
+
 async function sharedAgentSettingsSwitchLive() {
   const local = new Map([['prism_agent_entry_variant', 'rail'], ['prism_agent_header_variant', 'hybrid']]);
   const session = new Map();
@@ -284,6 +312,34 @@ async function savedReportSelection() {
   const a=app._openSavedReport('A'),b=app._openSavedReport('B');queue[1].resolve(response({id:'B'}));await b;queue[0].resolve(response({id:'A'}));await a;
   assert.equal(app._activeSavedReportId,'B');assert.equal(rendered,'B');
   const c=app._openSavedReport('C');app._activeSavedReportId='';app._renderReportLibraryHome();queue[2].resolve(response({id:'C'}));await c;assert.notEqual(rendered,'C');assert.match(doc.getElementById('reportsPanelInner').innerHTML,/还没有保存的研究记录/);
+}
+async function scanTimeoutReadsHistoryWithoutResubmitting() {
+  const {app, doc} = env();
+  doc.getElementById('marketScanIndicator').value = 'chosen';
+  app._scanPayload = () => ({markets:['SH'], boards:['main']});
+  app._findIndicator = () => ({});
+  const calls = [];
+  let finishHistory;
+  app.api = async (url, options) => {
+    calls.push([options?.method || 'GET', url]);
+    if (options?.method === 'POST') throw new Error('timeout');
+    return new Promise(resolve => { finishHistory = resolve; });
+  };
+  const pendingScan = app._startMarketScan();
+  await tick();
+  assert.equal(doc.getElementById('marketScanStart').disabled, true);
+  assert.equal(doc.getElementById('marketScanCancel').disabled, true);
+  await app._startMarketScan();
+  finishHistory(response({jobs:[{id:'other', status:'running', config:{}, indicator_name:'other'}]}));
+  await pendingScan;
+  assert.equal(doc.getElementById('marketScanStart').disabled, false);
+  assert.equal(doc.getElementById('marketScanCancel').disabled, true);
+  assert.deepEqual(calls, [['POST','/api/indicators/chosen/scan-jobs'], ['GET','/api/indicators/scan-jobs?limit=8']]);
+  assert.match(doc.getElementById('marketScanHistory').innerHTML, /data-job-id="other"/);
+  assert.notEqual(app._scanJobId, 'other');
+  app.api = async () => ({ok:false, status:400, json:async () => ({detail:'自选股票池为空'})});
+  await app._startMarketScan();
+  assert.equal(doc.getElementById('marketScanState').textContent, '自选股票池为空');
 }
 async function scanSelectionAndReconnect() {
   const {app,doc,timers}=env(),queue=delayed(app);app._loadRecentScans=()=>{};
@@ -1477,4 +1533,4 @@ async function dualModeGuidedCursorAndChangeManifest() {
   assert.deepEqual(effects, []);
 }
 
-(async()=>{const cases=[restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineAnnotationsFollowViewport,klineResizeFollowsCanvasHeight,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,copilotSuspendsDesktopSplitOnNarrowViewports,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
+(async()=>{const cases=[scanTimeoutReadsHistoryWithoutResubmitting,delayedKlineLibraryResumesLatestChart,restoredConversationShowsItsResearchMethod,workflowPickerSurvivesBubblingClick,normalApiDeadlineAndCallerCancellation,sharedAgentSettingsSwitchLive,actualChartOrder,klineAnnotationsFollowViewport,klineResizeFollowsCanvasHeight,klineIdentityAndReverseResponses,lateIndicatorDoesNotApply,savedReportSelection,scanSelectionAndReconnect,capabilitySnapshotDoesNotReexecute,accountWatchlistAndFailure,watchlistCountFollowsConfirmedAccountData,prismLinksNavigateInPlace,confirmedWatchlistActivityIsPrivate,researchLedgerAndUntrustedData,researchReverseResponse,configuredModelSelection,copilotThreeStatesAndContextPerception,desktopSplitReclaimsAndRestoresChrome,copilotSuspendsDesktopSplitOnNarrowViewports,sidebarFollowsWorkspace,stockChartPrecedesResearchDeck,copilotHistoryClosesAndSyncsTrigger,copilotRestoresAccountConversationAcrossWorkbenches,retiredWorkspaceFallsBackToMarket,dragonTigerTabsRefreshCopilot,personaProposalHumanDecisionAndEscaping,marketOverviewCockpitAndJournalVaultRenderSafely,marketThermometerRendersZeroMissingAndStale,marketSensorsKeepLatestSelectionAndSurfaceCoverage,switchedConversationCoalescesFragmentedTableChunks,smartReportArchiveFromChat,followWorkbenchIntentsWithManualAndMobileControls,dualModeGuidedCursorAndChangeManifest];for(const test of cases)await test();console.log('frontend journeys ok: '+cases.length+' scenarios');})().catch(error=>{console.error(error);process.exitCode=1;});
