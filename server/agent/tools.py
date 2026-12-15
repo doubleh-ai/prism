@@ -34,6 +34,7 @@ PLATFORM_TOOLS = (
     "market_fundamentals",
     "ashare_observations",
     "ashare_calendar",
+    "ashare_sasac_dividend_screen",
     "etf_share_flows",
     "equity_valuation_percentiles",
     "market_kline",

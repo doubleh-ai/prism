@@ -27,7 +27,14 @@ from .dsl import (
     validate,
 )
 from .metadata import enrich_indicator
-from .models import EvalRequest, IndicatorCreate, IndicatorUpdate, ScanRequest, TranslateRequest
+from .models import (
+    EvalRequest,
+    IndicatorCreate,
+    IndicatorUpdate,
+    ScanOwnership,
+    ScanRequest,
+    TranslateRequest,
+)
 from .translator import translate
 
 log = logging.getLogger("prism.indicators")
@@ -81,10 +88,10 @@ MAX_INDICATORS_PER_USER = 100
 
 BUILTIN = [
     {
-        "name": "量价换手自由筛选(配合左侧均量/换手/量比面板)",
+        "name": scanner.FREE_SCAN_INDICATOR_NAME,
         "kind": "signal",
         "description": "不预设均线交叉门槛，直接按选股面板勾选的「成交量在5日线之上 / 换手率区间 / 量比区间 / 高低位」筛选全市场",
-        "dsl": {"gt": [{"vol": 0}, {"const": 0}]},
+        "dsl": scanner.FREE_SCAN_INDICATOR_DSL,
         "params": {"items": []},
         "plan": dict(
             _default_plan("signal"),
@@ -905,6 +912,7 @@ async def indicator_universe_summary(
     boards: str = "main,gem,star,bse",
     exclude_st: bool = True,
     max_universe: int = 0,
+    ownership_filter: ScanOwnership = "any",
 ):
     u = require_auth(request)
     require_user_feature(u, "quant_screener")
@@ -913,6 +921,7 @@ async def indicator_universe_summary(
         "boards": [x.strip().lower() for x in boards.split(",") if x.strip()],
         "exclude_st": exclude_st,
         "max_universe": max(0, min(6000, max_universe)),
+        "ownership_filter": ownership_filter,
     }
     return await scanner.universe_summary(config)
 
@@ -1121,8 +1130,16 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
     tickers = pool["tickers"]
     if req.scope == "watchlist":
         tickers = tickers[:100]
+    config = req.model_dump()
+    ownership_filter, min_yield = scanner._ownership_dividend_filters(config)
+    filter_dividends = ownership_filter != "any" or min_yield > 0
+    observations = (
+        await scanner.enrich_ownership_and_dividends(tickers, ownership_scope=ownership_filter)
+        if filter_dividends
+        else {}
+    )
     pvals = _param_values(ind.get("params"), req.params)
-    extra_dsl = scanner._build_extra_filter_dsl(req.model_dump())
+    extra_dsl = scanner._build_extra_filter_dsl(config)
     eff_dsl = {"and": [ind["dsl"], extra_dsl]} if extra_dsl is not None else ind["dsl"]
     matches = []
     amount_requirement = "all" if scanner.uses_amount(eff_dsl) else bool(req.min_turnover)
@@ -1131,6 +1148,12 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
     needs_name = scanner.uses_security_name(eff_dsl)
     names = {**scanner.reference_names(tickers), **pool["ticker_names"]} if needs_name else {}
     for tk in tickers:
+        observation = observations.get(tk, {})
+        try:
+            if not scanner._passes_ownership_dividends(observation, ownership_filter, min_yield):
+                continue
+        except MissingData:
+            continue
         name = names.get(tk)
         df, fund = await _build_df(
             tk,
@@ -1157,15 +1180,19 @@ async def scan_indicator(ind_id: str, req: ScanRequest, request: Request):
             idxs = [i for i in range(len(res)) if bool(res.fillna(False).iloc[i])]
             idx = idxs[-1] if idxs else len(res) - 1
             days_ago = max(0, len(df) - 1 - idx)
-            matches.append(
-                {
-                    "ticker": tk,
-                    "triggered_at": int(df["t"].iloc[idx]),
-                    "price": float(df["close"].iloc[-1]),
-                    "turnover": turnover if math.isfinite(turnover) else None,
-                    "days_ago": days_ago,
-                    "reason": _event_reason(ind, idx, df, res),
-                }
-            )
-    matches.sort(key=lambda x: x["days_ago"])
+            match = {
+                "ticker": tk,
+                "triggered_at": int(df["t"].iloc[idx]),
+                "price": float(df["close"].iloc[-1]),
+                "turnover": turnover if math.isfinite(turnover) else None,
+                "days_ago": days_ago,
+                "reason": _event_reason(ind, idx, df, res),
+            }
+            if filter_dividends:
+                scanner._add_ownership_dividends(match, observation)
+            matches.append(match)
+    if filter_dividends:
+        scanner._sort_matches(matches, config, signal=True)
+    else:
+        matches.sort(key=lambda x: x["days_ago"])
     return {"matches": matches, "scanned": len(tickers)}

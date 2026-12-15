@@ -24,11 +24,12 @@ Astock remains a third-party Python engine outside the owned research runtime; o
 | Read-only tool | When to use it |
 |---|---|
 | `ashare_kline_batch` | Compare OHLCV for up to 30 stocks, ETFs or indexes. Fields identify the requested and effective adjustment, data date, provenance, and cache status. Native may shorten each series for the model context. |
+| `ashare_sasac_dividend_screen` | Find dividend stocks by disclosed state ownership, or check an explicit list of securities. Returns controller and shareholder evidence, the yield calculation window and continuous dividend years. |
 | `market_breadth_sentiment` | Read market participation, ordinary limit-up and limit-down statistics, failed limit-up rate, relative turnover, and sentiment derived from documented weights. The Panorama thermometer displays the summary. |
 | `margin_and_capital_flows` | Compare Shanghai and Shenzhen financing balances and per-security financing behavior. The daily buy-share denominator is same-day turnover. A dated exchange list establishes non-eligibility. |
 | `futures_term_structure` | Compare near and deferred contract prices using exchange settlements or a same-session Sina quote fallback. Assess warehouse receipt coverage against dominant-contract open interest when dates and units can be aligned. |
 
-These tools also appear in the 22-tool [standalone MCP catalog](API.md#standalone-read-only-mcp).
+These tools also appear in the 23-tool [standalone MCP catalog](API.md#standalone-read-only-mcp).
 The MCP batch returns the requested series windows. Both interfaces retain observation dates,
 the source where available, and explicit missing or stale data.
 

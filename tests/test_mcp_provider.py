@@ -58,6 +58,7 @@ TOOL_NAMES = {
     "futures_term_structure",
     "ashare_fundamentals",
     "ashare_calendar",
+    "ashare_sasac_dividend_screen",
     "etf_share_flows",
     "equity_valuation_percentiles",
     "futures_wind_vane",
@@ -179,7 +180,7 @@ async def rpc_request(client, headers, method, params=None, request_id=1):
 
 def assert_read_only_tools(tools):
     assert {tool["name"] for tool in tools} == TOOL_NAMES
-    assert len(tools) == len(TOOL_NAMES) == 22
+    assert len(tools) == len(TOOL_NAMES) == 23
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True
         assert tool["annotations"]["destructiveHint"] is False
@@ -235,6 +236,47 @@ async def test_http_lists_closed_read_only_tools(client, mcp_headers):
     response = await client.get(f"{PREFIX}/tools", headers=mcp_headers)
     assert response.status_code == 200
     assert_read_only_tools(response.json()["tools"])
+
+
+async def test_sasac_screen_caches_valid_empty_results_by_scope(client, mcp_headers, monkeypatch):
+    from server.market import state_ownership
+
+    tool = "ashare_sasac_dividend_screen"
+    fetches = []
+
+    async def read(**arguments):
+        fetches.append(arguments)
+        scope = arguments["ownership_scope"]
+        unavailable = scope == "local_sasac"
+        return {
+            "status": "unavailable" if unavailable else "ok",
+            "ownership_scope": scope,
+            "checked_count": 1,
+            "matched_count": 0,
+            "items": [],
+            "unavailable_symbols": ["600519"] if unavailable else [],
+        }
+
+    monkeypatch.setattr(state_ownership, "screen_state_owned_dividend_stocks", read)
+    assert mcp_provider._TOOLS[tool].timeout == 25
+    arguments = {"symbols": ["600519"]}
+    first = await call_tool(client, mcp_headers, tool, arguments)
+    assert first["ownership_scope"] == "central_sasac"
+    assert first.get("cached") is None
+    assert (await call_tool(client, mcp_headers, tool, arguments))["cached"] is True
+    assert len(fetches) == 1
+
+    arguments["ownership_scope"] = "local_sasac"
+    for _ in range(2):
+        result = await call_tool(client, mcp_headers, tool, arguments)
+        assert result["ownership_scope"] == "local_sasac"
+        assert result["status"] == "unavailable" and not result.get("cached")
+    assert len(fetches) == 3
+
+    probe = await call_tool(client, mcp_headers, "platform_health_probe")
+    row = next(row for row in probe["tools"] if row["name"] == tool)
+    assert row["calls"] == 4
+    assert row["status"] == row["error_code"] == "no_data"
 
 
 @pytest.mark.parametrize("version", ["2024-11-05", "2025-03-26", "2025-06-18"])
@@ -1724,6 +1766,29 @@ def test_probe_keeps_quiet_calendar_and_health_payloads_healthy():
 
 
 @pytest.mark.parametrize(
+    ("status", "cached", "stale", "expected"),
+    [
+        ("ok", False, False, ("healthy", None)),
+        ("ok", True, False, ("cache_hit", None)),
+        ("partial", False, False, ("healthy", None)),
+        ("partial", False, True, ("degraded", "stale_data")),
+        ("unavailable", False, False, ("no_data", "no_data")),
+    ],
+)
+def test_probe_classifies_sasac_screen_telemetry(status, cached, stale, expected):
+    result = {
+        "status": status,
+        "checked_count": 2,
+        "matched_count": 0,
+        "items": [],
+        "unavailable_symbols": [] if status == "ok" else ["600519"],
+        "cached": cached,
+        "stale": stale,
+    }
+    assert mcp_provider._observe_result(result, "ashare_sasac_dividend_screen") == expected
+
+
+@pytest.mark.parametrize(
     ("share_day", "quote_day", "status", "flow_status", "cached", "expected"),
     [
         ("2026-12-07", "2026-12-08", "available", "update_lag", False, ("healthy", None)),
@@ -1771,6 +1836,13 @@ def test_probe_classifies_etf_share_flow_lag(share_day, quote_day, status, flow_
         ("futures_term_structure", {"symbols": ["AU"] * 81}),
         ("ashare_fundamentals", {"symbols": []}),
         ("ashare_fundamentals", {"symbols": ["600519"] * 21}),
+        ("ashare_sasac_dividend_screen", {"symbols": []}),
+        ("ashare_sasac_dividend_screen", {"symbols": ["600519"] * 51}),
+        ("ashare_sasac_dividend_screen", {"ownership_scope": "any"}),
+        ("ashare_sasac_dividend_screen", {"min_dividend_yield_pct": 31}),
+        ("ashare_sasac_dividend_screen", {"min_consecutive_years": 21}),
+        ("ashare_sasac_dividend_screen", {"exclude_st": "true"}),
+        ("ashare_sasac_dividend_screen", {"limit": 0}),
         ("futures_wind_vane", {"limit": "5"}),
         ("circle_public_intel", {"visibility": "private"}),
         ("radar_recent_events", {"limit": 51}),

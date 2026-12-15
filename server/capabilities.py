@@ -28,6 +28,7 @@ from .analysis_engine import ANALYSIS_EXECUTION_NOTICE, require_analysis_executi
 from .auth import require_auth
 from .config import CAPABILITY_TOKEN_TTL
 from .database import check_rate_limit, get_db
+from .indicators.models import ScanOwnership
 from .market.sensor_args import (
     AShareCalendarArgs,
     AShareObservationArgs,
@@ -36,6 +37,7 @@ from .market.sensor_args import (
     EtfShareFlowArgs,
     KlineBatchArgs,
     MarginCapitalFlowsArgs,
+    SasacDividendScreenArgs,
 )
 from .request_validation import ClosedModel
 from .source_urls import source_display_payload
@@ -245,6 +247,8 @@ class ScanArgs(Arguments):
         default_factory=lambda: ["main", "gem", "star", "bse"], min_length=1, max_length=4
     )
     exclude_st: bool = True
+    ownership_filter: ScanOwnership = "any"
+    min_dividend_yield: float | None = Field(default=None, ge=0, le=30)
     min_turnover: float = Field(default=0, ge=0, le=100000000000)
     sort: Literal["recent_signal", "latest_value"] = "recent_signal"
     direction: Literal["asc", "desc"] = "desc"
@@ -594,6 +598,14 @@ _TOOLS = (
         AShareCalendarArgs,
         "platform_market",
         "market",
+    ),
+    Capability(
+        "ashare_sasac_dividend_screen",
+        "筛选国资控股高分红股票",
+        "按披露的实际控制人与十大股东严格区分国务院国资委央企、其他中央国有（财政部/中央汇金）及地方国资委，结合近12个月现金分红披露筛选高股息A股。",
+        SasacDividendScreenArgs,
+        "platform_market",
+        "screener",
     ),
     Capability(
         "etf_share_flows",
@@ -1313,6 +1325,13 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
 
         value = source_display_payload(await fetch_ashare_calendar(**data))
         return value, target, f"防雷日历返回 {len(value['items'])} 条已知披露"
+    if name == "ashare_sasac_dividend_screen":
+        from .market.state_ownership import screen_state_owned_dividend_stocks
+
+        value = source_display_payload(await screen_state_owned_dividend_stocks(**data))
+        if value.get("status") == "unavailable":
+            return value, target, "本次筛选缺少可用的股东披露或分红行情数据"
+        return value, target, f"检查了 {value['checked_count']} 个标的，命中 {value['matched_count']} 个"
     if name == "etf_share_flows":
         from .etf_flows import fetch_etf_share_flows
 
@@ -1508,6 +1527,8 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
         if name == "scan_start":
             if data["scope"] == "watchlist" and not data["tickers"]:
                 data.update(scanner.watchlist_pool(user))
+            if data["scope"] == "market" and not data["tickers"]:
+                data.pop("tickers")
             req = ScanRequest(**data)
             if req.scope == "watchlist" and not req.tickers:
                 raise ValueError("empty watchlist")

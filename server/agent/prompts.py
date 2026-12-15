@@ -16,6 +16,11 @@ ALIASES = {
 }
 
 _ASHARE_SCREENING = (
+    "【国资高股息】用户查询国资委控股、央企或国企高分红标的时，调用 ashare_sasac_dividend_screen。"
+    "国务院国资委口径用 central_sasac，央企整体用 all_central（含财政部、中央汇金等其他中央国有），"
+    "地方国资委用 local_sasac，中央及地方国企用 all_state。国资委未注明层级时采用工具默认的国务院国资委口径并说明。"
+    "按披露的实际控制人及股东说明归类依据，列明股息率窗口、行情日期、候选范围和缺数。"
+    "报告引用个股数值时使用本次快照中该股票对应的页码。"
     "【强势票筛选与多股横向对比】筛选板块或概念强势票、比较多个 A 股或 ETF 时，"
     "先确认候选标的及其 6 位代码，把最多 30 个代码合并到一次 ashare_observations 调用；"
     "避免逐股调用 market_quote 或 market_kline。按需补充 equity_valuation_percentiles、"

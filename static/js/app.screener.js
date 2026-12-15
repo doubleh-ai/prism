@@ -18,7 +18,8 @@ Object.assign(App, {
           if (key) self._updateScanParam(key, ev.target.value);
         });
         config.addEventListener("change", function(ev) {
-          if (ev.target.matches('input[name="scanMarket"],input[name="scanBoard"],#marketScanExcludeST')) {
+          if (ev.target.id === "marketScanOwnership") self._syncScanExtraLogic();
+          if (ev.target.matches('input[name="scanMarket"],input[name="scanBoard"],#marketScanExcludeST,#marketScanOwnership')) {
             self._refreshUniverseSummary();
           }
         });
@@ -94,7 +95,7 @@ Object.assign(App, {
       var item = this._indicators[i];
       var isFree = String(item.name || "").indexOf("量价换手自由筛选") === 0;
       if (isFree && !freeId) freeId = item.id;
-      var label = isFree ? "不叠加额外指标（仅按上方量价条件筛选）" : (item.name + (item.kind === "signal" ? " · 信号" : " · 数值"));
+      var label = isFree ? "不叠加技术指标" : (item.name + (item.kind === "signal" ? " · 信号" : " · 数值"));
       options.push('<option value="' + escAttr(item.id) + '">' + esc(label) + "</option>");
     }
     select.innerHTML = options.join("");
@@ -182,8 +183,23 @@ Object.assign(App, {
     return isNaN(n) ? null : n;
   },
 
-  _extraScanFilterParts: function() {
+  _scanOwnershipScope: function() {
+    return (document.getElementById("marketScanOwnership") || {}).value || "any";
+  },
+
+  _scanOwnershipFilterParts: function() {
     var parts = [];
+    var ownership = document.getElementById("marketScanOwnership");
+    if (ownership && this._scanOwnershipScope() !== "any") {
+      parts.push(ownership.options[ownership.selectedIndex].textContent);
+    }
+    var minYield = this._readOptFloat("marketScanMinDivYield");
+    if (minYield > 0) parts.push("股息率 ≥ " + minYield + "%");
+    return parts;
+  },
+
+  _extraScanFilterParts: function() {
+    var parts = this._scanOwnershipFilterParts();
     var volAbove = (document.getElementById("marketScanVolAboveMa") || {}).checked;
     var mavolWin = Number((document.getElementById("marketScanMavolWin") || {}).value || 5);
     if (volAbove) parts.push("成交量在 " + mavolWin + " 日均量线之上");
@@ -230,7 +246,8 @@ Object.assign(App, {
     var tail = "（回溯近 " + winBars + " 根K线" + (winBars === 1 ? "·仅看最新" : "") +
       (minAmtWan > 0 ? ("，最低成交额 " + (minAmtWan >= 10000 ? ((minAmtWan / 10000) + "亿") : (minAmtWan + "万"))) : "") + "）";
     if (isFreeBase) {
-      return extras.length ? ("同时满足：" + extras.join(" + ") + tail) : "请在上方勾选「成交量在均量线之上」或填写换手率/量比区间（也可点顶部实战战法一键配参）";
+      if (!extras.length) return "请设置筛选条件，或选择上方快捷预设";
+      return "同时满足：" + extras.join(" + ") + (extras.length === this._scanOwnershipFilterParts().length && minAmtWan === 0 ? "" : tail);
     }
     return baseTxt + (extras.length ? ("；并叠加过滤：" + extras.join(" + ")) : "") + tail;
   },
@@ -247,7 +264,7 @@ Object.assign(App, {
     // Update collapsible accordion summary badges
     var advSum = document.getElementById("scanAdvSummary");
     if (advSum) {
-      var advBits = [];
+      var advBits = this._scanOwnershipFilterParts();
       if ((document.getElementById("marketScanRequireYang") || {}).checked) advBits.push("真阳线");
       if ((document.getElementById("marketScanRequireMa20") || {}).checked) advBits.push("站上MA20");
       if (this._readOptFloat("marketScanMinChangePct") != null || this._readOptFloat("marketScanMaxChangePct") != null) advBits.push("限涨跌");
@@ -312,6 +329,7 @@ Object.assign(App, {
     }
     var setChk = function(id, on) { var el = document.getElementById(id); if (el) el.checked = !!on; };
     var setVal = function(id, v) { var el = document.getElementById(id); if (el) el.value = v == null ? "" : String(v); };
+    var previousOwnership = this._scanOwnershipScope();
 
     // Reset extra filters first
     setChk("marketScanVolAboveMa", false);
@@ -322,6 +340,8 @@ Object.assign(App, {
     this._setScanRangeQuick("vr", "", "");
     this._setScanRangeQuick("chg", "", "");
     this._setScanRangeQuick("fcap", "", "");
+    setVal("marketScanOwnership", "any");
+    setVal("marketScanMinDivYield", "");
     this._setScanPosZone("any");
 
     var pBtns = document.querySelectorAll("#marketScanQuickPresets button[data-preset]");
@@ -330,6 +350,7 @@ Object.assign(App, {
     }
     if (presetKey === "clear") {
       this._syncScanExtraLogic();
+      if (previousOwnership !== "any") this._refreshUniverseSummary();
       this._toast("已重置过滤条件");
       return;
     }
@@ -348,7 +369,14 @@ Object.assign(App, {
       this._selectScannerIndicator(freeInd.id);
     }
 
-    if (presetKey === "strict_launch") {
+    if (presetKey === "sasac_dividend") {
+      setVal("marketScanOwnership", "central_sasac");
+      setVal("marketScanMinDivYield", 3.5);
+      setVal("marketScanWindow", 1);
+      setVal("marketScanTurnover", 0);
+      var advFold = document.getElementById("marketScanAdvFold");
+      if (advFold) advFold.open = true;
+    } else if (presetKey === "strict_launch") {
       setChk("marketScanVolAboveMa", true);
       setVal("marketScanMavolWin", 5);
       this._setScanRangeQuick("tr", 6, "");
@@ -400,6 +428,7 @@ Object.assign(App, {
       this._toast("已填入：成交量在5日均量线之上");
     }
     this._syncScanExtraLogic();
+    if (presetKey === "sasac_dividend" || previousOwnership !== "any") this._refreshUniverseSummary();
   },
 
   _updateScanParam: function(key, value) {
@@ -440,6 +469,8 @@ Object.assign(App, {
     if (this._mode !== "market" || this._marketWorkspaceTab !== "screener") return;
     var meta = document.getElementById("marketUniverseMeta");
     if (!meta) return;
+    clearTimeout(this._scanUniverseTimer);
+    var sequence = this._scanUniverseSeq = (this._scanUniverseSeq || 0) + 1;
     var scope = (document.getElementById("marketScanScope") || {}).value || "market";
     if (scope === "watchlist") {
       meta.textContent = "本次将扫描 " + (this._watchlist || []).length + " 只自选股";
@@ -451,17 +482,23 @@ Object.assign(App, {
       meta.textContent = "请至少选择一个市场和一个板块";
       return;
     }
+    var ownership = this._scanOwnershipScope();
+    var excludeST = (document.getElementById("marketScanExcludeST") || {}).checked !== false;
     meta.textContent = "正在计算股票池...";
-    clearTimeout(this._scanUniverseTimer);
     var self = this;
     this._scanUniverseTimer = setTimeout(async function() {
       try {
-        var url = "/api/indicators/universe/summary?markets=" + encodeURIComponent(markets.join(",")) + "&boards=" + encodeURIComponent(boards.join(",")) + "&exclude_st=" + ((document.getElementById("marketScanExcludeST") || {}).checked !== false);
+        var url = "/api/indicators/universe/summary?markets=" + encodeURIComponent(markets.join(",")) +
+          "&boards=" + encodeURIComponent(boards.join(",")) + "&exclude_st=" + excludeST +
+          "&ownership_filter=" + encodeURIComponent(ownership);
         var r = await self.api(url);
         var data = r.ok ? await r.json() : null;
-        meta.textContent = data ? ("覆盖 " + data.selected + " / " + data.total + " 只 A 股，后台分批扫描") : "股票池读取失败";
+        if (sequence !== self._scanUniverseSeq) return;
+        meta.textContent = !data ? "股票池读取失败" : ownership === "any" ?
+          ("覆盖 " + data.selected + " / " + data.total + " 只 A 股，后台分批扫描") :
+          ("候选池 " + data.selected + " 只，扫描时核验实控人披露");
       } catch (e) {
-        meta.textContent = "股票池读取失败";
+        if (sequence === self._scanUniverseSeq) meta.textContent = "股票池读取失败";
       }
     }, 220);
   },
@@ -491,6 +528,8 @@ Object.assign(App, {
       markets: this._scanValues('input[name="scanMarket"]'),
       boards: this._scanValues('input[name="scanBoard"]'),
       exclude_st: (document.getElementById("marketScanExcludeST") || {}).checked !== false,
+      ownership_filter: this._scanOwnershipScope(),
+      min_dividend_yield: this._readOptFloat("marketScanMinDivYield"),
       min_turnover: Number((document.getElementById("marketScanTurnover") || {}).value || 0) * 10000,
       require_vol_above_mavol: !!(document.getElementById("marketScanVolAboveMa") || {}).checked,
       mavol_window: Number((document.getElementById("marketScanMavolWin") || {}).value || 5),
@@ -520,7 +559,11 @@ Object.assign(App, {
     var payload = this._scanPayload();
     var selObj = this._findIndicator(id);
     if (selObj && String(selObj.name || "").indexOf("量价换手自由筛选") === 0 && !this._extraScanFilterParts().length) {
-      this._toast("请先勾选「站上均量线」或填写换手率/量比区间，也可点顶部实战战法一键配参");
+      this._toast("请先设置筛选条件，或选择上方快捷预设");
+      return;
+    }
+    if (payload.min_dividend_yield != null && (payload.min_dividend_yield < 0 || payload.min_dividend_yield > 30)) {
+      this._toast("最低股息率须在 0% 至 30% 之间");
       return;
     }
     if (payload.scope === "watchlist" && !payload.tickers.length) { this._toast("自选为空，无法扫描"); return; }
@@ -701,13 +744,19 @@ Object.assign(App, {
       el.innerHTML = '<div class="market-scan-empty">' + (pending ? "正在扫描，命中结果会实时出现在这里" : incomplete ? "当前没有已取得的命中结果；覆盖不完整，不能据此判断全部股票均不满足条件" : "在已有效评估的范围内，当前条件暂无命中结果") + "</div>";
       return;
     }
-    var html = '<div class="market-scan-table"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>信号与量价指标</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
+    var html = '<div class="market-scan-table"><div class="market-scan-row market-scan-row-head"><span>股票</span><span>板块</span><span>价格</span><span>命中条件</span><span>成交额</span><span class="scan-col-act">操作</span></div>';
     for (var i = 0; i < matches.length; i++) {
       var row = matches[i];
       var tickerArg = JSON.stringify(row.ticker || "").replace(/"/g, "&quot;");
       var nameArg = JSON.stringify(row.name || row.ticker || "").replace(/"/g, "&quot;");
-      var signal = row.value != null ? Number(row.value).toFixed(3) : ((row.days_ago || 0) === 0 ? "最新触发" : (row.days_ago + "根前"));
+      var signal = row.fundamental_only ? "符合筛选" : row.value != null ?
+        Number(row.value).toFixed(3) : ((row.days_ago || 0) === 0 ? "最新触发" : (row.days_ago + "根前"));
       var sigChips = '<i class="scan-sig-chip trig">' + esc(signal) + '</i>';
+      if (row.ownership_label) sigChips += '<span class="scan-sig-chip tone">' + esc(row.ownership_label) + '</span>';
+      if (row.ownership_stale) sigChips += '<span class="scan-sig-chip warn">披露缓存</span>';
+      if (row.dividend_yield_ttm != null) sigChips += '<span class="scan-sig-chip" data-prism-tip-term="滚动股息率">股息率 ' + Number(row.dividend_yield_ttm).toFixed(2) + '%</span>';
+      if (row.quote_status === "stale") sigChips += '<span class="scan-sig-chip warn">报价过期</span>';
+      if (row.consecutive_dividend_years != null) sigChips += '<span class="scan-sig-chip" data-prism-tip-term="连续分红">连续分红 ' + esc(String(row.consecutive_dividend_years)) + '年</span>';
       if (row.turnover_rate != null) sigChips += '<i class="scan-sig-chip">换手 ' + Number(row.turnover_rate).toFixed(2) + '%</i>';
       if (row.volume_ratio != null) sigChips += '<i class="scan-sig-chip">量比 ' + Number(row.volume_ratio).toFixed(2) + '</i>';
       if (row.vol_above_ma5) sigChips += '<i class="scan-sig-chip up">量上5日线</i>';
@@ -718,7 +767,7 @@ Object.assign(App, {
       if (row.formula_tag) sigChips += '<i class="scan-sig-chip accent">' + esc(row.formula_tag) + '</i>';
 
       var rawReason = String(row.reason || "").trim();
-      var hasExtraReason = rawReason && rawReason.indexOf("换手 ") < 0 && rawReason.indexOf("量比 ") < 0 && rawReason !== signal;
+      var hasExtraReason = !row.fundamental_only && rawReason && rawReason.indexOf("换手 ") < 0 && rawReason.indexOf("量比 ") < 0 && rawReason !== signal;
       var reasonSubHtml = hasExtraReason ? ('<em>' + esc(rawReason) + '</em>') : '';
 
       var amtCell = esc(this._fmtScanTurnover(row.turnover)) + (row.float_market_cap != null ? ('<em class="scan-fcap">流通 ' + esc(String(row.float_market_cap)) + '亿</em>') : '');
@@ -726,6 +775,7 @@ Object.assign(App, {
       html += '<div class="market-scan-row"><span class="market-scan-stock"><b>' + esc(row.ticker || "") + "</b><em>" + esc(row.name || "") + '</em></span><span class="market-scan-board"><i class="market-board-tag">' + esc(boardCn) + '</i></span><span class="market-scan-price mono">' + (row.price == null ? "-" : Number(row.price).toFixed(2)) + '</span><span class="market-scan-signal"><div class="scan-sig-tags">' + sigChips + '</div>' + reasonSubHtml + '</span><span class="market-scan-turnover">' + amtCell + '</span><span class="market-scan-row-actions"><button type="button" class="scan-row-btn" onclick="App._openScanTicker(' + tickerArg + "," + nameArg + ')">行情</button><button type="button" class="scan-row-btn primary-soft" onclick="App._analyzeScanTicker(' + tickerArg + "," + nameArg + ')">分析</button></span></div>';
     }
     el.innerHTML = html + "</div>";
+    if (window.PrismGlossary) window.PrismGlossary.scan(el);
   },
 
   _openScanTicker: function(ticker, name) {

@@ -53,6 +53,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "市场传感器",
             "只读mcp",
             "platform_health_probe",
+            "ashare_sasac_dividend_screen",
             "预热",
         ],
         "summary": (
@@ -66,10 +67,11 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             f"3. 期货研究 (/futures)：覆盖国内六大交易所 {DOMESTIC_FUTURES_COUNT} 个活跃品种与 {GLOBAL_FUTURES_COUNT} 个全球外盘基准（共 {TOTAL_FUTURES_COUNT} 品种）。可查看内外盘比价、期现基差、仓单、技术指标、会员席位及细分产业链画布上的龙头和中盘弹性联动标的。",
             "4. 风向雷达 (/prism?mode=radar)：7×24h 宏观/政策/大宗催化三级分级（T0核弹/T1强催化/T2快讯）、24h跨市场资金锚（含WTI油/布油/美黄金/伦铜）、Gemini 全球联网早午晚作战简报。从『PWA 推送』安装应用并管理多端通知。",
             "5. 圈内情报 (/prism?mode=intel)：群聊/调研线索结构化拆解（空仓/底仓/重仓分支）、客观盘口温度计核验、到期自动实盘对账，以及个人微信长按转发直入情报池。",
-            "6. 全市场选股与指标实验室 (/prism?mode=screener & /prism?mode=indicators)：5日均量线×换手率×量比六大实战口诀一键扫描全A股，支持中文自然语言直译量化公式。",
+            "6. 全市场选股与指标实验室 (/prism?mode=screener & /prism?mode=indicators)：内置六种量价预设和『央企高股息』，支持设置实控人属性和最低股息率，也可用中文自然语言生成量化公式。",
             "7. 研究与复盘 (/prism?mode=reports)：深度研报归档库与跨股票/期货可证伪判断复盘账本；全站任意页面点击顶栏『?』可开启分模块新手指引，鼠标悬停带虚线的专业指标自动弹出白话解释。",
             (
-                "只读 MCP 传感器网关 (/api/internal/mcp/*)：开放 22 项只读市场与事件工具，覆盖 ETF 盘中参考净值（IOPV）与折溢价率、"
+                "只读 MCP 传感器网关 (/api/internal/mcp/*)：开放 23 项只读市场与事件工具，覆盖 ETF 盘中参考净值（IOPV）与折溢价率、"
+                "按披露核验实控人和已实施分红的 A 股筛选（ashare_sasac_dividend_screen）、"
                 "盘中分时量能节奏与量价背离、单季扣非净利润同比与 ROE 拐点（ashare_fundamentals 标记超 210 天过期报告期并保留真实零值）、"
                 "风向雷达宏观主题映射及政策发布层级与正式量化条款（policy_authority_tier / has_hard_numbers），"
                 "以及上期所/上期能源/郑商所/广期所官方仓单与大商所公开仓单序列（futures_snapshot 保留零仓单与 report_date）。"
@@ -267,6 +269,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             "pit_filtered_unavailable",
             "行情毛刺",
             "股息率",
+            "ashare_sasac_dividend_screen",
             "ashare_calendar",
             "ashare_observations",
             "ashare_kline_batch",
@@ -304,18 +307,47 @@ CHAPTERS: dict[str, dict[str, Any]] = {
                 "10. 行情毛刺隔离：报价检查价格区间及异常跳动，优先返回正常行情或标明过期的可用缓存。"
                 "仅剩异常报价时以 suspect_tick 和 anomaly_flags 标记，它不会写入正常报价缓存。"
             ),
+            (
+                "11. 股息与控股披露：可将个股代码传给 ashare_sasac_dividend_screen 查验实际控制人、主要股东、"
+                "分红和股息率。批量初筛可在选股工作区使用『央企高股息』。"
+            ),
         ],
     },
     "screener_indicators": {
         "topic": "screener_indicators",
         "title": "全市场量价选股器与指标实验室（自然语言公式直译）",
         "entry_path": "/prism?mode=screener",
-        "keywords": ["选股", "扫描", "严选启动", "口诀", "均量线", "指标实验室", "公式", "直译", "screener"],
-        "summary": "支持 5300+ 只沪深京 A 股后台分批扫描，内置实战量价口诀与中文自然语言转指标公式。",
+        "keywords": [
+            "选股",
+            "扫描",
+            "严选启动",
+            "口诀",
+            "均量线",
+            "指标实验室",
+            "公式",
+            "直译",
+            "screener",
+            "国资委",
+            "国务院国资委",
+            "央企高股息",
+            "股息率",
+            "ashare_sasac_dividend_screen",
+        ],
+        "summary": "支持沪深京 A 股后台分批扫描，内置量价及央企高股息预设，可用中文自然语言生成指标公式。",
         "sections": [
             "1. 六大实战口诀一键快选 (/prism?mode=screener)：内置『严选启动（量上5日均量线 + 换手≥6% + 量比2.8~3.8 + 仅最新1根K线）』、『右侧防坑（叠加真阳线防长上影 + 站上MA20 + 流通市值≥25亿）』、『口诀启动』、『行情加速』、『低位吸筹』、『诱多排查』。",
             "2. 查看选股结果：每行的『行情』打开个股详情，『分析』将标的交给随行 Agent。可用『优中选优』让 Agent 比较候选标的的基本面与流动性，有投研画像或排雷清单时一并参考。",
             "3. 指标实验室 (/prism?mode=indicators)：输入中文描述（如『5日线上穿10日线，成交量大于5日均量2倍』）即可生成可调参数指标，并用于个股回测或全市场扫描。",
+            (
+                "4. 央企高股息：在量化选股点击『央企高股息』预设，筛选披露实控人为国务院国资委且股息率至少 3.5% 的股票。"
+                "在『进阶筛选与指标叠加』可调整实控人属性与最低股息率。结果展示控股类别、股息率和连续分红年数。"
+                "全市场按中证指数成分与已核验缓存构建有界候选池。"
+            ),
+            (
+                "5. 自然语言选股调用 ashare_sasac_dividend_screen。central_sasac 严格取国务院国资委，"
+                "all_central 含财政部、中央汇金等其他中央国有主体，local_sasac 取地方国资，all_state 合并全部国有类别。"
+                "可传入证券代码逐只核对。年报分红跨财年挤入同一滚动窗口时，保留较新财年的年报分红和窗口内的其他分红。"
+            ),
         ],
     },
     "copilot_privacy": {

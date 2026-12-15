@@ -18,6 +18,11 @@ from typing import Any
 from ..database import get_db
 from ..diagnostics import record_diagnostic
 from ..market.clock import MARKET_TZ
+from ..market.state_ownership import (
+    discover_soe_dividend_candidates,
+    enrich_ownership_and_dividends,
+    matches_ownership_scope,
+)
 from ..work_lifecycle import LifecycleError, WorkHandle, get_manager
 from .dsl import (
     DSLError,
@@ -31,6 +36,8 @@ from .dsl import (
 
 log = logging.getLogger("prism.indicator-scanner")
 
+FREE_SCAN_INDICATOR_NAME = "量价换手自由筛选(配合左侧均量/换手/量比面板)"
+FREE_SCAN_INDICATOR_DSL = {"gt": [{"vol": 0}, {"const": 0}]}
 _UNIVERSE_CACHE: list[dict[str, str]] = []
 _UNIVERSE_CACHE_AT = 0.0
 _UNIVERSE_TTL = 1800
@@ -38,6 +45,7 @@ _TASKS: dict[str, WorkHandle] = {}
 _CANCEL_REQUESTED: set[str] = set()
 _GATES: dict[int, asyncio.Semaphore] = {}
 _MAX_SCAN_WORKERS = 4
+_DIVIDEND_BATCH_SIZE = 40
 _ASHARE_CODE = re.compile(r"^(?:(?:sh|sz|bj)\.?)?([0-9]{6})(?:\.(?:sh|sz|bj))?$", re.I)
 
 
@@ -187,7 +195,8 @@ def watchlist_pool(username: str) -> dict[str, Any]:
 async def _scan_rows(config: dict[str, Any]) -> list[dict[str, str]]:
     tickers = config.get("tickers")
     if not tickers and config.get("scope") == "market":
-        return filter_universe(await load_universe(), config)
+        _, rows = await _market_scan_pool(config)
+        return rows
     codes = list(dict.fromkeys(re.sub(r"\D", "", str(raw))[-6:] for raw in tickers or []))
     names = {**reference_names(codes), **(config.get("ticker_names") or {})}
     return [
@@ -202,11 +211,21 @@ async def _scan_rows(config: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
+async def _market_scan_pool(config: dict[str, Any]) -> tuple[int, list[dict[str, str]]]:
+    scope = str(config.get("ownership_filter") or "any")
+    if scope == "any":
+        rows = await load_universe()
+        return len(rows), filter_universe(rows, config)
+    rows, candidates = await asyncio.gather(load_universe(), discover_soe_dividend_candidates(scope))
+    by_ticker = {row["ticker"]: row for row in rows}
+    prioritized = [by_ticker[code] for code in candidates if code in by_ticker]
+    return len(rows), filter_universe(prioritized, config)
+
+
 async def universe_summary(config: dict[str, Any]) -> dict[str, Any]:
-    rows = await load_universe()
-    filtered = filter_universe(rows, config)
+    total, filtered = await _market_scan_pool(config)
     return {
-        "total": len(rows),
+        "total": total,
         "selected": len(filtered),
         "markets": dict(Counter(row["market"] for row in filtered)),
         "boards": dict(Counter(row["board"] for row in filtered)),
@@ -585,7 +604,67 @@ def _coerce_param_values(indicator: dict[str, Any], override: dict[str, Any]) ->
     return values
 
 
+def _ownership_dividend_filters(config: dict[str, Any]) -> tuple[str, float]:
+    return str(config.get("ownership_filter") or "any"), float(config.get("min_dividend_yield") or 0)
+
+
+def _passes_ownership_dividends(observation: dict, ownership_filter: str, min_yield: float) -> bool:
+    if ownership_filter != "any":
+        tier = observation.get("ownership_tier")
+        if not tier or tier == "unverified":
+            raise MissingData("缺少股权披露，无法核对实控人属性")
+        if not matches_ownership_scope(tier, ownership_filter):
+            return False
+    if min_yield > 0:
+        dividend_yield = observation.get("dividend_yield_ttm")
+        if dividend_yield is None or not math.isfinite(dividend_yield):
+            raise MissingData("缺少现金分红或报价，无法计算股息率")
+        return dividend_yield >= min_yield
+    return True
+
+
+def _add_ownership_dividends(match: dict[str, Any], observation: dict) -> None:
+    label = observation.get("ownership_label")
+    dividend_yield = observation.get("dividend_yield_ttm")
+    years = observation.get("consecutive_dividend_years")
+    match.update(
+        ownership_tier=observation.get("ownership_tier"),
+        ownership_label=label,
+        actual_controller=observation.get("actual_controller"),
+        ownership_report_date=observation.get("report_date"),
+        ownership_source_url=observation.get("source_url"),
+        ownership_stale=observation.get("ownership_stale"),
+        dividend_yield_ttm=dividend_yield,
+        consecutive_dividend_years=years,
+        dividend_window=observation.get("dividend_window"),
+        dividend_status=observation.get("dividend_status"),
+        dividend_ex_date=observation.get("dividend_ex_date"),
+        dividend_source_url=observation.get("dividend_source_url"),
+        quote_data_as_of=observation.get("quote_data_as_of"),
+        quote_source_url=observation.get("quote_source_url"),
+        quote_status=observation.get("quote_status"),
+    )
+    parts = [match["reason"]]
+    if label:
+        parts.append(f"{label}（披露缓存）" if match["ownership_stale"] else label)
+    if dividend_yield is not None:
+        parts.append(f"股息率 {dividend_yield:.2f}%")
+    if years is not None:
+        parts.append(f"连续分红 {years}年")
+    match["reason"] = " · ".join(parts)
+
+
 def _sort_matches(matches: list[dict[str, Any]], config: dict[str, Any], signal: bool) -> None:
+    ownership_filter, min_yield = _ownership_dividend_filters(config)
+    if signal and (ownership_filter != "any" or min_yield > 0):
+        matches.sort(
+            key=lambda row: (
+                row.get("days_ago", math.inf),
+                -(row.get("dividend_yield_ttm") or 0),
+                -(row.get("turnover") or 0),
+            )
+        )
+        return
     sort_key = config.get("sort") or ("recent_signal" if signal else "latest_value")
     direction = config.get("direction", "desc")
     matches.sort(
@@ -661,13 +740,14 @@ async def _run_job(
             job["status"] = "running"
             rows = await _scan_rows(config)
             job["total"] = len(rows)
+            if job["id"] in _CANCEL_REQUESTED:
+                _persist_job(job, status="cancelled", error="用户已取消扫描", completed=True)
+                return
             _persist_job(job, status="running")
             if not rows:
                 raise RuntimeError("股票池为空，请检查市场、板块或自选配置")
 
             queue: asyncio.Queue = asyncio.Queue()
-            for row in rows:
-                queue.put_nowait(row)
             signal_kind = any(item.get("kind") == "signal" for item in (indicator, *additional_indicators))
             params = _coerce_param_values(indicator, config.get("params") or {})
             group = [
@@ -675,6 +755,8 @@ async def _run_job(
                 *((item, _coerce_param_values(item, {})) for item in additional_indicators),
             ]
             extra_dsl = _build_extra_filter_dsl(config)
+            ownership_filter, min_yield = _ownership_dividend_filters(config)
+            has_dividend_filters = ownership_filter != "any" or min_yield > 0
             effective_dsl = (
                 {"and": [indicator.get("dsl"), extra_dsl]}
                 if (signal_kind and extra_dsl is not None)
@@ -697,6 +779,17 @@ async def _run_job(
             trigger_window = int(config.get("trigger_window") or 5)
             period_cfg = config.get("period", "1d")
             min_turnover = float(config.get("min_turnover") or 0)
+            fundamental_only = (
+                has_dividend_filters
+                and signal_kind
+                and not additional_indicators
+                and extra_dsl is None
+                and not needs_fcap
+                and not min_turnover
+                and indicator.get("source") == "builtin"
+                and indicator.get("name") == FREE_SCAN_INDICATOR_NAME
+                and indicator.get("dsl") == FREE_SCAN_INDICATOR_DSL
+            )
             amount_requirement = "all" if uses_amount(all_formulas) else bool(min_turnover)
             max_keep = max(int(config.get("max_results") or 100) * 4, 400)
             progress_lock = asyncio.Lock()
@@ -737,7 +830,17 @@ async def _run_job(
             )
             worker_count = 8 if has_fast_bounds else _MAX_SCAN_WORKERS
 
-            async def worker() -> None:
+            async def record_match(match: dict[str, Any], observation: dict) -> None:
+                if has_dividend_filters:
+                    _add_ownership_dividends(match, observation)
+                async with progress_lock:
+                    job["matches"].append(match)
+                    job["matched"] += 1
+                    _sort_matches(job["matches"], config, signal_kind)
+                    if len(job["matches"]) > max_keep:
+                        del job["matches"][max_keep:]
+
+            async def worker(observations: dict[str, dict]) -> None:
                 while True:
                     if job["id"] in _CANCEL_REQUESTED:
                         return
@@ -746,15 +849,34 @@ async def _run_job(
                     except asyncio.QueueEmpty:
                         return
                     try:
+                        observation = observations.get(row["ticker"], {})
+                        if not _passes_ownership_dividends(observation, ownership_filter, min_yield):
+                            job["excluded"] = job.get("excluded", 0) + 1
+                            continue
                         q_snap = prefetched_quotes.get(row["ticker"])
-                        if q_snap and row["name"] == row["ticker"] and q_snap.get("name"):
-                            row["name"] = q_snap["name"]
+                        if row["name"] == row["ticker"]:
+                            row["name"] = (q_snap or {}).get("name") or observation.get("name") or row["name"]
                         if exclude_candidate_st:
                             if row["name"] == row["ticker"]:
                                 raise MissingData("缺少证券名称，无法核对 ST 状态")
                             if _is_st_name(row["name"]):
                                 job["excluded"] = job.get("excluded", 0) + 1
                                 continue
+                        if fundamental_only:
+                            job["evaluated"] = job.get("evaluated", 0) + 1
+                            await record_match(
+                                {
+                                    **row,
+                                    "fundamental_only": True,
+                                    "price": observation.get("price"),
+                                    "data_as_of": observation.get("quote_data_as_of"),
+                                    "source_url": observation.get("quote_source_url"),
+                                    "stale": observation.get("quote_stale"),
+                                    "reason": "符合筛选",
+                                },
+                                observation,
+                            )
+                            continue
                         if q_snap is not None:
                             live_fcap = q_snap.get("float_market_cap")
                             if (
@@ -1014,12 +1136,7 @@ async def _run_job(
                             match.update(_price_observation(df))
                             if values:
                                 match["indicator_values"] = values
-                            async with progress_lock:
-                                job["matches"].append(match)
-                                job["matched"] += 1
-                                _sort_matches(job["matches"], config, signal_kind)
-                                if len(job["matches"]) > max_keep:
-                                    del job["matches"][max_keep:]
+                            await record_match(match, observation)
                     except asyncio.CancelledError:
                         raise
                     except MissingData:
@@ -1036,15 +1153,31 @@ async def _run_job(
                             _persist_job(job)
 
             async def run_workers(_lease):
-                # Keep all workers owned by the scanner through completion/cancel.
-                workers = [asyncio.create_task(worker()) for _ in range(min(worker_count, len(rows)))]
-                return await asyncio.gather(*workers, return_exceptions=True)
+                # Refresh disclosures in bounded batches so a large pool can report progress and stop.
+                batch_size = _DIVIDEND_BATCH_SIZE if has_dividend_filters else len(rows)
+                for offset in range(0, len(rows), batch_size):
+                    if job["id"] in _CANCEL_REQUESTED:
+                        return
+                    batch_rows = rows[offset : offset + batch_size]
+                    observations = (
+                        await enrich_ownership_and_dividends(
+                            [row["ticker"] for row in batch_rows], ownership_scope=ownership_filter
+                        )
+                        if has_dividend_filters
+                        else {}
+                    )
+                    for row in batch_rows:
+                        queue.put_nowait(row)
+                    workers = [
+                        asyncio.create_task(worker(observations))
+                        for _ in range(min(worker_count, len(batch_rows)))
+                    ]
+                    for outcome in await asyncio.gather(*workers, return_exceptions=True):
+                        if isinstance(outcome, BaseException):
+                            raise outcome
 
             batch = get_manager().start("request", run_workers)
-            outcomes = await batch.wait_result()
-            for outcome in outcomes:
-                if isinstance(outcome, BaseException):
-                    raise outcome
+            await batch.wait_result()
             _sort_matches(job["matches"], config, signal_kind)
             job["matches"] = job["matches"][: int(config.get("max_results") or 100)]
             if job["id"] in _CANCEL_REQUESTED:
