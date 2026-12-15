@@ -176,6 +176,7 @@ class CashDistribution:
     detail: str
     source: str
     source_url: str
+    report_date: date | None = None
 
 
 def _cash_from_plan(plan):
@@ -222,6 +223,7 @@ def _eastmoney_distributions(rows, symbol):
                 plan,
                 "东方财富分红送配",
                 url,
+                report_date=_date(row, "REPORT_DATE"),
             )
         )
     if rows and not recognized:

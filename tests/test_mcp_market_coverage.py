@@ -218,7 +218,7 @@ async def test_health_probe_tracks_safe_per_tool_transitions(client, mcp_headers
         assert result["ok"]
         serialized = json.dumps(result)
         assert sensitive not in serialized and "private_account_123" not in serialized
-        assert len(result["data"]["tools"]) == 22
+        assert len(result["data"]["tools"]) == 23
         return next(row for row in result["data"]["tools"] if row["name"] == tool)
 
     assert await tool_health() == {

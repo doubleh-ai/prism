@@ -16,6 +16,7 @@ from ..source_urls import public_source_url
 _TENCENT = ("腾讯公开行情", "https://qt.gtimg.cn/")
 _SINA = ("新浪财经", "https://vip.stock.finance.sina.com.cn/")
 _EASTMONEY = ("东方财富数据中心", "https://data.eastmoney.com/")
+_F10_SHAREHOLDERS = ("东方财富 F10 股东披露", "https://emweb.securities.eastmoney.com/")
 _SSE = ("交易所公开 ETF 份额", "https://www.sse.com.cn/")
 _LHB = ("沪深京龙虎榜（东方财富汇总）", "https://data.eastmoney.com/stock/tradedetail.html")
 _FUTURES_LHB = ("期货交易所持仓排名（链接为上期所查询入口）", "https://www.shfe.com.cn/")
@@ -91,6 +92,15 @@ _VALUATION_FIELDS = {
     "pb_pct_5y": ("市净率五年分位", "%"),
     "dividend_yield": ("股息率", "%"),
     "dividend_yield_pct_5y": ("股息率五年分位", "%"),
+}
+_SASAC_DIVIDEND_FIELDS = {
+    "top_holder_ratio": ("第一大股东持股比例", "%"),
+    "price": _PRICE_FIELDS["price"],
+    "dividend_per_share_ttm": ("每股现金分红", "元/股"),
+    "dividend_yield_ttm": ("滚动股息率", "%"),
+    "consecutive_dividend_years": ("连续分红", "年"),
+    "pe_ttm": _VALUATION_FIELDS["pe_ttm"],
+    "pb": _VALUATION_FIELDS["pb"],
 }
 _FLOW_FIELDS = {
     "shares_outstanding": ("ETF 份额", "份"),
@@ -294,6 +304,39 @@ def _stock_observations(observation, arguments):
         pages.append(_page("quote", "个股", row, lines))
     codes = _symbols(items)
     return _document("A股及ETF量价观察", "OBS", pages, _TENCENT, identity=codes if len(codes) > 1 else ())
+
+
+def _sasac_dividend_screen(observation, arguments):
+    pages = []
+    for row in _rows(observation.get("items")):
+        lines = []
+        for key, label in (
+            ("ownership_label", "所有权分类"),
+            ("actual_controller", "实际控制人"),
+            ("top_holder_name", "第一大股东"),
+            ("dividend_window", "分红统计窗口"),
+        ):
+            if isinstance(value := row.get(key), str) and value.strip():
+                lines.append(f"{label} {' '.join(value.split())[:500]}")
+        basis = row.get("classification_basis")
+        if basis == "actual_controller":
+            lines.append("分类依据 实际控制人披露")
+        elif basis == "controlling_shareholder":
+            lines.append("分类依据 主要股东披露")
+        lines.extend(_metrics(row, _SASAC_DIVIDEND_FIELDS))
+        for key, label in (
+            ("report_date", "股东报告期"),
+            ("quote_data_as_of", "行情日期"),
+            ("dividend_ex_date", "最近除息日"),
+        ):
+            if day := _day(row.get(key)):
+                lines.append(f"{label} {day}")
+        for key, label in (("dividend_source_url", "分红来源"), ("quote_source_url", "行情来源")):
+            if url := public_source_url(row.get(key)):
+                lines.append(f"{label} {url}")
+        dated_row = {**row, "data_as_of": row.get("data_as_of") or observation.get("data_as_of")}
+        pages.append(_page("ownership_dividend", "国资高股息标的", dated_row, lines))
+    return _document("国资控股高股息筛选", "SOE", pages, _F10_SHAREHOLDERS)
 
 
 def _quote_time(row):
@@ -561,15 +604,24 @@ def _scan_matches(observation, arguments):
     rows = _rows(
         job.get("matches") if job else observation.get("results") or observation.get("results_preview")
     )
-    pages = [
-        _metric_page("scan_match", "命中标的", row, {"price": ("最近一根 K 线末值", "元")})
-        for row in rows[:30]
-        if _data_day(row) and _number(row.get("price")) is not None and row["price"] > 0
-    ]
+    pages = []
+    includes_quotes = False
+    for row in rows[:30]:
+        if not _data_day(row) or _number(row.get("price")) is None or row["price"] <= 0:
+            continue
+        if row.get("fundamental_only") is True:
+            source_url = public_source_url(row.get("source_url"))
+            if not source_url or not source_url.startswith("https://"):
+                continue
+            includes_quotes = True
+            quote = {**row, "source": row.get("source") or "公开行情"}
+            pages.append(_metric_page("scan_quote", "命中标的", quote, {"price": _PRICE_FIELDS["price"]}))
+        else:
+            pages.append(_metric_page("scan_match", "命中标的", row, {"price": ("最近一根 K 线末值", "元")}))
     # Subsequent status reads may add matches to a running job's earlier preview.
     job_id = str(job.get("id") or observation.get("job_id") or "")
     return _document(
-        "选股扫描 K 线观测",
+        "选股扫描价格观测" if includes_quotes else "选股扫描 K 线观测",
         "SCAN",
         pages,
         _UNKNOWN_KLINE,
@@ -587,6 +639,7 @@ _WORKBENCH_SNAPSHOT_RENDERERS = {"screener.scan": _scan_matches}
 
 PLATFORM_SNAPSHOT_RENDERERS = {
     "ashare_observations": _stock_observations,
+    "ashare_sasac_dividend_screen": _sasac_dividend_screen,
     "market_quote": _quote,
     "market_fundamentals": _fundamentals,
     "market_kline": _kline,

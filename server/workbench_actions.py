@@ -26,6 +26,7 @@ from .indicators.models import (
     CandidateLabel,
     CandidateTickers,
     IndicatorCreate,
+    ScanOwnership,
     ScanRequest,
     TickerCode,
 )
@@ -133,6 +134,8 @@ class ScanParams(_Params):
     boards: list[Literal["main", "gem", "star", "bse"]] | None = Field(default=None, max_length=4)
     markets: list[Literal["SH", "SZ", "BJ"]] | None = Field(default=None, max_length=3)
     exclude_st: bool = True
+    ownership_filter: ScanOwnership = "any"
+    min_dividend_yield: float | None = Field(default=None, ge=0, le=30)
     min_turnover: float = Field(default=0, ge=0, le=100000000000)
     wait_seconds: float = Field(default=8.0, ge=0, le=15)
 
@@ -155,7 +158,7 @@ class ScanParams(_Params):
             # Keep oversized digit strings for strict field validation.
             with suppress(ValueError):
                 data["trigger_window"] = int(window)
-        for field in ("min_turnover", "wait_seconds"):
+        for field in ("min_turnover", "min_dividend_yield", "wait_seconds"):
             value = data.get(field)
             if type(value) is int:
                 # Let the field validator report numbers outside its range.
@@ -370,6 +373,8 @@ async def _scan(context, params: ScanParams, *, emit_intent=None) -> dict:
         if params.markets is not None
         else _scan_plan_scope(selected, "markets", SCAN_MARKETS),
         exclude_st=params.exclude_st,
+        ownership_filter=params.ownership_filter,
+        min_dividend_yield=params.min_dividend_yield,
         min_turnover=params.min_turnover,
         sort="recent_signal" if any(item["kind"] == "signal" for item in selected) else "latest_value",
     )

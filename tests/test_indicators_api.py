@@ -559,6 +559,63 @@ async def test_background_scan_returns_partial_signal_results():
 
 
 @pytest.mark.asyncio
+async def test_dividend_scan_keeps_progress_when_cancelled_between_batches(test_user, monkeypatch):
+    import asyncio
+
+    from server.indicators import scanner
+
+    username = test_user["username"]
+    codes = [str(600000 + index) for index in range(25)]
+    second_batch_entered = asyncio.Event()
+    release_second_batch = asyncio.Event()
+    batches = []
+
+    async def universe():
+        return [
+            {"ticker": code, "name": f"合成证券{code}", "market": "SH", "board": "main"} for code in codes
+        ]
+
+    async def enrich(batch, *, ownership_scope):
+        assert ownership_scope == "any"
+        batches.append(batch)
+        if len(batches) == 2:
+            second_batch_entered.set()
+            await release_second_batch.wait()
+        return {code: {"dividend_yield_ttm": 4.5, "price": 10.0} for code in batch}
+
+    async def build_df(*args, **kwargs):
+        pytest.fail("分红条件单独筛选时不应读取 K 线")
+
+    monkeypatch.setattr(scanner, "_DIVIDEND_BATCH_SIZE", 10)
+    monkeypatch.setattr(scanner, "load_universe", universe)
+    monkeypatch.setattr(scanner, "enrich_ownership_and_dividends", enrich)
+    indicator = {
+        "id": "dividend-filter",
+        "name": scanner.FREE_SCAN_INDICATOR_NAME,
+        "source": "builtin",
+        "kind": "signal",
+        "dsl": scanner.FREE_SCAN_INDICATOR_DSL,
+    }
+    job = scanner.start_scan(username, [indicator], {"scope": "market", "min_dividend_yield": 3.5}, build_df)
+    job_id = job["id"]
+    handle = scanner._TASKS[job_id]
+    try:
+        await asyncio.wait_for(second_batch_entered.wait(), 5)
+        running = scanner.get_job(job_id, username)
+        assert running["status"] == "running"
+        assert running["processed"] == running["matched"] == 10
+        assert scanner.cancel_job(job_id, username)
+    finally:
+        release_second_batch.set()
+        await asyncio.wait_for(handle.wait_result(), 5)
+    completed = scanner.get_job(job_id, username)
+    assert completed["status"] == "cancelled"
+    assert completed["processed"] == 10
+    assert [row["ticker"] for row in completed["matches"]] == codes[:10]
+    assert batches == [codes[:10], codes[10:20]]
+
+
+@pytest.mark.asyncio
 async def test_scanner_applies_extra_turnover_vol_ratio_and_yang_filters(client, auth_cookies):
     import pandas as pd
 

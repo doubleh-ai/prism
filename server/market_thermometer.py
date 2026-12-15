@@ -18,7 +18,7 @@ from .market.clock import MARKET_TZ, adaptive_swr_ttls, in_market_hours, market_
 from .market.factory import get_chain
 from .market.models import KLine
 from .market.swr_cache import AsyncSWRCache
-from .market.tencent_provider import _decode_gbk, _fetch_public, _sina_symbol
+from .market.tencent_provider import _decode_gbk, _fetch_public, _finite_float, _sina_symbol
 from .work_lifecycle import get_manager
 
 INDEXES = {"sh000001": "上证指数", "sh000300": "沪深300", "sz399006": "创业板指", "sz399001": "深证成指"}
@@ -186,6 +186,9 @@ def _fetch_quotes(symbols):
             "change_pct": round(100 * (price / prev - 1), 4) if prev else None,
             "volume": volume * 100 if volume is not None else None,
             "turnover_yi": turnover / 10000 if turnover is not None else None,
+            "float_market_cap": _number(parts[44]) if len(parts) > 44 else None,
+            "pe_ttm": _finite_float(parts[39]) if len(parts) > 39 else None,
+            "pb": _finite_float(parts[46]) if len(parts) > 46 else None,
             "data_timestamp": timestamp,
             "data_as_of": data_as_of,
             "iopv": round(iopv, 4) if iopv else None,

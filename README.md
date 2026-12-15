@@ -177,7 +177,9 @@ docker run -d --name prism \
 
 ### 启用只读 MCP
 
-自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 22 项只读工具。工具包括批量 K 线、ETF 实时 IOPV 与折溢价率、盘中分时量能节奏与市场情绪、单季扣非与 ROE 拐点财务摘要、融资与资金流、多交易所期货期限结构与仓单/现货基差、事件雷达宏观主题映射及政策发布层级与量化条款标记，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。配置令牌后，高频查询默认启用有效期内内存 SWR 缓存并按交易时段定时预热常用传感器（上海交易日 09:15–15:15 每 75 秒、其余时段每 15 分钟，维护排空时自动暂停；设置 `PRISM_DISABLE_MCP_WARMER=1` 可关闭后台预热），缓存命中完整保留原始观测日期与缺数标记。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
+自托管实例可通过 `PRISM_MCP_READ_TOKEN` 启用 23 项只读工具。工具包括批量 K 线、ETF 实时 IOPV 与折溢价率、盘中分时量能节奏与市场情绪、单季扣非与 ROE 拐点财务摘要、融资与资金流、多交易所期货期限结构与仓单/现货基差、事件雷达宏观主题映射及政策发布层级与量化条款标记，以及估值、财报日历、ETF 份额和工具健康状态。令牌须使用 32–512 个可打印且无空格的 ASCII 字符，并由客户端通过 `Authorization: Bearer` 发送。配置令牌后，高频查询默认启用有效期内内存 SWR 缓存并按交易时段定时预热常用传感器（上海交易日 09:15–15:15 每 75 秒、其余时段每 15 分钟，维护排空时自动暂停；设置 `PRISM_DISABLE_MCP_WARMER=1` 可关闭后台预热），缓存命中完整保留原始观测日期与缺数标记。浏览器工作区使用现有登录会话。HTTP 与 stdio 连接方式见 [只读 MCP API](docs/API.md#standalone-read-only-mcp)。
+
+量化选股的「央企高股息」预设按披露筛选国务院国资委控股且股息率至少 3.5% 的 A 股。随行 Agent 与只读 MCP 共用 `ashare_sasac_dividend_screen`，可核对实际控制人、主要股东、分红口径与连续分红年数。
 
 只读 MCP 每进程每分钟限 360 次工具调用，`platform_health_probe` 免扣配额。
 `ashare_fundamentals` 提供近四季度市销率（`ps_ttm`）及营业总收入披露兜底，和 `equity_valuation_percentiles` 一样可用 `as_of` 查看历史时点可用数据。没有可用历史披露时，基本面可返回 `pit_filtered_unavailable`。

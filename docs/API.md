@@ -124,7 +124,7 @@ conversation-scoped capability service.
 
 ### Market research tools
 
-The catalog has 22 tools. `tools/list` provides the full input schemas and
+The catalog has 23 tools. `tools/list` provides the full input schemas and
 advertises every tool as read-only and non-destructive.
 
 | Tool | Arguments | Result |
@@ -141,6 +141,7 @@ advertises every tool as read-only and non-destructive.
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. Recent events also include `policy_authority_tier` and `has_hard_numbers` as described below. |
 | `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes, and optional `as_of` (`YYYY-MM-DD`). | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
+| `ashare_sasac_dividend_screen` | `ownership_scope` (`central_sasac` by default, `all_central`, `local_sasac`, or `all_state`), optional `symbols` (1–50 six-digit codes), `min_dividend_yield_pct` (0–30, default 3.5), `min_consecutive_years` (0–20, default 1), `exclude_st` (default true), and `limit` (1–50, default 20). | Disclosure-based class, controller, leading shareholder, report date and source, along with quote, dividend and valuation fields when available. Returns counts, unavailable symbols and examples of ownership exclusions. Omit symbols to screen a bounded candidate pool. |
 | `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
 | `equity_valuation_percentiles` | `symbols`, a list of 1–30 six-digit codes, optional `as_of` (`YYYY-MM-DD`) and `history_days` (0–120, default 0). | Trailing five-year PE, PB and cash yield percentiles with sample counts, metric-level unavailable reasons and public provenance. The as-of date bounds observations and eligible disclosures. ETFs report the unadjusted daily price source used for cash yield, either Eastmoney or Sina. ETF equity valuations require constituent history. |
 | `supply_chain_bridge` | Optional `chain_id` (up to 32 characters) and `symbol` (uppercase futures code or six-digit A-share stock code, optionally prefixed with `sh`, `sz`, or `bj`). Omit both for all chains. | Chain metadata and source, `linked_futures`, upstream and downstream futures, margin observations or previews, and deduplicated linked equities. Every equity includes its role, stage, chain identity, primary `linked_future`, all `linked_futures` and quote availability. Queries with no matching chain return `not_found`. |
@@ -150,7 +151,16 @@ advertises every tool as read-only and non-destructive.
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
 | `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices in `items` and `observations`, plus `aligned_basis` and `missing_dates`. Each `items` row includes `date`, `price`, `unit`, and `source`. Basis uses observations aligned by date and unit. Unverified units yield `unit_unverified`. Each array is bounded by `limit`. |
 | `circle_public_intel` | Optional `limit` (1–50, default 20). | Active, non-expired public circle intelligence items with timestamps, structured scenario branches, and verification metadata. |
-| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 22 tools. The error count is cached for 2 seconds. `latency_warning_ms` is 800. |
+| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 23 tools. The error count is cached for 2 seconds. `latency_warning_ms` is 800. |
+
+`ashare_sasac_dividend_screen` distinguishes the State Council SASAC from
+other central state entities such as the Ministry of Finance and Central Huijin,
+and from local state controllers. The classification uses disclosed controller or
+shareholder names. The screen uses cash distributions that have taken effect.
+If annual payouts from two fiscal years fall within 365 days, it keeps only the
+most recent fiscal year's annual payout and retains interim payouts in the window.
+When no payout went ex-dividend in that window, a recent completed fiscal year
+can supply the cash dividend total. `dividend_window` identifies the method used.
 
 A-share fundamentals preserve actual `reporting_period` and provide
 `latest_quarter`, `report_period`, `deducted_net_profit_yoy_pct`,
@@ -812,6 +822,19 @@ Supported indicators: `sma`, `ema`, `macd`, `rsi`, `boll` (Bollinger Bands),
 `kdj`, `atr`, `obv`, `cci`, `willr`, `mfi`, `adx`, `stoch`, `vwap`, `ichimoku`, etc.
 
 Results are cached per-ticker for 60s.
+
+### Quantitative screener
+
+`GET /api/indicators/universe/summary` accepts optional `ownership_filter`
+with `any` as the default. A state ownership scope counts candidates after
+applying market, board and ST settings. The scan verifies disclosures for
+these candidates when it runs.
+
+`POST /api/indicators/{id}/scan-jobs` accepts the same `ownership_filter`
+values as the MCP screen plus `any`, and an optional `min_dividend_yield`
+from 0 to 30 percent. Both fields may be combined with technical filters.
+Matches include the ownership tier, controller, cash dividend yield and
+consecutive dividend years when available.
 
 ## Utility
 

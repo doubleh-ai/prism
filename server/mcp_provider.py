@@ -58,6 +58,7 @@ from .market.sensor_args import (
     KlineBatchArgs,
     MarginCapitalFlowsArgs,
     QuoteCode,
+    SasacDividendScreenArgs,
 )
 from .market.swr_cache import AsyncSWRCache, clear_all_swr_caches
 from .market.tencent_provider import _sina_symbol
@@ -88,6 +89,7 @@ _DRAGON_TIGER_SWR = AsyncSWRCache()
 _GLOBAL_MACRO_SWR = AsyncSWRCache()
 _FUTURES_SNAPSHOT_SWR = AsyncSWRCache()
 _SPOT_HISTORY_SWR = AsyncSWRCache()
+_SASAC_DIVIDEND_SWR = AsyncSWRCache()
 
 
 def _authorize(request: Request) -> None:
@@ -342,6 +344,31 @@ async def ashare_calendar_read(**arguments) -> dict:
     from .ashare_calendar import fetch_ashare_calendar
 
     return await fetch_ashare_calendar(**arguments)
+
+
+async def ashare_sasac_dividend_screen_read(**arguments) -> dict:
+    from .market.state_ownership import screen_state_owned_dividend_stocks
+
+    now = datetime.now(MARKET_TZ)
+    key = (
+        database.DB_PATH,
+        now.date(),
+        screen_state_owned_dividend_stocks,
+        arguments["ownership_scope"],
+        tuple(arguments["symbols"] or ()),
+        arguments["min_dividend_yield_pct"],
+        arguments["min_consecutive_years"],
+        arguments["exclude_st"],
+        arguments["limit"],
+    )
+    fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=now)
+    return await _SASAC_DIVIDEND_SWR.get_or_fetch(
+        key,
+        fresh_ttl=fresh_ttl,
+        swr_ttl=swr_ttl,
+        loader=partial(screen_state_owned_dividend_stocks, **arguments),
+        can_cache=lambda result: not result.get("stale"),
+    )
 
 
 async def etf_share_flows_read(**arguments) -> dict:
@@ -1052,6 +1079,13 @@ def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
         ):
             return "degraded", "stale_data"
         cache_hit = _is_cache_hit(data)
+        if (
+            tool_name == "ashare_sasac_dividend_screen"
+            and status in ("ok", "partial")
+            and type(data.get("checked_count")) is int
+            and data["checked_count"] > 0
+        ):
+            return ("cache_hit" if cache_hit else "healthy"), None
         if status == "partial":
             if cache_hit:
                 return "cache_hit", None
@@ -1222,6 +1256,12 @@ _TOOLS = {
     "ashare_calendar": Tool(
         "读取财报预约、限售解禁及除权除息披露。", AShareCalendarArgs, ashare_calendar_read
     ),
+    "ashare_sasac_dividend_screen": Tool(
+        "依据实际控制人和股东披露筛选国资控股高股息 A 股，区分国务院国资委、其他中央国有和地方国资委。",
+        SasacDividendScreenArgs,
+        ashare_sasac_dividend_screen_read,
+        timeout=25,
+    ),
     "etf_share_flows": Tool(
         "读取 ETF 份额净申赎、单位净值与背离信号。", EtfShareFlowArgs, etf_share_flows_read
     ),
@@ -1271,6 +1311,7 @@ _TOOL_CATEGORIES = {
     "margin_and_capital_flows": "equity",
     "ashare_fundamentals": "equity",
     "ashare_calendar": "equity",
+    "ashare_sasac_dividend_screen": "equity",
     "etf_share_flows": "equity",
     "equity_valuation_percentiles": "equity",
     "futures_term_structure": "futures",

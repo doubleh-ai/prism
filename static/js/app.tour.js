@@ -20,11 +20,11 @@ Object.assign(App, {
       {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。Agent 设置中可切换入口并选择慢速演示或极速直达。手机可从操作回执打开现场。"},
     ],
     screener: [
-      {sel:"#marketScanQuickPresets",title:"实战口诀快选",text:"悬停任一按钮可查看具体量化条件，点击「严选启动」或「右侧防坑」即自动填好换手率、量比与均量线条件。"},
+      {sel:"#marketScanQuickPresets",title:"快捷选股预设",text:"悬停按钮可查看筛选条件。点击「央企高股息」会填入国务院国资委控股、股息率至少 3.5% 的条件。"},
       {sel:"#marketScanExtraBox",title:"核心量价条件与 ? 悬浮提示",text:"保留最常用的均量线、换手率、量比与高低分位 4 项核心控件；鼠标移至任意 ? 图标即可悬浮查看实战阈值说明。"},
-      {sel:"#marketScanAdvFold",title:"进阶防骗炮与指标叠加",text:"按需展开可勾选真阳线防冲高回落、站上 20 日生命线、涨跌幅与流通市值区间，或叠加 MACD/均线金叉指标。"},
+      {sel:"#marketScanAdvFold",title:"进阶筛选与指标叠加",text:"展开后可设置实控人属性和最低股息率，也可按需要增加涨跌幅、流通市值或技术指标条件。"},
       {sel:"#marketScanScopeFold",title:"股票池与信号回溯",text:"信号回溯（1=仅看最新，3~5=近几日触发）与最低成交额（10000万=1亿）等范围设置均收纳在此，标题栏实时显示摘要。"},
-      {sel:"#marketScanStart",title:"秒级扫描与 Agent 精选",text:"启动扫描后实时输出换手、量比与四象限标签，完成后可点击「优中选优」交由随行 Agent 二次把关。"},
+      {sel:"#marketScanStart",title:"启动扫描与查看命中",text:"结果按所选条件展示技术信号、实控人类别或分红指标。完成后可点击「优中选优」，让随行 Agent 比较候选股。"},
     ],
     indicators: [
       {sel:"#indicatorInput",title:"生成量化指标",text:"输入中文条件或通达信、同花顺公式，也可让随行 Agent 代为编译并保存指标。"},

@@ -5896,6 +5896,14 @@ details.market-kline-provenance[open] > summary.market-kline-prov-summary {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
+.scan-ownership-fields .market-field {
+  min-width: 0;
+}
+.scan-ownership-fields :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
 .scan-core-pair-grid .market-field > span,
 .scan-extra-filter-box > .market-field > span,
 .scan-fold-body .market-field > span {

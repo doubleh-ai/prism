@@ -24,6 +24,7 @@ def calendar_date(value: str) -> str:
 AShareCode = Annotated[str, Field(pattern=r"^[0-9]{6}$"), AfterValidator(ashare_code)]
 CalendarDate = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"), AfterValidator(calendar_date)]
 AShareSymbols = Annotated[list[AShareCode], Field(min_length=1, max_length=30)]
+OwnershipScope = Literal["central_sasac", "all_central", "local_sasac", "all_state"]
 
 
 def _quote_code(symbol: str) -> str:
@@ -54,6 +55,15 @@ class MarginCapitalFlowsArgs(ClosedModel):
 
 class AShareObservationArgs(ClosedModel):
     symbols: AShareSymbols
+
+
+class SasacDividendScreenArgs(ClosedModel):
+    ownership_scope: OwnershipScope = "central_sasac"
+    symbols: list[AShareCode] | None = Field(default=None, min_length=1, max_length=50)
+    min_dividend_yield_pct: float = Field(default=3.5, ge=0.0, le=30.0)
+    min_consecutive_years: int = Field(default=1, ge=0, le=20)
+    exclude_st: bool = True
+    limit: int = Field(default=20, ge=1, le=50)
 
 
 class SensorDateRange(ClosedModel):

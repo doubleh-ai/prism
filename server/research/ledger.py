@@ -846,8 +846,12 @@ def ingest_market_snapshot(
                         "source": section.get("source"),
                         "url": _safe_url(section.get("url")),
                         "data_period": _publication(section.get("data_period"))[0],
-                        "symbol": observation.get("symbol"),
-                        "name": observation.get("name"),
+                        "symbol": section["symbol"] if isinstance(section.get("symbol"), str) else symbol,
+                        "name": (
+                            section["name"]
+                            if isinstance(section.get("name"), str)
+                            else observation.get("name")
+                        ),
                     }
                     for number, section in enumerate(sections, start=1)
                 ],

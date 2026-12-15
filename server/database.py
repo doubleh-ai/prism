@@ -199,6 +199,21 @@ def init_db():
             );
             CREATE INDEX IF NOT EXISTS idx_market_cache_expires
                 ON market_cache(expires_at);
+            CREATE TABLE IF NOT EXISTS stock_ownership_cache (
+                symbol TEXT PRIMARY KEY,
+                name TEXT DEFAULT '',
+                ownership_tier TEXT NOT NULL,
+                classification_basis TEXT DEFAULT '',
+                actual_controller TEXT DEFAULT '',
+                top_holder_name TEXT DEFAULT '',
+                top_holder_ratio REAL,
+                report_date TEXT DEFAULT '',
+                source_url TEXT DEFAULT '',
+                fetched_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_stock_ownership_tier
+                ON stock_ownership_cache(ownership_tier, expires_at);
             CREATE TABLE IF NOT EXISTS analysis_nodes (
                 id TEXT PRIMARY KEY,
                 conv_id TEXT NOT NULL,
