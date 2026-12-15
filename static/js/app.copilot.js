@@ -6,7 +6,8 @@
   var MIN_COPILOT_W = 380;
   var MAX_COPILOT_W = 920;
 
-  var PRESET_NEGATIVE_RULES = [
+  var _shared = (typeof window !== 'undefined' && window.PrismCopilotShared) || {};
+  var PRESET_NEGATIVE_RULES = _shared.PRESET_NEGATIVE_RULES || [
     '排除 ST 与退市整理风险标的',
     '回避近5年 >85% 分位的单边追高',
     '日成交额低于 2 亿元不参与',
@@ -14,7 +15,7 @@
     '触及预设止损失效位无条件离场，不逆势补仓'
   ];
 
-  var PERSONA_TEMPLATES = [
+  var PERSONA_TEMPLATES = _shared.PERSONA_TEMPLATES || [
     {
       id: 'steady_core',
       name: '稳健底仓 · 龙头白马',
@@ -25,115 +26,22 @@
       max_position_pct: 20,
       max_drawdown_pct: 10,
       allow_leverage: false,
-      negative_rules: [
-        '排除 ST 与退市整理风险标的',
-        '回避近5年 >85% 分位的单边追高',
-        '回避缺少现金流兑现的纯概念题材'
-      ],
+      negative_rules: ['排除 ST 与退市整理风险标的', '回避近5年 >85% 分位的单边追高', '回避缺少现金流兑现的纯概念题材'],
       note: '结论先行，优先核查扣非净利与经营现金流匹配度；估值高于历史 70% 分位时主动提示回调风险。',
-      traits: [
-        '财报分析必查经营现金流净额是否持续覆盖净利润',
-        '政策预期快速拉升时不重仓追涨，优先等缩量回调机会'
-      ]
-    },
-    {
-      id: 'growth_trend',
-      name: '主线景气 · 右侧趋势',
-      fit: '适合跟踪 AI 算力 / 科技成长主线波段',
-      archetype: 'trend',
-      style: 'balanced',
-      horizon: 'medium',
-      max_position_pct: 25,
-      max_drawdown_pct: 12,
-      allow_leverage: false,
-      negative_rules: [
-        '排除 ST 与退市整理风险标的',
-        '日成交额低于 2 亿元不参与',
-        '触及预设止损失效位无条件离场，不逆势补仓'
-      ],
-      note: '聚焦订单排产与行业景气边际加速，每次推演必须给出明确的均线支撑位与破位止损线。',
-      traits: [
-        '优先选择有真实订单与业绩兑现的主线龙头或核心 ETF',
-        '高位放量滞涨或有效跌破 20 日均线时果断减仓保护利润'
-      ]
-    },
-    {
-      id: 'cycle_cross',
-      name: '产业供需 · 股期联动',
-      fit: '适合大宗商品周期与上下游顺价研究',
-      archetype: 'cycle',
-      style: 'balanced',
-      horizon: 'medium',
-      max_position_pct: 25,
-      max_drawdown_pct: 15,
-      allow_leverage: true,
-      negative_rules: [
-        '排除 ST 与退市整理风险标的',
-        '回避近5年 >85% 分位的单边追高',
-        '触及预设止损失效位无条件离场，不逆势补仓'
-      ],
-      note: '必查近 5 年价格分位、期现基差与交易所仓单库存，严格区分供给收缩与终端需求真实回暖。',
-      traits: [
-        '看多周期品前先核对下游利润与开工率能否承接顺价',
-        '商品价格处于近 5 年 85% 以上极高分位时重点防范利好兑现'
-      ]
-    },
-    {
-      id: 'catalyst_agile',
-      name: '催化快反 · 小仓试错',
-      fit: '适合结合风向与圈内情报捕捉短线预期差',
-      archetype: 'trend',
-      style: 'aggressive',
-      horizon: 'short',
-      max_position_pct: 15,
-      max_drawdown_pct: 8,
-      allow_leverage: false,
-      negative_rules: [
-        '排除 ST 与退市整理风险标的',
-        '回避近5年 >85% 分位的单边追高',
-        '日成交额低于 2 亿元不参与',
-        '触及预设止损失效位无条件离场，不逆势补仓'
-      ],
-      note: '直奔核心催化增量与市场预期差；若盘口已提前抢跑大涨，必须第一时间警示冲高分化风险。',
-      traits: [
-        '圈内传闻必须交叉比对当日成交量能与前排龙头承接力度',
-        '短线试错单笔亏损触及止损线立即离场，绝不拖成被动长线'
-      ]
-    },
-    {
-      id: 'defensive_yield',
-      name: '低波红利 · 绝对收益',
-      fit: '适合大资金防守底仓与期现套保对冲',
-      archetype: 'defensive',
-      style: 'conservative',
-      horizon: 'long',
-      max_position_pct: 20,
-      max_drawdown_pct: 6,
-      allow_leverage: true,
-      negative_rules: [
-        '排除 ST 与退市整理风险标的',
-        '回避近5年 >85% 分位的单边追高',
-        '日成交额低于 2 亿元不参与',
-        '回避缺少现金流兑现的纯概念题材'
-      ],
-      note: '以本金安全与赔率确定性为第一优先级，重点评估股息率安全垫、自由现金流与极端情景压力测试。',
-      traits: [
-        '仅将连续三年分红稳定且自由现金流充沛的标的纳入底仓',
-        '市场一致预期过热时主动分批降仓锁定确定性收益'
-      ]
+      traits: ['财报分析必查经营现金流净额是否持续覆盖净利润', '政策预期快速拉升时不重仓追涨，优先等缩量回调机会']
     }
   ];
 
-  var PRESET_PERSONA_TRAITS = [
+  var PRESET_PERSONA_TRAITS = _shared.PRESET_PERSONA_TRAITS || [
     '财报分析必查经营现金流净额是否持续覆盖净利润',
-    '政策预期快速拉升时不重仓追涨，等量能企稳与回调机会',
-    '优先选择有业绩兑现的主线龙头或 ETF，回避纯概念后排跟风',
-    '圈内传闻必须与客观盘口涨跌、成交量及官方公告交叉核验',
-    '单笔亏损触及止损红线无条件认错离场，绝不逆势向下摊平',
-    '商品或个股处于近 5 年 85% 以上分位时主动提示冲高分化风险'
+    '政策预期快速拉升时不重仓追涨，等量能企稳与回调机会'
   ];
 
   function setCssVar(name, val) {
+    if (_shared.setCssVar) {
+      _shared.setCssVar(name, val);
+      return;
+    }
     var root = document.documentElement;
     if (root && root.style && typeof root.style.setProperty === 'function') {
       root.style.setProperty(name, val);

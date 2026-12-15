@@ -430,7 +430,9 @@ async def test_adjusted_kline_fails_over_and_preserves_cached_provenance(client,
     assert data["bars"][-1]["raw_close"] == 11 and data["bars"][-1]["adj_factor"] == 1
 
     fallback.get_kline = failed
-    with get_db() as db:
+    from server.database import get_cache_db
+
+    with get_cache_db() as db:
         db.execute("UPDATE market_cache SET expires_at=?", [time.time() - 1])
     stale = await call_tool(client, mcp_headers, "ashare_kline", args)
     assert stale["bars"] == data["bars"]

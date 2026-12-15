@@ -1,0 +1,333 @@
+/* Prism Federated Multi-Seat Team Cards, Triage Banner & Workbench Action Chips */
+.copilot-engine-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  border: 1px solid var(--border2, #c9d5c4);
+  background: var(--bg2, #f0f3ed);
+  color: var(--text2, #495d50);
+}
+.copilot-engine-badge .ceb-dot {
+  flex: none;
+  fill: currentColor;
+}
+.copilot-engine-badge em {
+  font-style: normal;
+  padding-inline-start: 5px;
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  opacity: 0.85;
+  font-weight: 500;
+}
+.copilot-engine-badge.is-vip {
+  border-color: color-mix(in srgb, var(--accent, #2d6b58) 42%, var(--border));
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+}
+.copilot-engine-badge.is-owner {
+  border-color: rgba(180, 83, 9, 0.42);
+  background: rgba(245, 158, 11, 0.12);
+  color: #b45309;
+}
+html.dark .copilot-engine-badge.is-owner,
+html[data-theme="dark"] .copilot-engine-badge.is-owner {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(251, 191, 36, 0.36);
+}
+
+.team-triage-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border, #dfe5da);
+  background: color-mix(in srgb, var(--accent, #2d6b58) 5%, var(--bg2, #f0f3ed));
+  font-size: 11.5px;
+}
+.team-triage-banner__left,
+.team-triage-banner__right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.team-triage-pill {
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--accent, #2d6b58);
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+html.dark .team-triage-pill,
+html[data-theme="dark"] .team-triage-pill {
+  color: #0f1d16;
+}
+.team-triage-reason {
+  color: var(--text2, #586d5b);
+  overflow-wrap: anywhere;
+}
+.team-triage-count,
+.team-wall-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border2, #c9d5c4);
+  background: var(--surface, #ffffff);
+  color: var(--text2, #495d50);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.team-seat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.team-seat-card {
+  min-width: 0;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #dfe5da);
+  border-left: 3px solid var(--accent, #2d6b58);
+  background: var(--surface, #ffffff);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.team-seat-card.is-cautious {
+  border-left-color: #d97706;
+}
+.team-seat-card.is-neutral {
+  border-left-color: var(--border2, #c9d5c4);
+}
+html.dark .team-seat-card,
+html[data-theme="dark"] .team-seat-card {
+  background: var(--bg2, #18191e);
+  border-color: var(--border, #282a32);
+}
+.team-seat-card__hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.team-seat-card__who {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.team-seat-card__avatar {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 32%, var(--border));
+  display: inline-grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+}
+.team-seat-card__titles {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.team-seat-card__titles strong {
+  font-size: 12px;
+  color: var(--text, #26382e);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-seat-card__titles span {
+  font-size: 10.5px;
+  color: var(--text3, #76866d);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-seat-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  white-space: nowrap;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+}
+.team-seat-pill.is-cautious {
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+}
+html.dark .team-seat-pill.is-cautious,
+html[data-theme="dark"] .team-seat-pill.is-cautious {
+  color: #fcd34d;
+}
+.team-seat-pill.is-neutral {
+  background: var(--bg3, #e8ede4);
+  color: var(--text2, #586d5b);
+}
+.team-seat-card__summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text2, #495d50);
+  overflow-wrap: anywhere;
+}
+
+.team-workbench-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border, #dfe5da);
+}
+.team-workbench-actions__lbl {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text3, #76866d);
+  margin-inline-end: 2px;
+}
+.team-wb-action-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 38%, var(--border2, #c9d5c4));
+  border-radius: 999px;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+  padding: 4px 10px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.team-wb-action-btn:hover {
+  background: var(--accent, #2d6b58);
+  color: #ffffff;
+}
+html.dark .team-wb-action-btn:hover,
+html[data-theme="dark"] .team-wb-action-btn:hover {
+  color: #0f1d16;
+}
+
+@media (max-width: 640px) {
+  .team-seat-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ═══ @Seat Mention Autocomplete + Composer @ Trigger ═══ */
+.ac-dropdown {
+  position: fixed;
+  z-index: 1650;
+  min-width: 260px;
+  max-width: min(390px, calc(100vw - 24px));
+  max-height: min(320px, 48vh);
+  overflow-y: auto;
+  background: var(--sidebar, #1c1a16);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.34);
+}
+.ac-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 7px 12px;
+  background: inherit;
+  font-size: 10px;
+  color: var(--text3, #8f9e92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.ac-header-hint {
+  font-size: 9.5px;
+  opacity: 0.78;
+}
+.ac-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: 12px;
+  color: #e4e9e4;
+  border-left: 2px solid transparent;
+}
+.ac-item:hover,
+.ac-item.sel {
+  background: rgba(45, 107, 88, 0.24);
+  border-left-color: var(--accent, #2d6b58);
+  color: #ffffff;
+}
+.ac-item.is-team-mention {
+  align-items: flex-start;
+  padding: 8px 12px;
+}
+.ac-mention-badge {
+  flex: none;
+  margin-top: 1px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(45, 107, 88, 0.22);
+  color: #7ee2c0;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+.ac-mention-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.ac-mention-top {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ac-mention-tag {
+  font-weight: 700;
+  font-size: 12px;
+  color: #ffffff;
+}
+.ac-mention-title {
+  font-size: 11px;
+  color: #b7c6bc;
+}
+.ac-mention-role {
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #96a89c;
+  overflow-wrap: anywhere;
+}
+.cmp-mention-btn {
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}

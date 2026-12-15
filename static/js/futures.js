@@ -1415,7 +1415,7 @@ const OVERVIEW_TOUR_STEPS = [
   {
     sel: '#futuresCopilotLauncher, #futuresCopilotShell .copilot-hd, #futuresRailAgentBtn, #futuresTopbarAgentBtn',
     title: '跨模块随行 Agent',
-    text: '点击底部浮岛或按 ⌘K 唤起 Agent，期货与股票工作区共享当前会话，Agent 会关联当前品种。在 Agent 设置中可切换入口并配置投研画像、仓位盯盘和模型偏好。',
+    text: '点击底部浮岛或按 ⌘K 唤起 Agent，期货与股票工作区共享当前会话，Agent 会关联当前品种。若账号已开通「多席位投研顾问团」，输入 @ 或点击「@ 席位」即可直接点名 @司南 或 @投委会，并可在下拉框切换「投研团队引擎」与「单模型直连」。在 Agent 设置中可切换入口并配置投研画像、仓位盯盘和模型偏好。',
     note: '随时点击右上角「?」可再次打开本指引。',
   },
 ];

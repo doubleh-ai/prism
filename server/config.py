@@ -287,6 +287,11 @@ BAOSTOCK_TIMEOUT = int(os.environ.get("PRISM_BAOSTOCK_TIMEOUT", "10"))
 CAPABILITY_INTERNAL_URL = os.environ.get("PRISM_INTERNAL_API_URL", "http://127.0.0.1:8088").rstrip("/")
 CAPABILITY_TOKEN_TTL = max(60, min(3600, int(os.environ.get("PRISM_CAPABILITY_TOKEN_TTL", "1800"))))
 
+# Optional external multi-seat advisory engine (disabled unless configured).
+TEAM_ENGINE_URL = os.environ.get("PRISM_TEAM_ENGINE_URL", "").strip().rstrip("/")
+TEAM_ENGINE_SECRET = os.environ.get("PRISM_TEAM_ENGINE_SECRET", "").strip()
+TEAM_ENGINE_TIMEOUT_SECONDS = float(os.environ.get("PRISM_TEAM_ENGINE_TIMEOUT", "45"))
+
 # Operator-supplied label only; never treated as proof of production deployment.
 _OPERATIONS_ENVIRONMENT = os.environ.get("PRISM_ENVIRONMENT", "unknown").lower()
 OPERATIONS_ENVIRONMENT = (

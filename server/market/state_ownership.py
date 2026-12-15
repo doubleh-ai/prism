@@ -271,7 +271,7 @@ def matches_ownership_scope(tier: str, scope: str) -> bool:
 
 
 def _lookup_ownership(symbol):
-    with suppress(sqlite3.Error), database.get_db() as db:
+    with suppress(sqlite3.Error), database.get_cache_db() as db:
         row = db.execute("SELECT * FROM stock_ownership_cache WHERE symbol = ?", (symbol,)).fetchone()
         if row and row["ownership_tier"] in _OWNERSHIP_LABELS and row["ownership_tier"] != "unverified":
             return dict(row) | {"ownership_label": _OWNERSHIP_LABELS[row["ownership_tier"]]}
@@ -279,7 +279,7 @@ def _lookup_ownership(symbol):
 
 
 def _remember_ownership(row):
-    with suppress(sqlite3.Error), database.get_db() as db:
+    with suppress(sqlite3.Error), database.get_cache_db() as db:
         db.execute(
             """INSERT INTO stock_ownership_cache (
                 symbol, name, ownership_tier, classification_basis, actual_controller,
@@ -331,7 +331,13 @@ async def fetch_stock_ownership(symbol: str) -> dict:
         return row
 
     return await _OWNERSHIP_CACHE.get_or_fetch(
-        (database.DB_PATH, code, _fetch_ownership_payload, public_network.async_client, read_public_bytes),
+        (
+            database._effective_cache_db_path(),
+            code,
+            _fetch_ownership_payload,
+            public_network.async_client,
+            read_public_bytes,
+        ),
         fresh_ttl=_OWNERSHIP_MEMORY_TTL,
         swr_ttl=_OWNERSHIP_MEMORY_TTL,
         loader=load,
@@ -348,7 +354,7 @@ def _cached_candidates(scope):
         tiers = [tier for tier in _OWNERSHIP_LABELS if tier != "unverified"]
     if not tiers:
         return []
-    with suppress(sqlite3.Error), database.get_db() as db:
+    with suppress(sqlite3.Error), database.get_cache_db() as db:
         placeholders = ", ".join("?" for _ in tiers)
         rows = db.execute(
             f"""SELECT symbol FROM stock_ownership_cache

@@ -65,6 +65,7 @@ from .market.tencent_provider import _sina_symbol
 from .private_agent import _has_table, _jload
 from .release import APP_VERSION, _read_deployed_revision
 from .request_validation import ClosedModel, read_model_body
+from .sensor_registry import SENSOR_METADATA
 from .source_urls import public_source_url, source_display_payload
 from .work_adapters import async_work
 from .work_lifecycle import get_manager
@@ -684,22 +685,35 @@ async def _warm_sensor(manager, read):
 
 
 async def _warm_sensor_stage(manager, *readers, timeout=12):
-    tasks = []
-    try:
-        async with asyncio.timeout(timeout), asyncio.TaskGroup() as group:
-            for read in readers:
-                if manager.observe()["state"] != "running":
-                    break
-                tasks.append(group.create_task(_warm_sensor(manager, read)))
-                await asyncio.sleep(0.15)
-            pending = {task for task in tasks if not task.done()}
-            while pending and manager.observe()["state"] == "running":
-                _, pending = await asyncio.wait(pending, timeout=0.15)
-            for task in pending:
-                task.cancel()
-    except TimeoutError:
-        pass
-    return [task.result() if not task.cancelled() else None for task in tasks]
+    results: list[object | None] = []
+    chunk_size = 6
+    deadline = time.monotonic() + timeout
+    for offset in range(0, len(readers), chunk_size):
+        if manager.observe()["state"] != "running":
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        batch = readers[offset : offset + chunk_size]
+        tasks = []
+        try:
+            async with asyncio.timeout(remaining), asyncio.TaskGroup() as group:
+                for read in batch:
+                    if manager.observe()["state"] != "running":
+                        break
+                    tasks.append(group.create_task(_warm_sensor(manager, read)))
+                    await asyncio.sleep(0.1)
+                pending = {task for task in tasks if not task.done()}
+                while pending and manager.observe()["state"] == "running":
+                    _, pending = await asyncio.wait(pending, timeout=0.15)
+                for task in pending:
+                    task.cancel()
+        except TimeoutError:
+            pass
+        results.extend(task.result() if task.done() and not task.cancelled() else None for task in tasks)
+        if offset + chunk_size < len(readers) and (deadline - time.monotonic()) > 0.25:
+            await asyncio.sleep(0.25)
+    return results
 
 
 async def run_mcp_sensor_warmer_loop(manager) -> None:
@@ -1212,119 +1226,85 @@ class Tool:
     list_limit: int | None = None
 
 
+def _registered_tool(
+    name: str,
+    arguments: type[ClosedModel],
+    read: Callable[..., Awaitable],
+    *,
+    timeout: int | None = None,
+    list_limit: int | None = None,
+) -> Tool:
+    spec = SENSOR_METADATA[name]
+    return Tool(
+        spec.description,
+        arguments,
+        read,
+        timeout=timeout if timeout is not None else spec.timeout,
+        list_limit=list_limit if list_limit is not None else spec.list_limit,
+    )
+
+
 _TOOLS = {
-    "market_thermometer": Tool(
-        "读取公开市场温度和期货风向标。", ClosedModel, market_thermometer.fetch_market_thermometer
+    "market_thermometer": _registered_tool(
+        "market_thermometer", ClosedModel, market_thermometer.fetch_market_thermometer
     ),
-    "etf_opportunity_pool": Tool(
-        "读取精选 ETF 的公开行情和统计。", ClosedModel, market_thermometer.fetch_curated_etf_pool
+    "etf_opportunity_pool": _registered_tool(
+        "etf_opportunity_pool", ClosedModel, market_thermometer.fetch_curated_etf_pool
     ),
-    "ashare_observations": Tool(
-        "读取 A 股及 ETF 的报价和近期观察指标。",
-        ObservationArgs,
-        market_thermometer.fetch_symbol_observations,
+    "ashare_observations": _registered_tool(
+        "ashare_observations", ObservationArgs, market_thermometer.fetch_symbol_observations
     ),
-    "ashare_quotes": Tool(
-        "读取 A 股及 ETF 的公开报价。", QuoteArgs, market_thermometer.fetch_autopilot_quotes
-    ),
-    "ashare_kline": Tool("读取 A 股及 ETF 的 OHLCV、复权方式和数据来源。", KlineArgs, ashare_kline),
-    "ashare_kline_batch": Tool(
-        "并发读取最多 30 个 A 股、ETF 或指数的 OHLCV，附实际复权方式与缓存状态。",
-        KlineBatchArgs,
-        ashare_kline_batch,
-    ),
-    "market_breadth_sentiment": Tool(
-        "读取 A 股涨跌广度、涨跌停、炸板率、相对成交额与情绪温度。",
+    "ashare_quotes": _registered_tool("ashare_quotes", QuoteArgs, market_thermometer.fetch_autopilot_quotes),
+    "ashare_kline": _registered_tool("ashare_kline", KlineArgs, ashare_kline),
+    "ashare_kline_batch": _registered_tool("ashare_kline_batch", KlineBatchArgs, ashare_kline_batch),
+    "market_breadth_sentiment": _registered_tool(
+        "market_breadth_sentiment",
         BreadthSentimentArgs,
         market_breadth.fetch_market_breadth_sentiment,
     ),
-    "margin_and_capital_flows": Tool(
-        "读取沪深融资余额及标的融资净买入、买入占成交比与主力资金观测。",
-        MarginCapitalFlowsArgs,
-        fetch_margin_and_capital_flows,
+    "margin_and_capital_flows": _registered_tool(
+        "margin_and_capital_flows", MarginCapitalFlowsArgs, fetch_margin_and_capital_flows
     ),
-    "futures_term_structure": Tool(
-        "读取近月、主力、远月期限结构、年化展期收益及仓单覆盖。交易所数据缺失时可使用新浪同日合约行情。",
-        FuturesTermStructureArgs,
-        futures_term_structure.snapshot,
+    "futures_term_structure": _registered_tool(
+        "futures_term_structure", FuturesTermStructureArgs, futures_term_structure.snapshot
     ),
-    "ashare_fundamentals": Tool(
-        "批量读取 A 股估值及财务指标。指定 as_of 时限定为该日已可见的数据。",
-        FundamentalsArgs,
-        ashare_fundamentals,
+    "ashare_fundamentals": _registered_tool("ashare_fundamentals", FundamentalsArgs, ashare_fundamentals),
+    "ashare_calendar": _registered_tool("ashare_calendar", AShareCalendarArgs, ashare_calendar_read),
+    "ashare_sasac_dividend_screen": _registered_tool(
+        "ashare_sasac_dividend_screen", SasacDividendScreenArgs, ashare_sasac_dividend_screen_read
     ),
-    "ashare_calendar": Tool(
-        "读取财报预约、限售解禁及除权除息披露。", AShareCalendarArgs, ashare_calendar_read
+    "etf_share_flows": _registered_tool("etf_share_flows", EtfShareFlowArgs, etf_share_flows_read),
+    "equity_valuation_percentiles": _registered_tool(
+        "equity_valuation_percentiles", EquityValuationArgs, equity_valuation_percentiles_read
     ),
-    "ashare_sasac_dividend_screen": Tool(
-        "依据实际控制人和股东披露筛选国资控股高股息 A 股，区分国务院国资委、其他中央国有和地方国资委。",
-        SasacDividendScreenArgs,
-        ashare_sasac_dividend_screen_read,
-        timeout=25,
+    "futures_wind_vane": _registered_tool("futures_wind_vane", WindVaneArgs, futures_wind_vane),
+    "futures_snapshot": _registered_tool("futures_snapshot", SnapshotArgs, futures_snapshot_read),
+    "supply_chain_bridge": _registered_tool(
+        "supply_chain_bridge", SupplyChainArgs, futures_equity_bridge.fetch_supply_chain_bridge
     ),
-    "etf_share_flows": Tool(
-        "读取 ETF 份额净申赎、单位净值与背离信号。", EtfShareFlowArgs, etf_share_flows_read
+    "dragon_tiger_overview": _registered_tool(
+        "dragon_tiger_overview", DragonTigerArgs, dragon_tiger_overview
     ),
-    "equity_valuation_percentiles": Tool(
-        "读取 A 股与 ETF 的五年估值和股息率分位，可附近期逐日时点分位。",
-        EquityValuationArgs,
-        equity_valuation_percentiles_read,
-    ),
-    "futures_wind_vane": Tool("读取代表性期货行情、现货基差和仓单预览。", WindVaneArgs, futures_wind_vane),
-    "futures_snapshot": Tool("读取单个期货品种的研究快照。", SnapshotArgs, futures_snapshot_read),
-    "supply_chain_bridge": Tool(
-        "读取期股产业链、利润和联动预览。", SupplyChainArgs, futures_equity_bridge.fetch_supply_chain_bridge
-    ),
-    "dragon_tiger_overview": Tool(
-        "读取 A 股龙虎榜和期货会员持仓排名。", DragonTigerArgs, dragon_tiger_overview
-    ),
-    "global_macro_parity": Tool("读取海外基准、汇率和跨市场价差。", GlobalMacroArgs, global_macro_parity),
-    "futures_spot_history": Tool(
-        "读取期货品种对应的现货历史观测。",
+    "global_macro_parity": _registered_tool("global_macro_parity", GlobalMacroArgs, global_macro_parity),
+    "futures_spot_history": _registered_tool(
+        "futures_spot_history",
         SpotHistoryMcpArgs,
         futures_spot_history_read,
         timeout=futures_spot_history.TOTAL_SECONDS + 5,
         list_limit=_SPOT_HISTORY_MAX,
     ),
-    "radar_recent_events": Tool(
-        "按重要性分级读取最近的公开雷达事件。", RadarArgs, partial(_read_database, radar_recent_events)
+    "radar_recent_events": _registered_tool(
+        "radar_recent_events", RadarArgs, partial(_read_database, radar_recent_events)
     ),
-    "circle_public_intel": Tool(
-        "读取尚未过期的圈内公开情报。", CircleArgs, partial(_read_database, circle_public_intel)
+    "circle_public_intel": _registered_tool(
+        "circle_public_intel", CircleArgs, partial(_read_database, circle_public_intel)
     ),
-    "platform_health_probe": Tool(
-        "读取服务版本、过去 24 小时错误数量和各只读工具的运行状态。",
-        ClosedModel,
-        _platform_health_probe_read,
-        timeout=3,
+    "platform_health_probe": _registered_tool(
+        "platform_health_probe", ClosedModel, _platform_health_probe_read
     ),
 }
 
-_TOOL_CATEGORIES = {
-    "market_thermometer": "equity",
-    "etf_opportunity_pool": "equity",
-    "ashare_observations": "equity",
-    "ashare_quotes": "equity",
-    "ashare_kline": "equity",
-    "ashare_kline_batch": "equity",
-    "market_breadth_sentiment": "equity",
-    "margin_and_capital_flows": "equity",
-    "ashare_fundamentals": "equity",
-    "ashare_calendar": "equity",
-    "ashare_sasac_dividend_screen": "equity",
-    "etf_share_flows": "equity",
-    "equity_valuation_percentiles": "equity",
-    "futures_term_structure": "futures",
-    "futures_wind_vane": "futures",
-    "futures_snapshot": "futures",
-    "futures_spot_history": "futures",
-    "supply_chain_bridge": "cross_market",
-    "dragon_tiger_overview": "cross_market",
-    "global_macro_parity": "cross_market",
-    "radar_recent_events": "intel_radar",
-    "circle_public_intel": "intel_radar",
-    "platform_health_probe": "system",
-}
+_TOOL_CATEGORIES = {name: spec.category for name, spec in SENSOR_METADATA.items()}
 
 
 def get_mcp_ops_summary() -> dict:
@@ -1419,9 +1399,11 @@ def _tool_list() -> dict:
         "tools": [
             {
                 "name": name,
+                "title": SENSOR_METADATA[name].title_cn,
                 "description": tool.description,
                 "inputSchema": tool.arguments.model_json_schema(),
                 "annotations": {"readOnlyHint": True, "destructiveHint": False},
+                "_meta": SENSOR_METADATA[name].mcp_meta(_CALL_TIMEOUT),
             }
             for name, tool in _TOOLS.items()
         ]

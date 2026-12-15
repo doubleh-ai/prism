@@ -14,7 +14,7 @@ from copy import deepcopy
 from typing import Any
 
 from .. import database
-from ..database import get_db
+from ..database import get_cache_db, init_cache_db
 
 _L1_MAX_ENTRIES = 4096
 _L1_CACHE: OrderedDict[str, tuple[Any, float]] = OrderedDict()
@@ -35,7 +35,7 @@ def provider_cache_key(method: str, provider_name: str, *parts: str) -> str:
 
 def _cohere_l1() -> tuple[str, int, int, int, int, int, int]:
     global _L1_TOKEN
-    token = database.cache_coherence_token()
+    token = database.market_cache_coherence_token()
     if token != _L1_TOKEN:
         _L1_CACHE.clear()
         _L1_TOKEN = token
@@ -52,13 +52,17 @@ def _remember_l1(key: str, entry: tuple[Any, float]) -> None:
 @contextmanager
 def _write_through():
     global _L1_TOKEN
-    with _L1_LOCK, get_db() as db:
+    with _L1_LOCK, get_cache_db() as db:
         # Keep unrelated entries on our own writes. An overlapping commit on
         # a different connection may also have changed them.
-        version = db.execute("PRAGMA data_version").fetchone()[0]
+        try:
+            version = db.execute("PRAGMA data_version").fetchone()[0]
+        except Exception:
+            init_cache_db()
+            version = db.execute("PRAGMA data_version").fetchone()[0]
         _cohere_l1()
         yield db
-        _L1_TOKEN = database.cache_coherence_token()
+        _L1_TOKEN = database.market_cache_coherence_token()
         if db.in_transaction or db.execute("PRAGMA data_version").fetchone()[0] != version:
             _L1_CACHE.clear()
 
@@ -90,8 +94,8 @@ class MarketCache:
             if entry is not None:
                 _L1_CACHE.move_to_end(key)
         if entry is None:
-            with get_db() as db:
-                token = database.cache_coherence_token()
+            with get_cache_db() as db:
+                token = database.market_cache_coherence_token()
                 row = db.execute(
                     "SELECT value_json, expires_at FROM market_cache WHERE cache_key=?",
                     [key],

@@ -148,10 +148,16 @@ Object.assign(App, {
     document.getElementById('msgList').innerHTML = '<div class="welcome"><h2>Prism</h2><p>聚焦 AI 数据中心 · 半导体 · 新能源 · 机器人</p><div class="qa-row"><span class="qa-chip" onclick="App.quickAsk(\'AI数据中心液冷供应链上游瓶颈\')">液冷供应链</span><span class="qa-chip" onclick="App.quickAsk(\'光模块有哪些被低估的上游标的？\')">光模块上游</span><span class="qa-chip" onclick="App.quickAsk(\'HBM4钼替代钨，上游有什么被低估的标的？\')">HBM4·钼替钨</span><span class="qa-chip" onclick="App.quickAsk(\'800VDC车载电源器件卡脖子环节\')">800VDC电源</span><span class="qa-chip" onclick="App.quickAsk(\'人形机器人减速器投资机会\')">机器人减速器</span><span class="qa-chip" onclick="App.quickAsk(\'铜连接产业链上游瓶颈\')">铜连接</span></div></div>';
   },
 
-  /* ═══ Models ═══ */
+  /* ═══ Models & Team Engine Selector ═══ */
   loadModels: async function() {
     var s = document.getElementById('modelSelect');
+    var mentionBtn = document.getElementById('mentionBtn');
     var sendBtn = document.getElementById('sendBtn');
+    var ent = (this.teamEntitlement && typeof this.teamEntitlement === 'object')
+      ? this.teamEntitlement
+      : { enabled: false, tier: 'standard' };
+    var teamEnabled = !!ent.enabled;
+    if (mentionBtn) mentionBtn.hidden = !teamEnabled;
     try {
       var r = await this.api('/api/models'); if (!r.ok) throw new Error('unavailable');
       var data = await r.json(), models = Array.isArray(data) ? data : data.models || [];
@@ -161,15 +167,43 @@ Object.assign(App, {
       var saved = ''; try { saved = localStorage.getItem('prism-model:'+this.user) || ''; } catch(error) {}
       var selected = available.find(function(m){return m.id === saved;}) || preferred;
       this.model = selected ? selected.id : '';
-      s.innerHTML = available.length ? available.map(function(m){return '<option value="'+escAttr(m.id)+'"'+(m.id===App.model?' selected':'')+'>'+esc(m.name || m.id)+'</option>';}).join('') : '<option value="">尚未配置模型</option>';
-      s.value = this.model; s.disabled = !selected; s.hidden = !selected;
-      s.title = selected ? '配置已提供；真实调用是否可用以执行结果为准' : '没有已配置的研究模型，请由管理员完成配置';
-      if (sendBtn) sendBtn.classList.toggle('is-unconfigured', !selected);
+      var savedEngine = ''; try { savedEngine = localStorage.getItem('prism-engine:'+this.user) || ''; } catch(error) {}
+      var presets = (window.PrismCopilotShared && window.PrismCopilotShared.TEAM_DROPDOWN_PRESETS) || [];
+      var selectVal = this.model;
+      var html = '';
+      if (teamEnabled && presets.length) {
+        var validTeam = presets.some(function(p) { return p.value === savedEngine; });
+        if (validTeam) selectVal = savedEngine;
+        else if (savedEngine === 'native' && this.model) selectVal = this.model;
+        else selectVal = 'team:auto';
+        this._engineChoice = selectVal;
+        html += '<optgroup label="投研团队引擎 (VIP)">' +
+          presets.map(function(p) {
+            return '<option value="' + escAttr(p.value) + '"' + (p.value === selectVal ? ' selected' : '') + '>' + esc(p.label) + '</option>';
+          }).join('') +
+        '</optgroup>';
+        if (available.length) {
+          html += '<optgroup label="单模型直连 (原生引擎)">' +
+            available.map(function(m){return '<option value="'+escAttr(m.id)+'"'+(m.id===selectVal?' selected':'')+'>'+esc(m.name || m.id)+'</option>';}).join('') +
+          '</optgroup>';
+        }
+      } else {
+        this._engineChoice = this.model;
+        html = available.length
+          ? available.map(function(m){return '<option value="'+escAttr(m.id)+'"'+(m.id===App.model?' selected':'')+'>'+esc(m.name || m.id)+'</option>';}).join('')
+          : '<option value="">尚未配置模型</option>';
+      }
+      var hasSelectable = !!(selected || (teamEnabled && presets.length));
+      s.innerHTML = html;
+      s.value = selectVal || this.model;
+      s.disabled = !hasSelectable; s.hidden = !hasSelectable;
+      s.title = hasSelectable ? ('配置已提供；真实调用是否可用以执行结果为准' + (teamEnabled ? ' · 可切换「投研团队引擎」与「单模型直连」' : '')) : '没有已配置的研究模型，请由管理员完成配置';
+      if (sendBtn) sendBtn.classList.toggle('is-unconfigured', !hasSelectable);
       var notice = document.getElementById('modelConfigurationNotice');
-      if (notice) { notice.hidden = !!selected; notice.textContent = selected ? '' : '当前未激活可用模型 · 请在运维控制台配置服务商密钥后再发起提问'; }
+      if (notice) { notice.hidden = !!hasSelectable; notice.textContent = hasSelectable ? '' : '当前未激活可用模型 · 请在运维控制台配置服务商密钥后再发起提问'; }
     } catch(error) {
       s.innerHTML = '<option value="">模型配置读取失败</option>'; s.disabled = true; s.hidden = true;
-      this.model = ''; this._modelsLoaded = true;
+      this.model = ''; this._engineChoice = ''; this._modelsLoaded = true;
       if (sendBtn) sendBtn.classList.add('is-unconfigured');
       var notice = document.getElementById('modelConfigurationNotice');
       if (notice) { notice.hidden = false; notice.textContent = '模型配置暂时无法读取，请刷新后重试。'; }
@@ -177,8 +211,20 @@ Object.assign(App, {
     if (this._syncFuturesModel) this._syncFuturesModel();
   },
   setModel: function(m) {
+    if (String(m || '').indexOf('team:') === 0 && this.teamEntitlement && this.teamEntitlement.enabled) {
+      this._engineChoice = m;
+      try { localStorage.setItem('prism-engine:' + this.user, m); } catch(error) {}
+      return;
+    }
     if (!(this._models || []).some(function(item){return item.id === m && item.configured === true;})) return;
-    this.model = m; try { localStorage.setItem('prism-model:'+this.user,m); } catch(error) {}
+    this.model = m;
+    this._engineChoice = 'native';
+    try {
+      localStorage.setItem('prism-model:'+this.user, m);
+      if (this.teamEntitlement && this.teamEntitlement.enabled) {
+        localStorage.setItem('prism-engine:'+this.user, 'native');
+      }
+    } catch(error) {}
   },
 
   /* ═══ Conversations ═══ */
@@ -194,6 +240,12 @@ Object.assign(App, {
   _bindGlossClicks: function() {
     var self = this;
     document.addEventListener('click', function(e) {
+      var wbBtn = e.target.closest('.team-wb-action-btn[data-wb-action]');
+      if (wbBtn && window.PrismCopilotShared && window.PrismCopilotShared.triggerWorkbenchAction) {
+        e.preventDefault();
+        window.PrismCopilotShared.triggerWorkbenchAction(wbBtn.dataset.wbAction, wbBtn.dataset.wbTarget);
+        return;
+      }
       var answerOption = e.target.closest('.ask-opt[data-ask-answer]');
       if (answerOption && !answerOption.disabled) {
         e.preventDefault();
@@ -477,6 +529,12 @@ Object.assign(App, {
       if (!chunks.some(function(c) { return c && (c.t === 'text' || !c.t); })) {
         html += ChatRender.renderContent(reportFiles.length ? this._compactDeliveredReportText(fullText) : fullText);
       }
+      var _sharedTeam = window.PrismCopilotShared;
+      if (_sharedTeam && msgObj) {
+        var agentMeta = msgObj.agent || msgObj.native_agent || {};
+        if (msgObj._teamMeta) html += _sharedTeam.renderTeamBanner(msgObj._teamMeta, agentMeta.engine);
+        if (Array.isArray(msgObj._seatCards) && msgObj._seatCards.length) html += _sharedTeam.renderTeamSeatCards(msgObj._seatCards);
+      }
       chunks.forEach(function(c) {
         if (!c || c.t === 'ref' || c.t === 'research' || c.t === 'platform_call' || c.t === 'status') return;
         if (c.t === 'tool') {
@@ -497,6 +555,9 @@ Object.assign(App, {
       }, this);
       flushTextBuf(streaming && lastInlineKind === 'text');
       html += ChatRender.renderSteps(pending, streaming);
+      if (_sharedTeam && msgObj && Array.isArray(msgObj._workbenchActions) && msgObj._workbenchActions.length) {
+        html += _sharedTeam.renderWorkbenchActionBar(msgObj._workbenchActions);
+      }
       html += this._renderRunStatus(chunks, streaming, msgObj);
       if (streaming && !html) html = '<div class="shimmer-bar" style="width:60%"></div>';
       if (reportFiles.length) html += this._inlineReportCard(reportFiles);
@@ -558,6 +619,9 @@ Object.assign(App, {
             m._reportWorthy = p.report_worthy === true;
             if (!m._actionReceipts && Array.isArray(p.ui_intents)) m._actionReceipts = p.ui_intents;
             if (m._archivedReportId === undefined) m._archivedReportId = p.archived_report_id || '';
+            if (p.team_meta) m._teamMeta = p.team_meta;
+            if (Array.isArray(p.seat_cards)) m._seatCards = p.seat_cards;
+            if (Array.isArray(p.workbench_actions)) m._workbenchActions = p.workbench_actions;
             m.research = p.research || m.research;
             m.agent = p.native_agent || m.agent;
           } catch(e) { chunks = []; }
@@ -575,8 +639,9 @@ Object.assign(App, {
         var bubble = self._renderMsg(chunks, text, idx === streamingLastIdx, m);
         bubble = self.renderQuoteTags(bubble);
         bubble = self._glossifyTerms(self._linkifyReports(bubble));
+        var teamBadgeHtml = (window.PrismCopilotShared && m.agent) ? window.PrismCopilotShared.renderTeamHeaderBadge(m.agent.engine, m.agent.triage_level) : '';
         var htmlOut = '<div class="msg assistant"><div class="msg-inner"><div class="msg-card" data-message-index="' + idx + '">' +
-          '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span>' +
+          '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span><span data-team-badge>' + teamBadgeHtml + '</span>' +
           '<span class="msg-card__acts"><span onclick="App.openReaderForCard(this)" title="居中宽屏沉浸阅读">⤢ 精读</span><span onclick="App._copyMsg(this)">复制</span><span onclick="App._regenMsg(this)">重新生成</span><span onclick="App._exportMsg(this)">导出报告</span>' +
           '<span data-message-archive-action>' + self._renderArchiveAction(m, idx === streamingLastIdx) + '</span></span>' +
           '</div><div class="bubble">' + bubble + '</div><div class="msg-card__extras">' + self._renderMessageExtras(m, idx === streamingLastIdx) + '</div></div></div></div>';
@@ -607,8 +672,11 @@ Object.assign(App, {
     if (card) {
       var action = card.querySelector('[data-message-archive-action]');
       var extras = card.querySelector('.msg-card__extras');
+      var teamBadgeSlot = card.querySelector('[data-team-badge]');
       var actionHtml = this._renderArchiveAction(m, streaming);
       var extrasHtml = this._renderMessageExtras(m, streaming);
+      var badgeHtml = (window.PrismCopilotShared && m.agent) ? window.PrismCopilotShared.renderTeamHeaderBadge(m.agent.engine, m.agent.triage_level) : '';
+      if (teamBadgeSlot && teamBadgeSlot._markup !== badgeHtml) { teamBadgeSlot.innerHTML = badgeHtml; teamBadgeSlot._markup = badgeHtml; }
       if (action && action._markup !== actionHtml) { action.innerHTML = actionHtml; action._markup = actionHtml; }
       if (extras && extras._markup !== extrasHtml) { extras.innerHTML = extrasHtml; extras._markup = extrasHtml; }
     }
@@ -666,6 +734,9 @@ Object.assign(App, {
     if (chunks.length > 0) {
       var lc = chunks[chunks.length - 1];
       chunkSig += ':' + lc.t + ':' + (lc.c ? lc.c.length : 0);
+    }
+    if (m._seatCards || m._teamMeta || m._workbenchActions) {
+      chunkSig += '|t:' + (m._seatCards ? m._seatCards.length : 0) + ':' + (m._workbenchActions ? m._workbenchActions.length : 0) + ':' + (m._teamMeta ? m._teamMeta.triage_level || '' : '');
     }
     if (!streaming || displayLen === undefined) {
       if (m._lastSig === chunkSig) return;
@@ -1155,39 +1226,117 @@ Object.assign(App, {
   },
 
   showAC: function() {
-    var inp = document.getElementById('input'), val = inp.value, pos = inp.selectionStart,
-        before = val.substring(0, pos), m = before.match(/\/(\S*)$/),
-        dd = document.getElementById('acDropdown');
-    if (!m) { dd.style.display = 'none'; return; }
-    var query = m[1].toLowerCase();
-    if (!query && this.skills.length) {
-      this.acIdx = -1; this.acItems = this.skills;
-      this._renderAC(dd, inp); return;
+    var inp = document.getElementById('input'), dd = document.getElementById('acDropdown');
+    if (!inp || !dd) return;
+    var val = inp.value, pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : val.length;
+    var shared = window.PrismCopilotShared;
+    var ent = this.teamEntitlement || { enabled: false, tier: 'standard' };
+    if (shared && shared.extractAtMention && ent.enabled) {
+      var atHit = shared.extractAtMention(val, pos);
+      if (atHit) {
+        var seats = shared.filterTeamMentions(atHit.query, ent);
+        if (!seats.length) { this.hideAC(); return; }
+        this._acMode = 'mention';
+        this.acIdx = 0;
+        this.acItems = seats;
+        this._renderAC(dd, inp);
+        return;
+      }
     }
-    var items = this.skills.filter(function(s) {
-      return s.id.toLowerCase().indexOf(query)>=0 || s.name.indexOf(query)>=0 || String(s.shortcut || '').indexOf(query)>=0;
-    });
-    if (!items.length) { dd.style.display = 'none'; return; }
-    this.acIdx = -1; this.acItems = items;
+    var before = val.substring(0, pos), m = before.match(/\/(\S*)$/);
+    if (!m) { this.hideAC(); return; }
+    var query = m[1].toLowerCase();
+    var items = !query && this.skills.length
+      ? this.skills
+      : this.skills.filter(function(s) {
+          return s.id.toLowerCase().indexOf(query)>=0 || s.name.indexOf(query)>=0 || String(s.shortcut || '').indexOf(query)>=0;
+        });
+    if (!items.length) { this.hideAC(); return; }
+    this._acMode = 'skill';
+    this.acIdx = -1;
+    this.acItems = items;
     this._renderAC(dd, inp);
+  },
+  openMentionPicker: function() {
+    var inp = document.getElementById('input');
+    if (!inp || !(this.teamEntitlement && this.teamEntitlement.enabled)) return;
+    var shared = window.PrismCopilotShared;
+    var pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    if (!shared || !shared.extractAtMention(inp.value, pos)) {
+      var before = inp.value.slice(0, pos), after = inp.value.slice(pos);
+      var prefix = before && !/\s$/.test(before) ? before + ' @' : before + '@';
+      inp.value = prefix + after;
+      pos = prefix.length;
+      inp.setSelectionRange(pos, pos);
+    }
+    inp.focus();
+    this.showAC();
   },
   _renderAC: function(dd, inp) {
     var self = this;
-    dd.innerHTML = '<div class="ac-header"><span>研究方式</span><span class="ac-header-hint">⇥ select · ↓↑ nav</span></div>' +
-      this.acItems.map(function(s, i) {
-        return '<div class="ac-item' + (i === self.acIdx ? ' sel' : '') + '" onclick="App.selectSkill(\'' + s.id + '\')">' +
-          '<span class="ac-name">' + esc(s.name) + '</span>' +
-          '<span class="ac-desc">' + esc(s.shortcut) + '</span>' +
-        '</div>';
-      }).join('');
+    if (this._acMode === 'mention') {
+      dd.innerHTML = '<div class="ac-header"><span>点名投研团队席位 (@)</span><span class="ac-header-hint">Enter/Tab 选择 · ↓↑ 切换</span></div>' +
+        this.acItems.map(function(seat, i) {
+          return '<div class="ac-item is-team-mention' + (i === self.acIdx ? ' sel' : '') + '" data-mention-id="' + escAttr(seat.id) + '" onclick="App.selectMention(\'' + escAttr(seat.id) + '\')">' +
+            '<span class="ac-mention-badge">' + esc(seat.badge) + '</span>' +
+            '<div class="ac-mention-copy">' +
+              '<div class="ac-mention-top"><span class="ac-mention-tag">' + esc(seat.mention) + '</span><span class="ac-mention-title">' + esc(seat.name) + '</span></div>' +
+              '<div class="ac-mention-role">' + esc(seat.role) + '</div>' +
+            '</div>' +
+          '</div>';
+        }).join('');
+    } else {
+      dd.innerHTML = '<div class="ac-header"><span>研究方式</span><span class="ac-header-hint">⇥ select · ↓↑ nav</span></div>' +
+        this.acItems.map(function(s, i) {
+          return '<div class="ac-item' + (i === self.acIdx ? ' sel' : '') + '" onclick="App.selectSkill(\'' + escAttr(s.id) + '\')">' +
+            '<span class="ac-name">' + esc(s.name) + '</span>' +
+            '<span class="ac-desc">' + esc(s.shortcut) + '</span>' +
+          '</div>';
+        }).join('');
+    }
     var rect = inp.getBoundingClientRect();
-    dd.style.left = rect.left + 'px';
-    dd.style.bottom = (window.innerHeight - rect.top + 8) + 'px';
     dd.style.display = 'block';
+    var ddW = Math.min(dd.offsetWidth || 280, Math.max(220, window.innerWidth - 24));
+    var left = Math.max(12, Math.min(rect.left, window.innerWidth - ddW - 12));
+    dd.style.left = left + 'px';
+    dd.style.bottom = Math.max(12, window.innerHeight - rect.top + 8) + 'px';
   },
-  hideAC: function() { document.getElementById('acDropdown').style.display = 'none'; this.acIdx = -1; },
-  moveAC: function(dir) { if (document.getElementById('acDropdown').style.display === 'none') return; this.acIdx = (this.acIdx+dir+this.acItems.length)%this.acItems.length; document.getElementById('acDropdown').querySelectorAll('.ac-item').forEach(function(item,i){item.className='ac-item'+(i===App.acIdx?' sel':'')}); },
-  selectAC: function() { if (document.getElementById('acDropdown').style.display!=='none'&&this.acIdx>=0&&this.acItems[this.acIdx]){this.selectSkill(this.acItems[this.acIdx].id);return true}return false; },
+  hideAC: function() { var dd = document.getElementById('acDropdown'); if (dd) dd.style.display = 'none'; this.acIdx = -1; this._acMode = ''; },
+  moveAC: function(dir) {
+    var dd = document.getElementById('acDropdown');
+    if (!dd || dd.style.display === 'none' || !this.acItems || !this.acItems.length) return;
+    this.acIdx = (this.acIdx + dir + this.acItems.length) % this.acItems.length;
+    var baseCls = this._acMode === 'mention' ? 'ac-item is-team-mention' : 'ac-item';
+    dd.querySelectorAll('.ac-item').forEach(function(item, i) { item.className = baseCls + (i === App.acIdx ? ' sel' : ''); });
+    var active = dd.querySelector('.ac-item.sel');
+    if (active && active.scrollIntoView) active.scrollIntoView({ block: 'nearest' });
+  },
+  selectAC: function() {
+    var dd = document.getElementById('acDropdown');
+    if (!dd || dd.style.display === 'none' || this.acIdx < 0 || !this.acItems[this.acIdx]) return false;
+    if (this._acMode === 'mention') { this.selectMention(this.acItems[this.acIdx].id); return true; }
+    this.selectSkill(this.acItems[this.acIdx].id);
+    return true;
+  },
+  selectMention: function(id) {
+    var inp = document.getElementById('input');
+    var shared = window.PrismCopilotShared;
+    var seat = (this.acItems || []).find(function(item) { return item.id === id; }) ||
+      ((shared && shared.TEAM_MENTION_CATALOG) || []).find(function(item) { return item.id === id; });
+    if (!inp || !seat || !shared) { this.hideAC(); return; }
+    var pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    var applied = shared.applyTeamMention(inp.value, pos, seat.mention);
+    inp.value = applied.value;
+    if (inp.setSelectionRange) inp.setSelectionRange(applied.caret, applied.caret);
+    var s = document.getElementById('modelSelect');
+    if (this.teamEntitlement && this.teamEntitlement.enabled && String(this._engineChoice || '').indexOf('team:') !== 0) {
+      this._engineChoice = 'team:auto';
+      if (s && Array.prototype.some.call(s.options, function(o) { return o.value === 'team:auto'; })) s.value = 'team:auto';
+      try { localStorage.setItem('prism-engine:' + this.user, 'team:auto'); } catch(e) {}
+    }
+    this.hideAC();
+    inp.focus();
+  },
   selectSkill: function(id) { var inp = document.getElementById('input'), val = inp.value, pos = inp.selectionStart, before = val.substring(0,pos), after = val.substring(pos); before = before.replace(/\/\S*$/, ''); inp.value = before.trim()?before.trim()+' '+after:after; this.setSkill(id); this.renderSkillsBar(); this.hideAC(); inp.focus(); },
 
   _restoreNativeStream: function(sid) {
@@ -1197,7 +1346,7 @@ Object.assign(App, {
       if (messages[i].role !== 'assistant') continue;
       try { payload = JSON.parse(messages[i].content); } catch(error) { continue; }
       native = payload && payload.native_agent;
-      if (native && native.engine === 'prism-native' && ['queued','running','awaiting_user'].indexOf(native.status) >= 0 && typeof native.run_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(native.run_id)) {
+      if (native && (window.PrismCopilotShared ? window.PrismCopilotShared.isAcceptedEngine(native.engine) : native.engine === 'prism-native') && ['queued','running','awaiting_user'].indexOf(native.status) >= 0 && typeof native.run_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(native.run_id)) {
         index = i; break;
       }
     }
@@ -1314,6 +1463,31 @@ Object.assign(App, {
               if (self._receivePlatformCall) self._receivePlatformCall(p.platform_call);
             }
             var ui = p.ui || p;
+            var msgTarget = stream.msgs[msgIdx];
+            if (ui.team_meta && typeof ui.team_meta === 'object') {
+              msgTarget._teamMeta = ui.team_meta;
+              msgTarget._lastSig = null;
+            }
+            if (ui.seat_card && typeof ui.seat_card === 'object') {
+              var cards = Array.isArray(msgTarget._seatCards) ? msgTarget._seatCards.slice() : [];
+              var existIdx = cards.findIndex(function(item) { return item && item.seat_id === ui.seat_card.seat_id; });
+              if (existIdx >= 0) cards[existIdx] = ui.seat_card; else cards.push(ui.seat_card);
+              msgTarget._seatCards = cards;
+              msgTarget._lastSig = null;
+            }
+            if (Array.isArray(ui.seat_cards)) {
+              msgTarget._seatCards = ui.seat_cards;
+              msgTarget._lastSig = null;
+            }
+            if (Array.isArray(ui.workbench_actions)) {
+              msgTarget._workbenchActions = ui.workbench_actions;
+              msgTarget._lastSig = null;
+              if (window.PrismCopilotShared) {
+                window.PrismCopilotShared.dispatchWorkbenchActions(ui.workbench_actions, {
+                  defer: stream.restored || self.convId !== sid || self.msgs !== stream.msgs
+                });
+              }
+            }
             if (ui.ui_intent && window.PrismActionBus) {
               var receipt = window.PrismActionBus.handleIntent(ui.ui_intent, {
                 defer: stream.restored || self.convId !== sid || self.msgs !== stream.msgs
@@ -1360,7 +1534,8 @@ Object.assign(App, {
       if (frame.pulse) return true;
       throw new Error('研究事件缺少运行记录，正在尝试恢复已保存进度');
     }
-    if (typeof agent.run_id !== 'string' || !agent.run_id || agent.run_id.length > 128 || agent.engine !== 'prism-native' || !Number.isSafeInteger(agent.seq) || agent.seq < 1) {
+    var acceptedEngine = window.PrismCopilotShared ? window.PrismCopilotShared.isAcceptedEngine(agent.engine) : agent.engine === 'prism-native';
+    if (typeof agent.run_id !== 'string' || !agent.run_id || agent.run_id.length > 128 || !acceptedEngine || !Number.isSafeInteger(agent.seq) || agent.seq < 1) {
       throw new Error('研究事件格式无效，正在尝试恢复已保存进度');
     }
     if (stream.runId && stream.runId !== agent.run_id) {
@@ -1376,7 +1551,17 @@ Object.assign(App, {
     stream.agentStatus = agent.status;
     stream.terminal = ['completed','partial','failed','cancelled','done'].indexOf(agent.status) >= 0;
     var message = stream.msgs && stream.msgs[stream.msgIdx];
-    if (message) message.agent = Object.assign({}, agent);
+    if (message) {
+      var prevEngine = message.agent && message.agent.engine;
+      var prevTriage = message.agent && message.agent.triage_level;
+      var mergedAgent = Object.assign({}, agent);
+      if (window.PrismCopilotShared && window.PrismCopilotShared.isTeamEngine(prevEngine) &&
+          !window.PrismCopilotShared.isTeamEngine(mergedAgent.engine)) {
+        mergedAgent.engine = prevEngine;
+        if (!mergedAgent.triage_level && prevTriage) mergedAgent.triage_level = prevTriage;
+      }
+      message.agent = mergedAgent;
+    }
     return true;
   },
 
@@ -1470,7 +1655,7 @@ Object.assign(App, {
       if (this._toast) this._toast(Streams[this.convId] && Streams[this.convId].saveUnconfirmed ? '本轮研究的保存状态尚未确认，请先核对会话记录' : '当前会话仍在生成，请等待完成或先停止');
       return;
     }
-    if (this._modelsLoaded && !this.model) { this._toast('尚无可用模型配置，请刷新配置或联系管理员；不会创建空的研究任务'); return; }
+    if (this._modelsLoaded && !this.model && !(this.teamEntitlement && this.teamEntitlement.enabled)) { this._toast('尚无可用模型配置，请刷新配置或联系管理员；不会创建空的研究任务'); return; }
     if (this.selectAC()) return;
     var attachedImg = this._pendingImageDataUrl || '';
     var inp = document.getElementById('input'), q = inp.value.trim();
@@ -1528,6 +1713,12 @@ Object.assign(App, {
     var sid = this.convId;
     var requestMessages = this.msgs;
     var requestModel = this.model;
+    var selEl = document.getElementById('modelSelect');
+    var engineSelVal = (selEl && selEl.value) ? selEl.value : (this._engineChoice || requestModel);
+    var sharedTeam = window.PrismCopilotShared;
+    var routeSpec = (sharedTeam && sharedTeam.resolveQuestionTargetSeat)
+      ? sharedTeam.resolveQuestionTargetSeat(q, engineSelVal, this.teamEntitlement, requestModel)
+      : { isTeam: !!(this.teamEntitlement && this.teamEntitlement.enabled), teamMode: 'auto', targetSeat: null, modelId: requestModel };
     var requestOwner = this.user;
     var requestStream;
 
@@ -1542,7 +1733,11 @@ Object.assign(App, {
 
       try {
       stream.transportController = new AbortController();
-      var reqBody = {question: q, skill: skillForReq, conv_id: sid, model: requestModel, request_id: requestId};
+      var reqBody = {question: q, skill: skillForReq, conv_id: sid, model: routeSpec.modelId || null, request_id: requestId};
+      if (this.teamEntitlement && this.teamEntitlement.enabled) {
+        reqBody.team_mode = routeSpec.teamMode;
+        if (routeSpec.targetSeat) reqBody.target_seat = routeSpec.targetSeat;
+      }
       if (attachedImg) reqBody.image_data_url = attachedImg;
       if (self._currentPageContext) {
         var pctx = self._currentPageContext();

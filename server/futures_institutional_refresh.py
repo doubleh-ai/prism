@@ -8,13 +8,28 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urldefrag
 
+from . import database
 from .database import get_db
 from .work_lifecycle import LifecycleError
 
 PUBLISHERS = {"ruida": "瑞达期货", "east_asia": "上海东亚期货"}
 INTERVAL = timedelta(hours=6)
 RETRY = timedelta(minutes=30)
+_CONSECUTIVE_FAILURES: dict[tuple[str, str], int] = {}
 _log = logging.getLogger(__name__)
+
+
+def _failure_key(publisher: str) -> tuple[str, str]:
+    return (str(database.DB_PATH), publisher)
+
+
+def _backoff_not_before(publisher: str, now: datetime) -> datetime:
+    key = _failure_key(publisher)
+    count = _CONSECUTIVE_FAILURES.get(key, 0) + 1
+    _CONSECUTIVE_FAILURES[key] = count
+    # First failure keeps the 30-minute retry window; repeated upstream outages back off up to INTERVAL.
+    delay = RETRY if count == 1 else min(RETRY * (2 ** (count - 1)), INTERVAL)
+    return now + delay
 
 
 def _now():
@@ -148,8 +163,16 @@ async def _refresh_one(publisher):
             if row is not None:
                 rows.append((row, source.get("download_unavailable", False)))
         _store(publisher, claim, captured, rows)
+        _CONSECUTIVE_FAILURES.pop(_failure_key(publisher), None)
     except Exception as exc:
-        # A failed or interrupted collection keeps its short claim and all earlier evidence.
+        # A failed or interrupted collection backs off cleanly without discarding earlier evidence.
+        next_try = _backoff_not_before(publisher, _now())
+        if _CONSECUTIVE_FAILURES.get(_failure_key(publisher), 0) >= 2:
+            with get_db() as db:
+                db.execute(
+                    "UPDATE futures_institutional_refresh SET not_before=? WHERE publisher=? AND not_before=?",
+                    (_stamp(next_try), publisher, claim),
+                )
         _log.warning("Futures institutional collection failed for %s (%s)", publisher, type(exc).__name__)
         return False
     return True

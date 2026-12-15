@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"持续汇总财联社、新浪、东财、美联储和 SEC 等快讯，多源近似快讯自动去重合并。在风向雷达点击「PWA 推送」可设置设备通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。Agent 设置中可切换入口并选择慢速演示或极速直达。手机可从操作回执打开现场。"},
+      {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。获批「多席位投研顾问团」权限的账号输入 @ 或点击「@ 席位」即可点名投委会与各专席，也可在模型下拉中自由切换「投研团队引擎」或「单模型直连」；Agent 设置中可切换入口并选择慢速演示或极速直达。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"快捷选股预设",text:"悬停按钮可查看筛选条件。点击「央企高股息」会填入国务院国资委控股、股息率至少 3.5% 的条件。"},

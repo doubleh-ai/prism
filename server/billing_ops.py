@@ -142,8 +142,16 @@ USER_FEATURE_DEFS: tuple[dict[str, str], ...] = (
         "short": "指标实验室",
         "desc": "解锁指标实验室自定义公式管理、参数精调及高阶量价口诀自然语言翻译",
     },
+    {
+        "key": "team_advisory",
+        "group": "多席位投研顾问",
+        "label": "多席位投研顾问团",
+        "short": "顾问团会诊",
+        "desc": "解锁多席位协同会诊、智能分级分诊及大宗/量化专席研判卡片",
+    },
 )
 USER_FEATURE_KEYS: tuple[str, ...] = tuple(item["key"] for item in USER_FEATURE_DEFS)
+VALID_TEAM_TIERS: tuple[str, ...] = ("auto", "standard", "vip", "owner")
 
 
 class AdminUserQuotaUpdateRequest(BaseModel):
@@ -153,6 +161,7 @@ class AdminUserQuotaUpdateRequest(BaseModel):
     monthly_budget_usd: float | None = Field(default=None, gt=0.0, le=100000.0)
     preferred_model: str | None = Field(default=None, max_length=64)
     feature_flags: dict[str, bool] | None = None
+    team_tier: Literal["auto", "standard", "vip", "owner"] | None = None
 
 
 class AdminBatchUserQuotaUpdateRequest(BaseModel):
@@ -165,6 +174,8 @@ class AdminBatchUserQuotaUpdateRequest(BaseModel):
     preferred_model_mode: Literal["keep", "set"] = "keep"
     preferred_model: str = Field(default="", max_length=64)
     feature_modes: dict[str, Literal["keep", "enable", "disable"]] | None = None
+    team_tier_mode: Literal["keep", "set"] = "keep"
+    team_tier: Literal["auto", "standard", "vip", "owner"] = "auto"
 
 
 def init_billing_ops_db() -> None:
@@ -184,6 +195,7 @@ def init_billing_ops_db() -> None:
                 daily_calls_limit INTEGER,
                 monthly_budget_usd REAL,
                 feature_flags TEXT NOT NULL DEFAULT '{}',
+                team_tier TEXT NOT NULL DEFAULT 'auto',
                 updated_at REAL NOT NULL
             );
             """
@@ -191,6 +203,8 @@ def init_billing_ops_db() -> None:
         cols = {str(r["name"]) for r in db.execute("PRAGMA table_info(user_model_settings)").fetchall()}
         if "feature_flags" not in cols:
             db.execute("ALTER TABLE user_model_settings ADD COLUMN feature_flags TEXT NOT NULL DEFAULT '{}'")
+        if "team_tier" not in cols:
+            db.execute("ALTER TABLE user_model_settings ADD COLUMN team_tier TEXT NOT NULL DEFAULT 'auto'")
 
 
 def _parse_stored_feature_flags(raw: Any) -> dict[str, bool]:
@@ -1109,12 +1123,60 @@ async def update_provider_credential(
     return await run_in_threadpool(compute_prism_spend_summary)
 
 
+def _normalize_team_tier(raw: str | None) -> str:
+    clean = str(raw or "auto").strip().lower() or "auto"
+    if clean not in VALID_TEAM_TIERS:
+        raise ValueError("invalid_team_tier")
+    return clean
+
+
+def resolve_user_team_entitlement(
+    username: str | None, quota_cfg: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Compute effective federated team entitlement and isolation tier for a user."""
+    from .team_engine import team_engine_configured
+
+    uname = str(username or "").strip()
+    engine_ok = team_engine_configured()
+    if not uname:
+        return {
+            "enabled": False,
+            "authorized": False,
+            "tier": "standard",
+            "configured_tier": "auto",
+            "engine_configured": engine_ok,
+        }
+    cfg = quota_cfg if quota_cfg is not None else get_user_quota_config(uname)
+    features = cfg.get("features") if isinstance(cfg.get("features"), dict) else {}
+    has_flag = bool(features.get("team_advisory", False))
+    configured_tier = str(cfg.get("team_tier") or "auto").strip().lower()
+    if configured_tier not in VALID_TEAM_TIERS:
+        configured_tier = "auto"
+    is_admin = uname in config.ADMIN_USERS
+    if not has_flag or configured_tier == "standard":
+        eff_tier = "standard"
+    elif configured_tier == "owner":
+        eff_tier = "studio_owner" if is_admin else "studio_vip"
+    elif configured_tier == "vip":
+        eff_tier = "studio_vip"
+    else:
+        eff_tier = "studio_owner" if is_admin else "studio_vip"
+    authorized = eff_tier in {"studio_vip", "studio_owner"}
+    return {
+        "enabled": bool(authorized and engine_ok),
+        "authorized": authorized,
+        "tier": eff_tier,
+        "configured_tier": configured_tier,
+        "engine_configured": engine_ok,
+    }
+
+
 def get_user_quota_config(username: str) -> dict[str, Any]:
     init_billing_ops_db()
     with get_db() as db:
         row = db.execute(
             """
-            SELECT preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
+            SELECT preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, team_tier, updated_at
             FROM user_model_settings
             WHERE username=?
             """,
@@ -1127,8 +1189,10 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
             "daily_calls_limit": None,
             "monthly_budget_usd": None,
             "features": _resolve_user_features(username, None),
+            "team_tier": "auto",
             "updated_at": 0.0,
         }
+    raw_tier = str(row["team_tier"] or "auto").strip().lower()
     return {
         "preferred_model": str(row["preferred_model"] or ""),
         "unlimited_quota": bool(row["unlimited_quota"]),
@@ -1137,6 +1201,7 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
             round(float(row["monthly_budget_usd"]), 4) if row["monthly_budget_usd"] is not None else None
         ),
         "features": _resolve_user_features(username, row["feature_flags"]),
+        "team_tier": raw_tier if raw_tier in VALID_TEAM_TIERS else "auto",
         "updated_at": float(row["updated_at"] or 0.0),
     }
 
@@ -1285,6 +1350,7 @@ def save_admin_user_quota(
     monthly_budget_usd: float | None,
     preferred_model: str | None = None,
     feature_flags: dict[str, bool] | None = None,
+    team_tier: str | None = None,
 ) -> dict[str, Any]:
     sync_ops_provider_credentials()
     init_billing_ops_db()
@@ -1298,6 +1364,7 @@ def save_admin_user_quota(
     clean_flags: dict[str, bool] | None = None
     if feature_flags is not None:
         clean_flags = _normalize_feature_flags_input(feature_flags)
+    clean_tier = _normalize_team_tier(team_tier) if team_tier is not None else None
     now = time.time()
     eff_daily = None if unlimited_quota else daily_calls_limit
     eff_budget = (
@@ -1307,13 +1374,18 @@ def save_admin_user_quota(
     )
     with get_db() as db:
         cur_row = db.execute(
-            "SELECT preferred_model, feature_flags FROM user_model_settings WHERE username=?",
+            "SELECT preferred_model, feature_flags, team_tier FROM user_model_settings WHERE username=?",
             [username],
         ).fetchone()
         eff_model = (
             clean_model
             if clean_model is not None
             else (str(cur_row["preferred_model"] or "") if cur_row else "")
+        )
+        eff_tier = (
+            clean_tier
+            if clean_tier is not None
+            else (str(cur_row["team_tier"] or "auto") if cur_row else "auto")
         )
         merged_flags = _parse_stored_feature_flags(cur_row["feature_flags"] if cur_row else None)
         if clean_flags is not None:
@@ -1322,18 +1394,28 @@ def save_admin_user_quota(
         db.execute(
             """
             INSERT INTO user_model_settings(
-                username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
+                username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, team_tier, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(username) DO UPDATE SET
                 preferred_model=excluded.preferred_model,
                 unlimited_quota=excluded.unlimited_quota,
                 daily_calls_limit=excluded.daily_calls_limit,
                 monthly_budget_usd=excluded.monthly_budget_usd,
                 feature_flags=excluded.feature_flags,
+                team_tier=excluded.team_tier,
                 updated_at=excluded.updated_at
             """,
-            [username, eff_model, 1 if unlimited_quota else 0, eff_daily, eff_budget, flags_json, now],
+            [
+                username,
+                eff_model,
+                1 if unlimited_quota else 0,
+                eff_daily,
+                eff_budget,
+                flags_json,
+                eff_tier,
+                now,
+            ],
         )
     return get_user_quota_config(username)
 
@@ -1348,6 +1430,8 @@ def save_admin_batch_user_quota(
     preferred_model_mode: str = "keep",
     preferred_model: str = "",
     feature_modes: dict[str, str] | None = None,
+    team_tier_mode: str = "keep",
+    team_tier: str = "auto",
 ) -> dict[str, Any]:
     sync_ops_provider_credentials()
     init_billing_ops_db()
@@ -1358,6 +1442,11 @@ def save_admin_batch_user_quota(
             mcfg = config.MODELS.get(clean_model)
             if not mcfg or not configuration_status(mcfg)["configured"]:
                 raise ValueError("model_not_available")
+    clean_tier: str | None = None
+    if team_tier_mode == "set":
+        clean_tier = _normalize_team_tier(team_tier)
+    elif team_tier_mode != "keep":
+        raise ValueError("invalid_team_tier")
 
     clean_fmodes: dict[str, str] = {}
     if feature_modes:
@@ -1403,7 +1492,7 @@ def save_admin_batch_user_quota(
             existing_map = {
                 str(r["username"]): r
                 for r in db.execute(
-                    f"SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags FROM user_model_settings WHERE username IN ({t_placeholders})",
+                    f"SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, team_tier FROM user_model_settings WHERE username IN ({t_placeholders})",
                     target_users,
                 ).fetchall()
             }
@@ -1413,6 +1502,11 @@ def save_admin_batch_user_quota(
                     clean_model
                     if clean_model is not None
                     else (str(cur_row["preferred_model"] or "") if cur_row else "")
+                )
+                eff_tier = (
+                    clean_tier
+                    if clean_tier is not None
+                    else (str(cur_row["team_tier"] or "auto") if cur_row else "auto")
                 )
                 if quota_mode == "keep":
                     u_unl = int(cur_row["unlimited_quota"] or 0) if cur_row else 0
@@ -1429,18 +1523,19 @@ def save_admin_batch_user_quota(
                 db.execute(
                     """
                     INSERT INTO user_model_settings(
-                        username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, updated_at
+                        username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, team_tier, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(username) DO UPDATE SET
                         preferred_model=excluded.preferred_model,
                         unlimited_quota=excluded.unlimited_quota,
                         daily_calls_limit=excluded.daily_calls_limit,
                         monthly_budget_usd=excluded.monthly_budget_usd,
                         feature_flags=excluded.feature_flags,
+                        team_tier=excluded.team_tier,
                         updated_at=excluded.updated_at
                     """,
-                    [uname, eff_model, u_unl, u_daily, u_budget, flags_json, now],
+                    [uname, eff_model, u_unl, u_daily, u_budget, flags_json, eff_tier, now],
                 )
                 updated_users.append(uname)
             db.execute("COMMIT")
@@ -1460,7 +1555,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     with get_db() as db:
         for row in db.execute(
-            "SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags FROM user_model_settings"
+            "SELECT username, preferred_model, unlimited_quota, daily_calls_limit, monthly_budget_usd, feature_flags, team_tier FROM user_model_settings"
         ).fetchall():
             out[str(row["username"])] = {
                 "preferred_model": str(row["preferred_model"] or ""),
@@ -1474,6 +1569,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
                     else None
                 ),
                 "feature_flags_raw": row["feature_flags"],
+                "team_tier": str(row["team_tier"] or "auto"),
                 "today_calls": 0,
                 "month_calls": 0,
                 "month_cost_usd": 0.0,
@@ -1501,6 +1597,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
                 "daily_calls_limit": None,
                 "monthly_budget_usd": None,
                 "feature_flags_raw": None,
+                "team_tier": "auto",
                 "today_calls": 0,
                 "month_calls": 0,
                 "month_cost_usd": 0.0,

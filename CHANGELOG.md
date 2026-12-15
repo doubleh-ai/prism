@@ -6,6 +6,22 @@ follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [v0.33.0] - 2026-12-15
+
+### Changed
+
+- 新增声明式 `server/sensor_registry.py`（`SensorMeta` / `SENSOR_METADATA`）作为 23 项只读传感器的单一真源，自动校验参数模型与原生能力对齐，并在 MCP `/api/internal/mcp/tools` 与 `tools/list` 投影标准 `title` 及 `_meta` 发现元数据。
+- 将 `market_cache` 与 `stock_ownership_cache` 拆分至独立派生缓存库 `market_cache.db`（`get_cache_db()` / `init_cache_db()`），降低核心库 `chat.db` 写锁竞争；拆出 `server/radar_sources.py` 为海外源（Fed / CNBC / SEC 8-K）提供连续失败指数退避，并将 `server/private_agent.py` 模块化拆分为 `server/circle_intel.py` 与 `server/watchman.py`（保留兼容门面）。
+- 新增共享随行脚本 `static/js/copilot.shared.js` 与 `static/css/copilot-team.css`，统一 A 股 `/prism` 与期货 `/futures` 随行 Agent 画像模板、Markdown 渲染、联动动作总线与多席位协同卡片（`L0/L1/L2` 分诊横幅 + 席位卡片）；同步将 `static/css/copilot.css` 拆分为 `copilot.css`、`workspace-radar-intel.css`、`workspace-surfaces.css` 与 `copilot-team.css` 并加入 Service Worker 预缓存。
+- 新增 `team_advisory` 账号权限开关与 `team_tier`（`auto / standard / vip / owner`）分层配置（`server/billing_ops.py` + `GET /api/me` `team_entitlement`），并在 `server/team_engine.py` 与 `server/agent/api.py` 接入可选的 `PRISM_TEAM_ENGINE_URL` / `PRISM_TEAM_ENGINE_SECRET` HMAC 防重放多席位投研流式桥接（未配置或未授权时默认保持原生单席 `prism-native` 执行）。静态资源同步至 `?v=244`。
+- 随行 Agent（`/prism` 与 `/futures`）升级多席位协同体验：输入 `@` 自动弹出适配当前账号权限的席位选择器（并新增 `@ 席位` 快捷按钮），模型选择器在开通团队权限后分组展示「投研团队引擎 (VIP)」与「单模型直连 (原生引擎)」，流式转发与落盘持久化统一输出 `team_meta`、`seat_cards` 与兼容工作台联动卡片。静态资源同步至 `?v=246`。
+
+### Fixed
+
+- 扩容 `server/public_network.py` 默认共享连接池上限并为数值型超时统一设置 `pool >= 20s` 下限，缓解 `futures_overview` 外盘刷新与 `/api/lhb/ashare/*/seats` 并发争抢导致的 `PoolTimeout` 误报；龙虎榜个股席位查询在上游短暂超时时优雅降级返回停表缓存或温和提示而非 HTTP 500。
+- `server/futures_workspace.py` 外盘预热阶段保留已有热缓存降级容错，`server/mcp_provider.py` 传感器预热改为分批错峰执行以降低对线上实时 RPC 的竞争；`server/futures_institutional_sources.py` 与 `futures_institutional_refresh.py` 补全浏览器请求头并在连续失败时按指数退避延后重试。
+- `static/js/app.diagnostics.js` 自动过滤无源码/无行列号的第三方跨域 `Script error.` 与浏览器注入扩展脚本噪音，保留本站一等源码异常上报。
+
 ## [v0.32.3] - 2026-12-15
 
 ### Added
