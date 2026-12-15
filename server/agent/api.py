@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -33,8 +34,10 @@ class ChatRequest(BaseModel):
     workflow: str | None = Field(default=None, max_length=32)
     extra_skills: list[str] | None = Field(default=None, max_length=16)
     request_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
-    page_context: dict[str, str] | None = Field(default=None)
+    page_context: dict[str, Any] | None = Field(default=None)
     image_data_url: str | None = Field(default=None, max_length=6_000_000)
+    team_mode: str | None = Field(default=None, max_length=24)
+    target_seat: str | None = Field(default=None, max_length=32)
 
 
 class CancelRequest(BaseModel):
@@ -52,18 +55,21 @@ def event_payload(event: dict, run: dict) -> dict:
         ui = {**ui, "status": "本轮研究已停止，进度已保存"}
     elif event["type"] == "run_interrupted":
         ui = {**ui, "status": "研究执行被中断，已保存进度；未自动重新调用模型"}
+    agent_meta = {
+        "run_id": run["run_id"],
+        "conv_id": run["conv_id"],
+        "seq": event["seq"],
+        "status": status,
+        "event": event["type"],
+        "engine": str(ui.get("engine") or "prism-native"),
+        "workflow": run["workflow"],
+    }
+    if ui.get("triage_level"):
+        agent_meta["triage_level"] = str(ui["triage_level"])
     return source_display_payload(
         {
             **ui,
-            "agent": {
-                "run_id": run["run_id"],
-                "conv_id": run["conv_id"],
-                "seq": event["seq"],
-                "status": status,
-                "event": event["type"],
-                "engine": "prism-native",
-                "workflow": run["workflow"],
-            },
+            "agent": agent_meta,
         }
     )
 
@@ -154,25 +160,35 @@ async def chat_stream(request: Request):
         return JSONResponse({"error": "请求太频繁，请稍后再试"}, status_code=429)
     if req.model is not None and req.model not in config.MODELS:
         return JSONResponse({"error": "所选模型不存在，请重新选择"}, status_code=422)
-    from ..billing_ops import get_user_quota_config
+    from ..billing_ops import get_user_quota_config, resolve_user_team_entitlement
     from ..model_routes import resolve
+    from ..team_engine import start_federated_team_run
     from .provider import configuration_status
 
-    effective_model = req.model
-    if not effective_model:
-        pref_model = get_user_quota_config(user).get("preferred_model") or ""
-        if (
-            pref_model
-            and pref_model in config.MODELS
-            and configuration_status(config.MODELS[pref_model])["configured"]
-        ):
-            effective_model = pref_model
+    quota_cfg = get_user_quota_config(user)
+    entitlement = resolve_user_team_entitlement(user, quota_cfg)
+    req_team_mode = str(req.team_mode or "auto").strip().lower()
+    use_team_engine = bool(entitlement["enabled"] and req_team_mode != "native")
 
-    try:
-        model_id, model_cfg, route = resolve("research", explicit_model=effective_model)
-    except HTTPException as failure:
-        return JSONResponse({"error": failure.detail}, status_code=failure.status_code)
-    model_cfg["_purpose_route"] = route
+    model_cfg: dict[str, Any] = {}
+    if use_team_engine:
+        model_id = req.model or str(quota_cfg.get("preferred_model") or "") or "team-advisory"
+    else:
+        effective_model = req.model
+        if not effective_model:
+            pref_model = quota_cfg.get("preferred_model") or ""
+            if (
+                pref_model
+                and pref_model in config.MODELS
+                and configuration_status(config.MODELS[pref_model])["configured"]
+            ):
+                effective_model = pref_model
+
+        try:
+            model_id, model_cfg, route = resolve("research", explicit_model=effective_model)
+        except HTTPException as failure:
+            return JSONResponse({"error": failure.detail}, status_code=failure.status_code)
+        model_cfg["_purpose_route"] = route
     effective_question = req.question.strip()
     fp_override: str | None = None
     if req.image_data_url and req.image_data_url.strip():
@@ -243,7 +259,20 @@ async def chat_stream(request: Request):
         # Duplicate running or terminal requests only replay. An unclaimed queued
         # request may be scheduled again; the transaction claim prevents execution twice.
         if run["status"] == "queued":
-            get_service(manager).start(user, run, dict(model_cfg), parent=request_lease)
+            service = get_service(manager)
+            if use_team_engine:
+                start_federated_team_run(
+                    manager=manager,
+                    service=service,
+                    user=user,
+                    run=run,
+                    req=req,
+                    entitlement=entitlement,
+                    parent=request_lease,
+                    quota_cfg=quota_cfg,
+                )
+            else:
+                service.start(user, run, dict(model_cfg), parent=request_lease)
     return stream_run(user, run["run_id"], manager=manager)
 
 

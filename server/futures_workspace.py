@@ -7,6 +7,7 @@ import time
 from datetime import date, datetime, timedelta
 from threading import Lock
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
@@ -719,8 +720,17 @@ async def _refresh_overview():
 
 
 async def _warm_global_quotes() -> bool:
-    await futures_global.refresh_global_quotes(force=True, raise_http_errors=True)
     ok = True
+    try:
+        await futures_global.refresh_global_quotes(force=True, raise_http_errors=True)
+    except (httpx.HTTPError, TimeoutError) as exc:
+        if futures_global._quote_cache.get("quotes"):
+            _log.debug(
+                "Global futures quotes refresh kept warm cache after %s",
+                type(exc).__name__,
+            )
+        else:
+            raise
     for code in ("CL", "OIL", "GC", "SI", "CAD", "S"):
         try:
             await futures_global.get_global_history(code)

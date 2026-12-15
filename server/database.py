@@ -14,7 +14,10 @@ from fastapi import HTTPException
 
 from .config import DATA_DIR, SQLITE_MMAP_SIZE
 
-DB_PATH = DATA_DIR / "chat.db"
+_DEFAULT_DB_PATH = DATA_DIR / "chat.db"
+DB_PATH = _DEFAULT_DB_PATH
+_DEFAULT_CACHE_DB_PATH = DATA_DIR / "market_cache.db"
+CACHE_DB_PATH = _DEFAULT_CACHE_DB_PATH
 _ACTIVITY_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 _ACTIVITY_RETENTION_SECONDS = 180 * 86400
 _last_activity_prune = 0
@@ -57,6 +60,15 @@ def sqlite_file_signature(path: Path) -> tuple[int, int, int, int, int]:
     return ino, mtime, size, wal_mtime, wal_size
 
 
+def _effective_cache_db_path() -> Path:
+    """Resolve derived market-cache DB path, honoring test DB_PATH overrides."""
+    if CACHE_DB_PATH != _DEFAULT_CACHE_DB_PATH:
+        return CACHE_DB_PATH
+    if DB_PATH != _DEFAULT_DB_PATH:
+        return DB_PATH.with_name(f"{DB_PATH.stem}_market_cache.db")
+    return CACHE_DB_PATH
+
+
 def cache_coherence_token() -> tuple[str, int, int, int, int, int, int]:
     """Detect local and external writes without issuing a SQL statement."""
     path = DB_PATH
@@ -69,10 +81,23 @@ def cache_coherence_token() -> tuple[str, int, int, int, int, int, int]:
     return str(path), conn_id, changes, ino, mtime, wal_mtime, wal_size
 
 
-def _make_connection() -> sqlite3.Connection:
-    """Create a new SQLite connection with our PRAGMAs and row factory."""
+def market_cache_coherence_token() -> tuple[str, int, int, int, int, int, int]:
+    """Detect local and external writes on market_cache.db without a SQL statement."""
+    path = _effective_cache_db_path()
+    conn_id = changes = 0
+    conn = getattr(_LOCAL, "cache_conn", None)
+    if conn is not None and getattr(_LOCAL, "cache_path", None) == path:
+        with suppress(sqlite3.ProgrammingError):
+            conn_id, changes = id(conn), conn.total_changes
+    ino, mtime, _, wal_mtime, wal_size = sqlite_file_signature(path)
+    return str(path), conn_id, changes, ino, mtime, wal_mtime, wal_size
+
+
+def _make_connection_for(path: Path) -> sqlite3.Connection:
+    """Create a new SQLite connection for ``path`` with our PRAGMAs and row factory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(
-        str(DB_PATH),
+        str(path),
         check_same_thread=False,
         isolation_level=None,  # autocommit — see Task 4
     )
@@ -82,8 +107,6 @@ def _make_connection() -> sqlite3.Connection:
             conn.execute(pragma)
         except Exception:
             if "mmap" in pragma.lower():
-                # sqlite3 can fall back to regular I/O if mmap is unsupported.
-                # Don't kill the connection for this — log and continue.
                 import logging
 
                 logging.getLogger("prism.db").warning(
@@ -95,21 +118,46 @@ def _make_connection() -> sqlite3.Connection:
     return conn
 
 
+def _make_connection() -> sqlite3.Connection:
+    """Create a new SQLite connection with our PRAGMAs and row factory."""
+    return _make_connection_for(DB_PATH)
+
+
 def reset_connection() -> None:
-    """Close and clear the thread-local connection.
-
-    Tests use this in their fixtures to switch DB paths between tests
-    without leaving a stale connection to the old path.
-
-    Note: caller must ensure no active get_db() context exists on the
-    current thread, otherwise the underlying connection will be closed
-    mid-use.
-    """
+    """Close and clear the thread-local core and market-cache connections."""
     conn = getattr(_LOCAL, "conn", None)
     if conn is not None:
         with suppress(sqlite3.Error):
             conn.close()
         _LOCAL.conn = None
+        _LOCAL.path = None
+    cache_conn = getattr(_LOCAL, "cache_conn", None)
+    if cache_conn is not None:
+        with suppress(sqlite3.Error):
+            cache_conn.close()
+        _LOCAL.cache_conn = None
+        _LOCAL.cache_path = None
+
+
+@contextmanager
+def get_cache_db():
+    """Thread-local connection reuse for derived market/ownership caches."""
+    path = _effective_cache_db_path()
+    conn = getattr(_LOCAL, "cache_conn", None)
+    if conn is not None and getattr(_LOCAL, "cache_path", None) != path:
+        with suppress(sqlite3.Error):
+            conn.close()
+        _LOCAL.cache_conn = None
+        _LOCAL.cache_path = None
+        conn = None
+    if conn is None:
+        conn = _make_connection_for(path)
+        _LOCAL.cache_conn = conn
+        _LOCAL.cache_path = path
+    try:
+        yield conn
+    except Exception:
+        raise
 
 
 @contextmanager
@@ -124,7 +172,10 @@ def get_db():
     """
     conn = getattr(_LOCAL, "conn", None)
     if conn is not None and getattr(_LOCAL, "path", None) != DB_PATH:
-        reset_connection()
+        with suppress(sqlite3.Error):
+            conn.close()
+        _LOCAL.conn = None
+        _LOCAL.path = None
         conn = None
     if conn is None:
         conn = _make_connection()
@@ -136,6 +187,70 @@ def get_db():
         # Autocommit mode: no implicit transaction to roll back.
         # Re-raise so the caller sees the original error.
         raise
+
+
+def init_cache_db() -> None:
+    """Initialize derived market & F10 ownership cache tables on ``market_cache.db``."""
+    cache_path = _effective_cache_db_path()
+    conn = _make_connection_for(cache_path)
+    try:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS market_cache (
+                cache_key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_market_cache_expires
+                ON market_cache(expires_at);
+            CREATE TABLE IF NOT EXISTS stock_ownership_cache (
+                symbol TEXT PRIMARY KEY,
+                name TEXT DEFAULT '',
+                ownership_tier TEXT NOT NULL,
+                classification_basis TEXT DEFAULT '',
+                actual_controller TEXT DEFAULT '',
+                top_holder_name TEXT DEFAULT '',
+                top_holder_ratio REAL,
+                report_date TEXT DEFAULT '',
+                source_url TEXT DEFAULT '',
+                fetched_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_stock_ownership_tier
+                ON stock_ownership_cache(ownership_tier, expires_at);
+        """)
+        if DB_PATH.exists() and cache_path != DB_PATH:
+            existing = conn.execute("SELECT COUNT(*) FROM stock_ownership_cache").fetchone()[0]
+            if not existing:
+                with suppress(sqlite3.Error):
+                    legacy = _make_connection_for(DB_PATH)
+                    try:
+                        has_legacy = legacy.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='stock_ownership_cache'"
+                        ).fetchone()
+                        if has_legacy:
+                            rows = legacy.execute(
+                                """
+                                SELECT symbol, name, ownership_tier, classification_basis, actual_controller,
+                                       top_holder_name, top_holder_ratio, report_date, source_url, fetched_at, expires_at
+                                FROM stock_ownership_cache WHERE expires_at > ?
+                                """,
+                                [int(time.time())],
+                            ).fetchall()
+                            if rows:
+                                conn.executemany(
+                                    """
+                                    INSERT OR IGNORE INTO stock_ownership_cache (
+                                        symbol, name, ownership_tier, classification_basis, actual_controller,
+                                        top_holder_name, top_holder_ratio, report_date, source_url, fetched_at, expires_at
+                                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                                    """,
+                                    [tuple(r) for r in rows],
+                                )
+                    finally:
+                        legacy.close()
+    finally:
+        conn.close()
 
 
 def init_db():
@@ -191,29 +306,6 @@ def init_db():
                 count INTEGER DEFAULT 0,
                 window_start REAL NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS market_cache (
-                cache_key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL,
-                fetched_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_market_cache_expires
-                ON market_cache(expires_at);
-            CREATE TABLE IF NOT EXISTS stock_ownership_cache (
-                symbol TEXT PRIMARY KEY,
-                name TEXT DEFAULT '',
-                ownership_tier TEXT NOT NULL,
-                classification_basis TEXT DEFAULT '',
-                actual_controller TEXT DEFAULT '',
-                top_holder_name TEXT DEFAULT '',
-                top_holder_ratio REAL,
-                report_date TEXT DEFAULT '',
-                source_url TEXT DEFAULT '',
-                fetched_at INTEGER NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_stock_ownership_tier
-                ON stock_ownership_cache(ownership_tier, expires_at);
             CREATE TABLE IF NOT EXISTS analysis_nodes (
                 id TEXT PRIMARY KEY,
                 conv_id TEXT NOT NULL,
@@ -674,6 +766,7 @@ def init_db():
         _seed_industry(conn)
     finally:
         conn.close()
+    init_cache_db()
 
 
 # ── User / session helpers (unchanged) ──

@@ -44,6 +44,7 @@ from .billing_ops import (
     all_users_quota_and_spend_map,
     get_user_features,
     has_user_feature,
+    resolve_user_team_entitlement,
     save_admin_batch_user_quota,
     save_admin_user_quota,
     sync_ops_provider_credentials,
@@ -525,7 +526,12 @@ async def api_me(request: Request):
     u = require_auth(request, optional=True)
     if not u:
         raise HTTPException(401)
-    return {"user": u, "is_admin": False, "features": get_user_features(u)}
+    return {
+        "user": u,
+        "is_admin": False,
+        "features": get_user_features(u),
+        "team_entitlement": resolve_user_team_entitlement(u),
+    }
 
 
 @app.get("/api/releases")
@@ -780,6 +786,8 @@ async def api_admin_list_users(request: Request):
     for row in list_users():
         uname = row["username"]
         q = quota_map.get(uname) or {}
+        u_feats = _resolve_user_features(uname, q.get("feature_flags_raw"))
+        u_tier = str(q.get("team_tier") or "auto")
         users.append(
             {
                 "username": uname,
@@ -793,7 +801,12 @@ async def api_admin_list_users(request: Request):
                 "unlimited_quota": bool(q.get("unlimited_quota", False)),
                 "daily_calls_limit": q.get("daily_calls_limit"),
                 "monthly_budget_usd": q.get("monthly_budget_usd"),
-                "features": _resolve_user_features(uname, q.get("feature_flags_raw")),
+                "features": u_feats,
+                "team_tier": u_tier,
+                "team_entitlement": resolve_user_team_entitlement(
+                    uname,
+                    {"features": u_feats, "team_tier": u_tier},
+                ),
                 "today_calls": int(q.get("today_calls", 0)),
                 "month_calls": int(q.get("month_calls", 0)),
                 "month_cost_usd": float(q.get("month_cost_usd", 0.0)),
@@ -816,12 +829,15 @@ async def api_admin_set_user_quota(username: str, body: AdminUserQuotaUpdateRequ
             monthly_budget_usd=body.monthly_budget_usd,
             preferred_model=body.preferred_model,
             feature_flags=body.feature_flags,
+            team_tier=body.team_tier,
         )
     except ValueError as exc:
         if str(exc) == "model_not_available":
             raise HTTPException(status_code=422, detail="所选模型尚未配置凭证或不可用") from None
         if str(exc) == "unknown_feature_flag":
             raise HTTPException(status_code=422, detail="包含未知的功能权限标识") from None
+        if str(exc) == "invalid_team_tier":
+            raise HTTPException(status_code=422, detail="团队权限层级参数无效") from None
         raise HTTPException(status_code=422, detail=str(exc)) from None
     return {"ok": True, "username": username, "quota": quota}
 
@@ -840,12 +856,14 @@ async def api_admin_batch_set_user_quota(body: AdminBatchUserQuotaUpdateRequest,
             preferred_model_mode=body.preferred_model_mode,
             preferred_model=body.preferred_model,
             feature_modes=body.feature_modes,
+            team_tier_mode=body.team_tier_mode,
+            team_tier=body.team_tier,
         )
     except ValueError as exc:
         code = str(exc)
         if code == "model_not_available":
             raise HTTPException(status_code=422, detail="所选模型尚未配置凭证或不可用") from None
-        if code in {"unknown_feature_flag", "invalid_feature_mode"}:
+        if code in {"unknown_feature_flag", "invalid_feature_mode", "invalid_team_tier"}:
             raise HTTPException(status_code=422, detail="批量功能权限参数无效") from None
         if code in {"no_users_selected", "no_valid_users"}:
             raise HTTPException(status_code=404, detail="未匹配到有效账号") from None

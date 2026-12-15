@@ -57,19 +57,19 @@ def test_value_types_preserved():
 
 def test_set_cleans_up_rows_beyond_stale_retention():
     """Cleanup is bounded without erasing the stale-fallback window."""
-    from server.database import get_db
+    from server.database import get_cache_db
 
     c = MarketCache(max_stale_seconds=0)
     # Seed: one fresh, one already-expired
     c.set("fresh", {"v": 1}, ttl=60)
     c.set("old", {"v": 2}, ttl=1)
     time.sleep(1.2)
-    with get_db() as db:
+    with get_cache_db() as db:
         before = db.execute("SELECT COUNT(*) AS n FROM market_cache").fetchone()["n"]
     assert before == 2
     # Next set() must clean up "old"
     c.set("another", {"v": 3}, ttl=60)
-    with get_db() as db:
+    with get_cache_db() as db:
         rows = db.execute("SELECT cache_key FROM market_cache ORDER BY cache_key").fetchall()
     keys = [r["cache_key"] for r in rows]
     assert "old" not in keys, f"expired row leaked: {keys}"

@@ -150,10 +150,21 @@ def _fresh(day, now):
     return 0 <= (now.date() - day).days < WINDOW_DAYS
 
 
+_BROWSER_HEADERS = {
+    "Accept": "text/html,application/pdf,application/xhtml+xml,*/*;q=0.8",
+    "Accept-Encoding": "identity",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
+
+
 async def _get(client, url, *, pdf=False):
     limit = MAX_PDF_BYTES if pdf else HTML_LIMIT
     content = bytearray()
-    async with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as response:
+    async with client.stream("GET", url, headers=_BROWSER_HEADERS) as response:
         response.raise_for_status()
         media = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
         allowed = {"application/pdf", "application/octet-stream"} if pdf else {"text/html"}
@@ -412,7 +423,7 @@ async def collect(publisher: str, as_of: datetime) -> list[dict]:
     async with (
         asyncio.timeout(70),
         public_network.async_client(
-            timeout=8, limits=httpx.Limits(max_connections=1, max_keepalive_connections=0)
+            timeout=15, limits=httpx.Limits(max_connections=1, max_keepalive_connections=0)
         ) as client,
     ):
         if publisher == "east_asia":

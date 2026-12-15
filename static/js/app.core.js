@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '243',
+  _clientAssetVersion: '246',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -133,6 +133,9 @@ var App = {
     this.user = me.user;
     this.isAdmin = false;
     this.features = (me && me.features && typeof me.features === 'object') ? me.features : {};
+    this.teamEntitlement = (me && me.team_entitlement && typeof me.team_entitlement === 'object')
+      ? me.team_entitlement
+      : { enabled: false, tier: 'standard' };
     this._featuresLoaded = true;
     this._applyFeatureGates();
     if (this._initDiagnostics) this._initDiagnostics();
@@ -751,7 +754,7 @@ window.addEventListener('resize', function() {
   if (App._buildTOC) App._buildTOC();
 });
 document.addEventListener('click', function(e) {
-  if (!e.target.closest('#acDropdown')&&!e.target.closest('#input')) App.hideAC();
+  if (!e.target.closest('#acDropdown')&&!e.target.closest('#input')&&!e.target.closest('#mentionBtn')) App.hideAC();
   var sd = document.getElementById('skillDrawer');
   if (sd && sd.style.display === 'block' && !e.target.closest('#skillDrawer, #composerChips, .cmp-chip, #cmpTools')) {
     if (App._closeSkillDrawer) App._closeSkillDrawer();

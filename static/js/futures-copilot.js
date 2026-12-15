@@ -15,7 +15,8 @@
   };
   var WORKSPACE_FEATURES = { screener: 'quant_screener', library: 'indicator_lab' };
 
-  var PRESET_NEGATIVE_RULES = [
+  var _shared = (typeof window !== 'undefined' && window.PrismCopilotShared) || {};
+  var PRESET_NEGATIVE_RULES = _shared.PRESET_NEGATIVE_RULES || [
     '排除 ST 与退市整理风险标的',
     '回避近5年 >85% 分位的单边追高',
     '日成交额低于 2 亿元不参与',
@@ -23,43 +24,7 @@
     '触及预设止损失效位无条件离场，不逆势补仓'
   ];
 
-  var PERSONA_TEMPLATES = [
-    {
-      id: 'steady_core', name: '稳健底仓 · 龙头白马', fit: '适合稳健配置（新手推荐）',
-      archetype: 'value', style: 'conservative', horizon: 'long', max_position_pct: 20, max_drawdown_pct: 10, allow_leverage: false,
-      negative_rules: ['排除 ST 与退市整理风险标的', '回避近5年 >85% 分位的单边追高', '回避缺少现金流兑现的纯概念题材'],
-      note: '结论先行，优先核查扣非净利与经营现金流匹配度；估值高于历史 70% 分位时主动提示回调风险。',
-      traits: ['财报分析必查经营现金流净额是否持续覆盖净利润', '政策预期快速拉升时不重仓追涨，优先等缩量回调机会']
-    },
-    {
-      id: 'growth_trend', name: '主线景气 · 右侧趋势', fit: '适合科技成长主线波段',
-      archetype: 'trend', style: 'balanced', horizon: 'medium', max_position_pct: 25, max_drawdown_pct: 12, allow_leverage: false,
-      negative_rules: ['排除 ST 与退市整理风险标的', '日成交额低于 2 亿元不参与', '触及预设止损失效位无条件离场，不逆势补仓'],
-      note: '聚焦订单排产与行业景气边际加速，每次推演必须给出明确的均线支撑位与破位止损线。',
-      traits: ['优先选择有真实订单与业绩兑现的主线龙头或核心 ETF', '高位放量滞涨或有效跌破 20 日均线时果断减仓保护利润']
-    },
-    {
-      id: 'cycle_cross', name: '产业供需 · 股期联动', fit: '适合大宗周期与期现联动',
-      archetype: 'cycle', style: 'balanced', horizon: 'medium', max_position_pct: 25, max_drawdown_pct: 15, allow_leverage: true,
-      negative_rules: ['排除 ST 与退市整理风险标的', '回避近5年 >85% 分位的单边追高', '触及预设止损失效位无条件离场，不逆势补仓'],
-      note: '必查近 5 年价格分位、期现基差与交易所仓单库存，严格区分供给收缩与终端需求真实回暖。',
-      traits: ['看多周期品前先核对下游利润与开工率能否承接顺价', '商品价格处于近 5 年 85% 以上极高分位时重点防范利好兑现']
-    },
-    {
-      id: 'catalyst_agile', name: '催化快反 · 小仓试错', fit: '适合风向与圈内情报短线应对',
-      archetype: 'trend', style: 'aggressive', horizon: 'short', max_position_pct: 15, max_drawdown_pct: 8, allow_leverage: false,
-      negative_rules: ['排除 ST 与退市整理风险标的', '回避近5年 >85% 分位的单边追高', '日成交额低于 2 亿元不参与', '触及预设止损失效位无条件离场，不逆势补仓'],
-      note: '直奔核心催化增量与市场预期差；若盘口已提前抢跑大涨，必须第一时间警示冲高分化风险。',
-      traits: ['圈内传闻必须交叉比对当日成交量能与前排龙头承接力度', '短线试错单笔亏损触及止损线立即离场，绝不拖成被动长线']
-    },
-    {
-      id: 'defensive_yield', name: '低波红利 · 绝对收益', fit: '适合防守底仓与期现套保对冲',
-      archetype: 'defensive', style: 'conservative', horizon: 'long', max_position_pct: 20, max_drawdown_pct: 6, allow_leverage: true,
-      negative_rules: ['排除 ST 与退市整理风险标的', '回避近5年 >85% 分位的单边追高', '日成交额低于 2 亿元不参与', '回避缺少现金流兑现的纯概念题材'],
-      note: '以本金安全与赔率确定性为第一优先级，重点评估股息率安全垫、自由现金流与极端情景压力测试。',
-      traits: ['仅将连续三年分红稳定且自由现金流充沛的标的纳入底仓', '市场一致预期过热时主动分批降仓锁定确定性收益']
-    }
-  ];
+  var PERSONA_TEMPLATES = _shared.PERSONA_TEMPLATES || [];
 
   var desktopViewport = window.innerWidth > 900;
   var suspendedDesktopState = null;
@@ -98,6 +63,7 @@
   }
 
   function esc(str) {
+    if (_shared.esc) return _shared.esc(str);
     return String(str == null ? '' : str)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
@@ -106,6 +72,7 @@
   }
 
   function setCssVar(name, val) {
+    if (_shared.setCssVar) { _shared.setCssVar(name, val); return; }
     var root = document.documentElement;
     if (root && root.style && typeof root.style.setProperty === 'function') {
       root.style.setProperty(name, val);
@@ -119,87 +86,8 @@
   }
 
   function renderSimpleMarkdown(raw) {
-    var src = String(raw || '').replace(/\r\n/g, '\n').replace(/\$([^$\n]{1,64})\$/g, function (m, inner) {
-      var c = inner
-        .replace(/\\(?:ge|geq)\b\s*/g, '≥ ')
-        .replace(/\\(?:le|leq)\b\s*/g, '≤ ')
-        .replace(/\\(?:rightarrow|to)\b\s*/g, '→ ')
-        .replace(/\\(?:approx)\b\s*/g, '≈ ')
-        .replace(/\\(?:pm)\b\s*/g, '±')
-        .replace(/\\(?:times)\b\s*/g, '× ')
-        .replace(/\\%/g, '%')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
-      return /\\[a-zA-Z]+/.test(c) ? m : c;
-    });
-    if (!src.trim()) return '';
-    var lines = src.split('\n');
-    var out = [];
-    var inList = false;
-    var inCode = false;
-    var codeBuf = [];
-    var tableRows = [];
-
-    function flushList() {
-      if (inList) { out.push('</ul>'); inList = false; }
-    }
-    function flushTable() {
-      if (!tableRows.length) return;
-      var header = tableRows[0];
-      var body = tableRows.slice(1).filter(function (r) {
-        return !r.every(function (c) { return /^[-:\s]+$/.test(c); });
-      });
-      var ths = header.map(function (c) { return '<th>' + inlineFmt(c) + '</th>'; }).join('');
-      var trs = body.map(function (r) {
-        return '<tr>' + r.map(function (c) { return '<td>' + inlineFmt(c) + '</td>'; }).join('') + '</tr>';
-      }).join('');
-      out.push('<table><thead><tr>' + ths + '</tr></thead><tbody>' + trs + '</tbody></table>');
-      tableRows = [];
-    }
-    function inlineFmt(text) {
-      return esc(text)
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
-        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    }
-
-    for (var i = 0; i < lines.length; i++) {
-      var line = lines[i];
-      if (line.trim().indexOf('```') === 0) {
-        flushList(); flushTable();
-        if (!inCode) { inCode = true; codeBuf = []; }
-        else { out.push('<pre><code>' + esc(codeBuf.join('\n')) + '</code></pre>'); inCode = false; }
-        continue;
-      }
-      if (inCode) { codeBuf.push(line); continue; }
-
-      var trimmed = line.trim();
-      if (/^\|.+\|$/.test(trimmed)) {
-        flushList();
-        tableRows.push(trimmed.slice(1, -1).split('|').map(function (c) { return c.trim(); }));
-        continue;
-      } else {
-        flushTable();
-      }
-
-      if (!trimmed) { flushList(); continue; }
-      if (/^#{1,4}\s+/.test(trimmed)) {
-        flushList();
-        var lvl = Math.min(4, trimmed.match(/^#+/)[0].length);
-        out.push('<h' + lvl + '>' + inlineFmt(trimmed.replace(/^#{1,4}\s+/, '')) + '</h' + lvl + '>');
-      } else if (/^>\s?/.test(trimmed)) {
-        flushList();
-        out.push('<blockquote><p>' + inlineFmt(trimmed.replace(/^>\s?/, '')) + '</p></blockquote>');
-      } else if (/^[-*•]\s+/.test(trimmed) || /^\d+\.\s+/.test(trimmed)) {
-        if (!inList) { out.push('<ul>'); inList = true; }
-        out.push('<li>' + inlineFmt(trimmed.replace(/^([-*•]|\d+\.)\s+/, '')) + '</li>');
-      } else {
-        flushList();
-        out.push('<p>' + inlineFmt(trimmed) + '</p>');
-      }
-    }
-    flushList(); flushTable();
-    if (inCode && codeBuf.length) out.push('<pre><code>' + esc(codeBuf.join('\n')) + '</code></pre>');
-    return out.join('');
+    if (_shared.renderSimpleMarkdown) return _shared.renderSimpleMarkdown(raw);
+    return '<p>' + esc(raw).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>') + '</p>';
   }
 
   function api(url, opts) {
@@ -651,6 +539,12 @@
   }
 
   async function loadModels() {
+    var ent = (state.teamEntitlement && typeof state.teamEntitlement === 'object')
+      ? state.teamEntitlement
+      : { enabled: false, tier: 'standard' };
+    var teamEnabled = !!ent.enabled;
+    var mentionBtn = document.getElementById('futuresMentionBtn');
+    if (mentionBtn) mentionBtn.hidden = !teamEnabled;
     try {
       var r = await api('/api/models');
       if (!r.ok) return;
@@ -659,24 +553,133 @@
       var configured = state.models.filter(function (m) { return m.configured; });
       var def = configured.find(function (m) { return m.default; }) || configured[0];
       state.model = def ? def.id : '';
-      var sel = document.getElementById('futuresCopilotModel');
-      var sendBtn = document.getElementById('futuresCopilotSend');
-      var notice = document.getElementById('futuresModelNotice');
-      if (sel) {
-        sel.innerHTML = configured.length
+      var presets = _shared.TEAM_DROPDOWN_PRESETS || [];
+      var savedEngine = '';
+      try { savedEngine = localStorage.getItem('prism-engine:' + state.account) || ''; } catch (e) {}
+      var selVal = state.model;
+      var html = '';
+      if (teamEnabled && presets.length) {
+        if (presets.some(function (p) { return p.value === savedEngine; })) selVal = savedEngine;
+        else if (savedEngine === 'native' && state.model) selVal = state.model;
+        else selVal = 'team:auto';
+        state.engineChoice = selVal;
+        html += '<optgroup label="投研团队引擎 (VIP)">' +
+          presets.map(function (p) {
+            return '<option value="' + esc(p.value) + '"' + (p.value === selVal ? ' selected' : '') + '>' + esc(p.label) + '</option>';
+          }).join('') +
+        '</optgroup>';
+        if (configured.length) {
+          html += '<optgroup label="单模型直连 (原生引擎)">' +
+            configured.map(function (m) {
+              return '<option value="' + esc(m.id) + '"' + (m.id === selVal ? ' selected' : '') + '>' + esc(m.name) + '</option>';
+            }).join('') +
+          '</optgroup>';
+        }
+      } else {
+        state.engineChoice = state.model;
+        html = configured.length
           ? configured.map(function (m) {
               return '<option value="' + esc(m.id) + '"' + (m.id === state.model ? ' selected' : '') + '>' + esc(m.name) + '</option>';
             }).join('')
           : '<option value="">未配置模型</option>';
-        sel.hidden = !configured.length;
-        sel.onchange = function () { state.model = sel.value; };
       }
-      if (sendBtn) sendBtn.classList.toggle('is-unconfigured', !configured.length);
+      var hasSelectable = !!(configured.length || (teamEnabled && presets.length));
+      var sel = document.getElementById('futuresCopilotModel');
+      var sendBtn = document.getElementById('futuresCopilotSend');
+      var notice = document.getElementById('futuresModelNotice');
+      if (sel) {
+        sel.innerHTML = html;
+        sel.value = selVal || state.model;
+        sel.hidden = !hasSelectable;
+        sel.onchange = function () {
+          var v = sel.value;
+          if (String(v || '').indexOf('team:') === 0 && teamEnabled) {
+            state.engineChoice = v;
+            try { if (state.account) localStorage.setItem('prism-engine:' + state.account, v); } catch (e) {}
+          } else {
+            state.model = v;
+            state.engineChoice = 'native';
+            try { if (state.account && teamEnabled) localStorage.setItem('prism-engine:' + state.account, 'native'); } catch (e) {}
+          }
+        };
+      }
+      if (sendBtn) sendBtn.classList.toggle('is-unconfigured', !hasSelectable);
       if (notice) {
-        notice.hidden = !!configured.length;
-        notice.textContent = configured.length ? '' : '当前未激活可用模型 · 请在运维控制台配置服务商密钥后再发起提问';
+        notice.hidden = hasSelectable;
+        notice.textContent = hasSelectable ? '' : '当前未激活可用模型 · 请在运维控制台配置服务商密钥后再发起提问';
       }
     } catch (e) {}
+  }
+
+  var fcpAc = { items: [], idx: -1 };
+
+  function hideFuturesAC() {
+    var dd = document.getElementById('futuresAcDropdown');
+    if (dd) dd.style.display = 'none';
+    fcpAc.items = [];
+    fcpAc.idx = -1;
+  }
+
+  function showFuturesAC() {
+    var inp = document.getElementById('futuresCopilotInput');
+    var dd = document.getElementById('futuresAcDropdown');
+    if (!inp || !dd || !_shared.extractAtMention || !state.teamEntitlement || !state.teamEntitlement.enabled) {
+      hideFuturesAC();
+      return;
+    }
+    var pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    var hit = _shared.extractAtMention(inp.value, pos);
+    if (!hit) { hideFuturesAC(); return; }
+    var seats = _shared.filterTeamMentions(hit.query, state.teamEntitlement);
+    if (!seats.length) { hideFuturesAC(); return; }
+    fcpAc.items = seats;
+    fcpAc.idx = 0;
+    dd.innerHTML = '<div class="ac-header"><span>点名投研团队席位 (@)</span><span class="ac-header-hint">Enter/Tab 选择 · ↓↑ 切换</span></div>' +
+      seats.map(function (seat, i) {
+        return '<div class="ac-item is-team-mention' + (i === fcpAc.idx ? ' sel' : '') + '" data-mention-id="' + esc(seat.id) + '" data-fcp-mention="' + esc(seat.id) + '">' +
+          '<span class="ac-mention-badge">' + esc(seat.badge) + '</span>' +
+          '<div class="ac-mention-copy">' +
+            '<div class="ac-mention-top"><span class="ac-mention-tag">' + esc(seat.mention) + '</span><span class="ac-mention-title">' + esc(seat.name) + '</span></div>' +
+            '<div class="ac-mention-role">' + esc(seat.role) + '</div>' +
+          '</div>' +
+        '</div>';
+      }).join('');
+    dd.querySelectorAll('[data-fcp-mention]').forEach(function (node) {
+      node.onclick = function () { selectFuturesMention(node.getAttribute('data-fcp-mention')); };
+    });
+    var rect = inp.getBoundingClientRect();
+    dd.style.display = 'block';
+    var ddW = Math.min(dd.offsetWidth || 280, Math.max(220, window.innerWidth - 24));
+    var left = Math.max(12, Math.min(rect.left, window.innerWidth - ddW - 12));
+    dd.style.left = left + 'px';
+    dd.style.bottom = Math.max(12, window.innerHeight - rect.top + 8) + 'px';
+  }
+
+  function moveFuturesAC(dir) {
+    var dd = document.getElementById('futuresAcDropdown');
+    if (!dd || dd.style.display === 'none' || !fcpAc.items.length) return;
+    fcpAc.idx = (fcpAc.idx + dir + fcpAc.items.length) % fcpAc.items.length;
+    dd.querySelectorAll('.ac-item').forEach(function (item, i) {
+      item.className = 'ac-item is-team-mention' + (i === fcpAc.idx ? ' sel' : '');
+    });
+  }
+
+  function selectFuturesMention(id) {
+    var inp = document.getElementById('futuresCopilotInput');
+    var seat = fcpAc.items.find(function (s) { return s.id === id; });
+    if (!inp || !seat || !_shared.applyTeamMention) { hideFuturesAC(); return; }
+    var pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+    var applied = _shared.applyTeamMention(inp.value, pos, seat.mention);
+    inp.value = applied.value;
+    if (inp.setSelectionRange) inp.setSelectionRange(applied.caret, applied.caret);
+    var sel = document.getElementById('futuresCopilotModel');
+    if (state.teamEntitlement && state.teamEntitlement.enabled && String(state.engineChoice || '').indexOf('team:') !== 0) {
+      state.engineChoice = 'team:auto';
+      if (sel && Array.prototype.some.call(sel.options, function (o) { return o.value === 'team:auto'; })) sel.value = 'team:auto';
+      try { if (state.account) localStorage.setItem('prism-engine:' + state.account, 'team:auto'); } catch (e) {}
+    }
+    hideFuturesAC();
+    inp.focus();
   }
 
   function appendUserBubble(text) {
@@ -702,10 +705,10 @@
     row.className = 'msg assistant';
     row.innerHTML =
       '<div class="msg-inner"><div class="msg-card">' +
-        '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span>' +
+        '<div class="msg-card__hd"><span class="msg-card__who">PRISM</span><span data-fcp-team-badge></span>' +
           '<span class="msg-card__acts"><span class="fcp-read-btn" title="居中宽屏沉浸阅读">⤢ 精读</span></span>' +
         '</div>' +
-        '<div class="bubble"><div class="fcp-tools-slot"></div><div class="fcp-prose-slot"><div class="research-progress" role="status"><span class="rp-orbit" aria-hidden="true"></span><span class="rp-text">正在调取期货与产业链实证数据…</span></div></div></div>' +
+        '<div class="bubble"><div class="fcp-tools-slot"></div><div class="fcp-team-slot"></div><div class="fcp-prose-slot"><div class="research-progress" role="status"><span class="rp-orbit" aria-hidden="true"></span><span class="rp-text">正在调取期货与产业链实证数据…</span></div></div><div class="fcp-actions-slot"></div></div>' +
       '</div></div>';
     var readBtn = row.querySelector('.fcp-read-btn');
     if (readBtn) {
@@ -752,15 +755,34 @@
       } else if (message.role === 'assistant') {
         var text = message.content;
         var native = null;
+        var teamMeta = null;
+        var seatCards = [];
+        var wbActions = [];
         try {
           var payload = JSON.parse(message.content);
           if (payload && typeof payload.text === 'string') text = payload.text;
           native = payload && payload.native_agent;
+          teamMeta = payload && payload.team_meta;
+          seatCards = (payload && Array.isArray(payload.seat_cards)) ? payload.seat_cards : [];
+          wbActions = (payload && Array.isArray(payload.workbench_actions)) ? payload.workbench_actions : [];
         } catch (e) {}
         var row = appendAssistantCard(question);
+        var teamBadge = row && row.querySelector('[data-fcp-team-badge]');
+        var teamSlot = row && row.querySelector('.fcp-team-slot');
+        var actionsSlot = row && row.querySelector('.fcp-actions-slot');
+        if (teamBadge && _shared.renderTeamHeaderBadge && native) {
+          teamBadge.innerHTML = _shared.renderTeamHeaderBadge(native.engine, native.triage_level);
+        }
+        if (teamSlot && _shared.renderTeamBanner) {
+          teamSlot.innerHTML = (teamMeta ? _shared.renderTeamBanner(teamMeta, native && native.engine) : '') +
+            (seatCards.length ? _shared.renderTeamSeatCards(seatCards) : '');
+        }
+        if (actionsSlot && _shared.renderWorkbenchActionBar && wbActions.length) {
+          actionsSlot.innerHTML = _shared.renderWorkbenchActionBar(wbActions);
+        }
         var prose = row && row.querySelector('.fcp-prose-slot');
         if (prose) prose.innerHTML = renderSimpleMarkdown(text) || '<p class="muted">暂无可显示的分析正文。</p>';
-        if (row && native && native.engine === 'prism-native' &&
+        if (row && native && (_shared.isAcceptedEngine ? _shared.isAcceptedEngine(native.engine) : native.engine === 'prism-native') &&
             ['queued', 'running', 'awaiting_user'].includes(native.status) &&
             typeof native.run_id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(native.run_id)) {
           replay = { id: native.run_id, row: row, snapshot: text };
@@ -871,6 +893,9 @@
 
   async function readFuturesResponse(res, cardRow, snapshot) {
     var toolsSlot = cardRow.querySelector('.fcp-tools-slot');
+    var teamBadgeSlot = cardRow.querySelector('[data-fcp-team-badge]');
+    var teamSlot = cardRow.querySelector('.fcp-team-slot');
+    var actionsSlot = cardRow.querySelector('.fcp-actions-slot');
     var proseSlot = cardRow.querySelector('.fcp-prose-slot');
     var msgList = document.getElementById('futuresCopilotMsgs');
     var reader = res.body.getReader();
@@ -878,8 +903,20 @@
     var buffer = '';
     var accText = '';
     var toolNames = [];
+    var seatCards = [];
+    var teamMeta = null;
+    var activeEngine = '';
     var hasNotice = false;
     var terminal = false;
+
+    function syncTeamSlot() {
+      if (teamBadgeSlot && _shared.renderTeamHeaderBadge && activeEngine) {
+        teamBadgeSlot.innerHTML = _shared.renderTeamHeaderBadge(activeEngine, teamMeta && teamMeta.triage_level);
+      }
+      if (!teamSlot || !_shared.renderTeamBanner) return;
+      teamSlot.innerHTML = (teamMeta ? _shared.renderTeamBanner(teamMeta, activeEngine) : '') +
+        (seatCards.length ? _shared.renderTeamSeatCards(seatCards) : '');
+    }
 
     function updateToolsFold(running) {
       if (!toolNames.length || !toolsSlot) return;
@@ -920,6 +957,26 @@
         var ev;
         try { ev = JSON.parse(raw); } catch (e) { continue; }
         if (ev.stream_error) throw new Error('本轮结果仍待确认');
+        if (ev.agent && ev.agent.engine) {
+          activeEngine = ev.agent.engine;
+          syncTeamSlot();
+        }
+        if (ev.team_meta && typeof ev.team_meta === 'object') {
+          teamMeta = ev.team_meta;
+          syncTeamSlot();
+        }
+        if (ev.seat_card && typeof ev.seat_card === 'object') {
+          var ci = seatCards.findIndex(function (s) { return s && s.seat_id === ev.seat_card.seat_id; });
+          if (ci >= 0) seatCards[ci] = ev.seat_card; else seatCards.push(ev.seat_card);
+          syncTeamSlot();
+        }
+        if (Array.isArray(ev.seat_cards)) {
+          seatCards = ev.seat_cards;
+          syncTeamSlot();
+        }
+        if (Array.isArray(ev.workbench_actions) && actionsSlot && _shared.renderWorkbenchActionBar) {
+          actionsSlot.innerHTML = _shared.renderWorkbenchActionBar(ev.workbench_actions);
+        }
         if (typeof ev.tool === 'string' && ev.tool) {
           if (toolNames.indexOf(ev.tool) < 0) toolNames.push(ev.tool);
           updateToolsFold(!accText);
@@ -1026,9 +1083,9 @@
     if (!question && attachedImg) question = '请识别并分析这张期货图表或数据的核心要点';
     if (!question) return;
     if (state.restoringConv) await state.restoringConv;
-    if (!state.model) await loadModels();
+    if (!state.model && !(state.teamEntitlement && state.teamEntitlement.enabled)) await loadModels();
     if (state.streaming || window.PrismDiagnostics?.isUnloading?.()) return;
-    if (!state.model) {
+    if (!state.model && !(state.teamEntitlement && state.teamEntitlement.enabled)) {
       var fallbackCard = appendAssistantCard(question);
       if (fallbackCard) fallbackCard.querySelector('.fcp-prose-slot').textContent = '当前尚未配置可用研究模型，请先检查模型路由。';
       return;
@@ -1056,15 +1113,24 @@
       var cid = await ensureConv();
       if (signal.aborted) return;
       var reqId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : ('fcp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10));
+      var fcpSel = document.getElementById('futuresCopilotModel');
+      var fcpSelVal = (fcpSel && fcpSel.value) ? fcpSel.value : (state.engineChoice || state.model);
+      var routeSpec = _shared.resolveQuestionTargetSeat
+        ? _shared.resolveQuestionTargetSeat(question, fcpSelVal, state.teamEntitlement, state.model)
+        : { isTeam: !!(state.teamEntitlement && state.teamEntitlement.enabled), teamMode: 'auto', targetSeat: null, modelId: state.model };
       var fcpReqBody = {
         conv_id: cid,
         request_id: reqId,
         question: question,
-        model: state.model,
+        model: routeSpec.modelId || null,
         skill: 'futures-research',
         workflow: 'futures',
         page_context: Object.assign({}, state.pageContext, { response_mode: responseMode || state.responseMode })
       };
+      if (state.teamEntitlement && state.teamEntitlement.enabled) {
+        fcpReqBody.team_mode = routeSpec.teamMode;
+        if (routeSpec.targetSeat) fcpReqBody.target_seat = routeSpec.targetSeat;
+      }
       if (attachedImg) fcpReqBody.image_data_url = attachedImg;
       var res = await api(route, {
         method: 'POST',
@@ -1335,11 +1401,45 @@
     inp.addEventListener('input', function () {
       inp.style.height = 'auto';
       inp.style.height = Math.min(168, Math.max(44, inp.scrollHeight)) + 'px';
+      showFuturesAC();
     });
     inp.addEventListener('keydown', function (ev) {
+      var dd = document.getElementById('futuresAcDropdown');
+      var ddOpen = dd && dd.style.display !== 'none' && fcpAc.items.length > 0;
+      if (ddOpen) {
+        if (ev.key === 'ArrowDown') { ev.preventDefault(); moveFuturesAC(1); return; }
+        if (ev.key === 'ArrowUp') { ev.preventDefault(); moveFuturesAC(-1); return; }
+        if (ev.key === 'Escape') { ev.preventDefault(); hideFuturesAC(); return; }
+        if ((ev.key === 'Tab' || (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing)) && fcpAc.idx >= 0) {
+          ev.preventDefault();
+          selectFuturesMention(fcpAc.items[fcpAc.idx].id);
+          return;
+        }
+      }
       if (ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) {
         ev.preventDefault();
         sendPrompt();
+      }
+    });
+    var fcpMentionBtn = document.getElementById('futuresMentionBtn');
+    if (fcpMentionBtn) {
+      fcpMentionBtn.onclick = function () {
+        if (!(state.teamEntitlement && state.teamEntitlement.enabled)) return;
+        var pos = typeof inp.selectionStart === 'number' ? inp.selectionStart : inp.value.length;
+        if (!_shared.extractAtMention || !_shared.extractAtMention(inp.value, pos)) {
+          var before = inp.value.slice(0, pos), after = inp.value.slice(pos);
+          var prefix = before && !/\s$/.test(before) ? before + ' @' : before + '@';
+          inp.value = prefix + after;
+          pos = prefix.length;
+          if (inp.setSelectionRange) inp.setSelectionRange(pos, pos);
+        }
+        inp.focus();
+        showFuturesAC();
+      };
+    }
+    document.addEventListener('click', function (ev) {
+      if (!ev.target.closest || (!ev.target.closest('#futuresAcDropdown') && !ev.target.closest('#futuresCopilotInput') && !ev.target.closest('#futuresMentionBtn'))) {
+        hideFuturesAC();
       }
     });
     inp.addEventListener('paste', function (ev) {
@@ -1373,6 +1473,17 @@
       }
     });
 
+    var msgListEl = document.getElementById('futuresCopilotMsgs');
+    if (msgListEl && !msgListEl._wbBound) {
+      msgListEl._wbBound = true;
+      msgListEl.addEventListener('click', function (ev) {
+        var wb = ev.target && ev.target.closest && ev.target.closest('.team-wb-action-btn[data-wb-action]');
+        if (wb && _shared.triggerWorkbenchAction) {
+          ev.preventDefault();
+          _shared.triggerWorkbenchAction(wb.dataset.wbAction, wb.dataset.wbTarget);
+        }
+      });
+    }
     var restoredDock = window.PrismAgentSettings.hydrateDock?.('futuresShell', 'futuresCopilotShell', 'futuresCopilotLauncher');
     if (restoredDock) {
       state.openState = restoredDock;
@@ -1382,6 +1493,9 @@
     api('/api/me').then(function (r) { return r.ok ? r.json() : null; }).then(function (me) {
       if (me && me.user) state.account = me.user;
       state.features = (me && me.features && typeof me.features === 'object') ? me.features : {};
+      state.teamEntitlement = (me && me.team_entitlement && typeof me.team_entitlement === 'object')
+        ? me.team_entitlement
+        : { enabled: false, tier: 'standard' };
       var gated = document.querySelectorAll('[data-feature-gate]');
       for (var gi = 0; gi < gated.length; gi++) {
         var gk = String(gated[gi].getAttribute('data-feature-gate') || '');

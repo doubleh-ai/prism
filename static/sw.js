@@ -1,7 +1,7 @@
 /* Prism Service Worker - offline cache for static assets.
    Network-first for app-shell navigations so deploys cannot get stuck behind
    an old cached / page; cache-first with background update for /static/*. */
-const CACHE_NAME = 'prism-shell-v243';
+const CACHE_NAME = 'prism-shell-v246';
 const STATIC_PREFIX = '/static/';
 
 const PRE_CACHE = [
@@ -18,8 +18,12 @@ const PRE_CACHE = [
   '/static/css/research-preferences.css',
   '/static/css/futures.css',
   '/static/css/copilot.css',
+  '/static/css/workspace-radar-intel.css',
+  '/static/css/workspace-surfaces.css',
+  '/static/css/copilot-team.css',
   '/static/js/futures.js',
   '/static/js/futures-brief.js',
+  '/static/js/copilot.shared.js',
   '/static/js/futures-copilot.js',
   '/static/js/app.hub.js',
   '/static/js/app.util.js',
@@ -52,7 +56,7 @@ const PRE_CACHE = [
 self.addEventListener('install', function(ev) {
   ev.waitUntil(
     caches.open(CACHE_NAME).then(function(cache) {
-      return cache.addAll(PRE_CACHE.map(function(path) { return path + '?v=243'; })).catch(function() {});
+      return cache.addAll(PRE_CACHE.map(function(path) { return path + '?v=246'; })).catch(function() {});
     })
   );
   self.skipWaiting();

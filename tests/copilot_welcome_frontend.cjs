@@ -19,7 +19,7 @@ function shippedUi() {
   };
   context.window = context;
   vm.createContext(context);
-  for (const script of ['agent-settings.js', 'app.copilot.js', 'futures-copilot.js']) {
+  for (const script of ['agent-settings.js', 'copilot.shared.js', 'app.copilot.js', 'futures-copilot.js']) {
     vm.runInContext(fs.readFileSync('static/js/' + script, 'utf8'), context, { filename: script });
   }
   return { context, store };

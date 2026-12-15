@@ -69,7 +69,9 @@ async def test_only_disclosed_tiers_receive_persistent_cache_and_stale_fallback(
     assert (await state_ownership.fetch_stock_ownership("600002"))["ownership_tier"] == "unverified"
     first = await state_ownership.fetch_stock_ownership("600900")
     assert first["ownership_tier"] == "central_sasac"
-    with get_db() as db:
+    from server.database import get_cache_db
+
+    with get_cache_db() as db:
         rows = db.execute("SELECT symbol, expires_at - fetched_at FROM stock_ownership_cache").fetchall()
         assert [tuple(row) for row in rows] == [("600900", 30 * 86400)]
         db.execute("UPDATE stock_ownership_cache SET expires_at=0 WHERE symbol='600900'")
@@ -346,7 +348,9 @@ async def test_constituent_priority_disk_reuse_and_scope_matched_cache(monkeypat
         ("600019", "central_sasac", now + 60),
         ("600028", "central_sasac", now - 1),
     ]
-    with get_db() as db:
+    from server.database import get_cache_db
+
+    with get_cache_db() as db:
         db.executemany(
             "INSERT INTO stock_ownership_cache(symbol, ownership_tier, fetched_at, expires_at) VALUES(?,?,?,?)",
             [(code, tier, now, expires) for code, tier, expires in controller_rows],

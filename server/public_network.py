@@ -26,8 +26,8 @@ class PublicNetwork(Protocol):
 
 
 _network: PublicNetwork | None = None
-_DEFAULT_ASYNC_LIMITS = httpx.Limits(max_connections=96, max_keepalive_connections=48, keepalive_expiry=60.0)
-_DEFAULT_SYNC_LIMITS = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=60.0)
+_DEFAULT_ASYNC_LIMITS = httpx.Limits(max_connections=160, max_keepalive_connections=64, keepalive_expiry=60.0)
+_DEFAULT_SYNC_LIMITS = httpx.Limits(max_connections=96, max_keepalive_connections=48, keepalive_expiry=60.0)
 _HTTPX_SYNC_CLIENT = httpx.Client
 _HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _TRANSPORT_LOCK = threading.Lock()
@@ -115,7 +115,15 @@ def connect_tls(host: str, timeout: float) -> ssl.SSLSocket:
     return _network.connect_tls(host, timeout)
 
 
+def _normalize_timeout(timeout):
+    if isinstance(timeout, int | float):
+        base = float(timeout)
+        return httpx.Timeout(base, pool=max(base, 20.0))
+    return timeout
+
+
 def sync_client(*, timeout=8, headers=None, limits=None) -> httpx.Client:
+    normalized_timeout = _normalize_timeout(timeout)
     options = {"limits": limits if limits is not None else httpx.Limits()}
     if _network is not None:
         transport = _network.sync_transport()
@@ -125,7 +133,7 @@ def sync_client(*, timeout=8, headers=None, limits=None) -> httpx.Client:
     elif limits is None and httpx.Client is _HTTPX_SYNC_CLIENT:
         options = {"transport": _borrowed_sync_transport()}
     return httpx.Client(
-        timeout=timeout,
+        timeout=normalized_timeout,
         headers=headers,
         trust_env=False,
         follow_redirects=False,
@@ -134,6 +142,7 @@ def sync_client(*, timeout=8, headers=None, limits=None) -> httpx.Client:
 
 
 def async_client(*, timeout=8, headers=None, limits=None) -> httpx.AsyncClient:
+    normalized_timeout = _normalize_timeout(timeout)
     options = {"limits": limits if limits is not None else httpx.Limits()}
     if _network is not None:
         transport = _network.async_transport()
@@ -144,7 +153,7 @@ def async_client(*, timeout=8, headers=None, limits=None) -> httpx.AsyncClient:
     elif limits is None and httpx.AsyncClient is _HTTPX_ASYNC_CLIENT:
         options = {"transport": _borrowed_async_transport()}
     return httpx.AsyncClient(
-        timeout=timeout,
+        timeout=normalized_timeout,
         headers=headers,
         trust_env=False,
         follow_redirects=False,

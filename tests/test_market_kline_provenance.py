@@ -120,12 +120,12 @@ def make_provider(bars, name="tencent"):
 
 
 def cache_row(runtime, key):
-    with runtime.database.get_db() as db:
+    with runtime.database.get_cache_db() as db:
         return dict(db.execute("SELECT * FROM market_cache WHERE cache_key=?", [key]).fetchone())
 
 
 def expire(runtime, key):
-    with runtime.database.get_db() as db:
+    with runtime.database.get_cache_db() as db:
         db.execute("UPDATE market_cache SET expires_at=? WHERE cache_key=?", [time.time() - 1, key])
 
 
@@ -259,7 +259,7 @@ async def test_unavailable_provider_is_explicit_and_does_not_create_cache(runtim
     chain = runtime.chain.ProviderChain([provider], runtime.cache.MarketCache())
     with pytest.raises(runtime.chain.NoProviderAvailable):
         await chain.get_kline("600519", "1d", 10)
-    with runtime.database.get_db() as db:
+    with runtime.database.get_cache_db() as db:
         assert db.execute("SELECT COUNT(*) FROM market_cache").fetchone()[0] == 0
 
 

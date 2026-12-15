@@ -25,11 +25,22 @@
       initialized = true;
       var self = this;
       window.addEventListener('error', function(event) {
+        var rawFilename = String(event.filename || '');
         var source = '';
-        try { source = event.filename ? new URL(event.filename, location.href).pathname : ''; } catch (e) {}
-        self._captureDiagnostic('js_error', event.message || 'JavaScript error', {
+        try { source = rawFilename ? new URL(rawFilename, location.href).pathname : ''; } catch (e) {}
+        var msg = String(event.message || '').trim();
+        var lineno = event.lineno || 0;
+        var colno = event.colno || 0;
+        if (
+          (msg === 'Script error.' && !source && !lineno && !colno) ||
+          source.indexOf('/u.c.b.r.o.w.s.e.r/') === 0 ||
+          /^(?:chrome|moz|safari(?:-web)?)-extension:\/\//i.test(rawFilename)
+        ) {
+          return;
+        }
+        self._captureDiagnostic('js_error', msg || 'JavaScript error', {
           severity:'error', component:source || 'window', stack:event.error && event.error.stack || '',
-          context:{source:source, line:event.lineno || 0, column:event.colno || 0}
+          context:{source:source, line:lineno, column:colno}
         });
       });
       window.addEventListener('unhandledrejection', function(event) {
@@ -71,7 +82,7 @@
       var context = Object.assign({
         mode:this._mode || (window.App ? 'chat' : 'futures'),
         route:location.pathname,
-        client_asset_version:(window.App && window.App._clientAssetVersion) || '243',
+        client_asset_version:(window.App && window.App._clientAssetVersion) || '246',
         server_revision:(this._releaseData && this._releaseData.deployed_revision) || '',
         viewport:window.innerWidth + 'x' + window.innerHeight
       }, extraContext);

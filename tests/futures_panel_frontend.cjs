@@ -551,7 +551,7 @@ function futuresCopilotHarness({ innerWidth = 1440, session, persisted = new Map
   context.window = context;
   function start() {
     vm.createContext(context);
-    for (const file of ['agent-settings.js', 'futures-copilot.js']) {
+    for (const file of ['agent-settings.js', 'copilot.shared.js', 'futures-copilot.js']) {
       vm.runInContext(fs.readFileSync('static/js/' + file, 'utf8'), context, { filename: file });
     }
   }

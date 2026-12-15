@@ -47,11 +47,15 @@ def temp_data_dir(monkeypatch):
         import server.database
 
         server.database.DB_PATH = Path(td) / "chat.db"
+        server.database.CACHE_DB_PATH = Path(td) / "market_cache.db"
         # Reset thread-local connection (Task 4) — without this, the
         # previous test's connection (pointing to a deleted tempdir)
         # would be reused.
         server.database.reset_connection()
         server.database.init_db()
+        from server.radar_sources import reset_overseas_backoff
+
+        reset_overseas_backoff()
         from server.agent.store import init_agent_db
 
         init_agent_db()

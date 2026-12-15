@@ -74,7 +74,7 @@ def test_market_cache_l1_skips_sql_and_observes_direct_updates():
     value = {"bars": [{"close": 10}]}
     cache.set(key, value, ttl=120)
     statements = []
-    with database.get_db() as db:
+    with database.get_cache_db() as db:
         db.set_trace_callback(statements.append)
         try:
             result, stale = cache.get(key)

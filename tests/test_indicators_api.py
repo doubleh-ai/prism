@@ -728,11 +728,13 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     assert me_reg["features"] == {
         "quant_screener": False,
         "indicator_lab": False,
+        "team_advisory": False,
     }
     me_adm = (await client.get("/api/me", cookies=admin_cookies)).json()
     assert me_adm["features"] == {
         "quant_screener": True,
         "indicator_lab": True,
+        "team_advisory": True,
     }
 
     # Direct URL navigation to /prism?mode=screener redirects regular user to /prism?mode=market
@@ -823,12 +825,21 @@ async def test_per_user_feature_permission_gating_and_ops_batch_grant(client, op
     assert {feature["key"] for feature in users_list["feature_catalog"]} == {
         "quant_screener",
         "indicator_lab",
+        "team_advisory",
     }
     by_u = {u["username"]: u for u in users_list["users"]}
     assert by_u["regular_viewer"]["daily_calls_limit"] == 88
     assert by_u["regular_viewer"]["monthly_budget_usd"] == pytest.approx(12.5)
-    assert by_u["regular_viewer"]["features"] == {"quant_screener": False, "indicator_lab": True}
-    assert by_u["formula_user"]["features"] == {"quant_screener": False, "indicator_lab": True}
+    assert by_u["regular_viewer"]["features"] == {
+        "quant_screener": False,
+        "indicator_lab": True,
+        "team_advisory": False,
+    }
+    assert by_u["formula_user"]["features"] == {
+        "quant_screener": False,
+        "indicator_lab": True,
+        "team_advisory": False,
+    }
     # Batch changes take effect immediately and independently.
     assert (await client.get("/api/indicators/scan-jobs", cookies=reg_cookies)).status_code == 403
     nav_lab = await client.get("/prism?mode=indicators", cookies=reg_cookies, follow_redirects=False)

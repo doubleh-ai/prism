@@ -20,6 +20,7 @@ from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
@@ -490,33 +491,52 @@ async def fetch_ashare_stock_seats(ticker: str, trade_date: str) -> dict:
         return cached[1]
 
     flt = f"(SECURITY_CODE=\"{code6}\")(TRADE_DATE='{trade_date}')"
-    async with public_network.async_client(timeout=8.0) as client:
-        buy_raw, sell_raw = await asyncio.gather(
-            _em_query(
-                client,
-                {
-                    "reportName": "RPT_BILLBOARD_DAILYDETAILSBUY",
-                    "columns": "ALL",
-                    "pageNumber": "1",
-                    "pageSize": "30",
-                    "sortTypes": "-1",
-                    "sortColumns": "BUY",
-                    "filter": flt,
-                },
-            ),
-            _em_query(
-                client,
-                {
-                    "reportName": "RPT_BILLBOARD_DAILYDETAILSSELL",
-                    "columns": "ALL",
-                    "pageNumber": "1",
-                    "pageSize": "30",
-                    "sortTypes": "-1",
-                    "sortColumns": "SELL",
-                    "filter": flt,
-                },
-            ),
-        )
+    try:
+        async with public_network.async_client(timeout=10.0) as client:
+            buy_raw, sell_raw = await asyncio.gather(
+                _em_query(
+                    client,
+                    {
+                        "reportName": "RPT_BILLBOARD_DAILYDETAILSBUY",
+                        "columns": "ALL",
+                        "pageNumber": "1",
+                        "pageSize": "30",
+                        "sortTypes": "-1",
+                        "sortColumns": "BUY",
+                        "filter": flt,
+                    },
+                ),
+                _em_query(
+                    client,
+                    {
+                        "reportName": "RPT_BILLBOARD_DAILYDETAILSSELL",
+                        "columns": "ALL",
+                        "pageNumber": "1",
+                        "pageSize": "30",
+                        "sortTypes": "-1",
+                        "sortColumns": "SELL",
+                        "filter": flt,
+                    },
+                ),
+            )
+    except (httpx.HTTPError, TimeoutError) as exc:
+        if cached:
+            return {**cached[1], "stale": True, "degraded": True}
+        _log.warning("Dragon-tiger stock seats upstream error for %s (%s)", code6, type(exc).__name__)
+        return {
+            "ok": False,
+            "degraded": True,
+            "ticker": code6,
+            "trade_date": trade_date,
+            "buy_seats": [],
+            "sell_seats": [],
+            "verdict": "上游龙虎榜席位接口暂忙，请稍后刷新重试。",
+            "verdict_tone": "neutral",
+            "source": {
+                "name": "交易所盘后龙虎榜前五席位披露",
+                "url": f"https://data.eastmoney.com/stock/lhb,{trade_date},{code6}.html",
+            },
+        }
 
     def _dedup_seats(rows: list[dict], primary_key: str) -> list[dict]:
         seen: dict[str, dict] = {}
