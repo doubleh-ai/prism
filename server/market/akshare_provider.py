@@ -44,6 +44,26 @@ def _akshare_or_raise() -> None:
         raise ProviderUnavailable("akshare not installed (pip install -r requirements-extra.txt)")
 
 
+_SINA_JS_LOCK = threading.Lock()
+_SINA_JS_READY = False
+
+
+def _sina_daily(*, symbol: str, adjust: str):
+    """Warm V8's first context in a market worker before AKShare decodes in parallel."""
+    global _SINA_JS_READY
+    if not _SINA_JS_READY:
+        with _SINA_JS_LOCK:
+            if not _SINA_JS_READY:
+                # Loading the DLL alone still races in V8's first context allocation.
+                from py_mini_racer import MiniRacer
+
+                context = MiniRacer()
+                if close := getattr(context, "close", None):
+                    close()  # The Linux package releases the context on destruction.
+                _SINA_JS_READY = True
+    return ak.stock_zh_a_daily(symbol=symbol, adjust=adjust)
+
+
 async def _with_timeout(coro):
     """Run ``coro`` (a to_thread call) under AKSHARE_TIMEOUT. TimeoutError → ProviderUnavailable."""
     try:
@@ -265,7 +285,7 @@ class AkshareProvider:
             df = await _with_timeout(
                 get_manager().run_blocking(
                     "market",
-                    ak.stock_zh_a_daily,
+                    _sina_daily,
                     symbol=symbol,
                     adjust="qfq",
                 )
@@ -329,7 +349,7 @@ class AkshareProvider:
             df = await _with_timeout(
                 get_manager().run_blocking(
                     "market",
-                    ak.stock_zh_a_daily,
+                    _sina_daily,
                     symbol=symbol,
                     adjust="" if adjustment == "none" else adjustment,
                 )

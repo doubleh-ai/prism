@@ -505,14 +505,15 @@ class ActivityMiddleware(BaseHTTPMiddleware):
                 return response
             mcp_error = str(getattr(request.state, "mcp_error_code", "") or "")
             mcp_tool = str(getattr(request.state, "mcp_tool_name", "") or "")
+            directory = request.url.path == "/api/internal/mcp/symbols"
             if (status_code >= 400 and status_code != 405) or mcp_error or duration_ms >= 3000:
                 try:
                     record_activity(
                         username="mcp",
                         feature="mcp",
                         action=_part(request.url.path, 3) or "request",
-                        target_type="mcp_tool" if mcp_tool else "",
-                        target_id=mcp_tool,
+                        target_type="mcp_catalog" if directory else "mcp_tool" if mcp_tool else "",
+                        target_id="symbols" if directory else mcp_tool,
                         status="failed" if status_code >= 400 or mcp_error else "slow",
                         duration_ms=duration_ms,
                         meta={

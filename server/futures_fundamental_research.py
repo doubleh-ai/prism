@@ -17,7 +17,7 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import futures_ontology, model_routes
+from . import futures_evidence, futures_ontology, model_routes
 from .database import get_db
 from .services.auxiliary_model import AuxiliaryModelUnavailable, run_text_async
 
@@ -48,14 +48,14 @@ def reset_table_flag() -> None:
     _TABLE_READY = False
 
 
-def get_cached_ai_research(symbol: str) -> dict | None:
+def get_cached_ai_research(symbol: str, evidence_hash: str) -> dict | None:
     _ensure_table()
     now_ts = time.time()
     try:
         with get_db() as db:
             row = db.execute(
-                "SELECT result_json, model_id, updated_at FROM futures_fundamental_research_cache WHERE symbol=?",
-                (symbol.upper(),),
+                "SELECT result_json, model_id, updated_at FROM futures_fundamental_research_cache WHERE symbol=? AND evidence_hash=?",
+                (symbol.upper(), evidence_hash),
             ).fetchone()
         if not row:
             return None
@@ -85,7 +85,7 @@ def _store_ai_research(symbol: str, evidence_hash: str, model_id: str, payload: 
     return {**payload, "cached_at": dt_str, "model_id": model_id}
 
 
-def build_fundamental_research(symbol: str, card: dict) -> dict:
+def _baseline(symbol: str, card: dict) -> dict:
     """Construct the instant 0-token Buy-side vs. Sell-side fundamental research view."""
     meta = futures_ontology.get(symbol)
     name = str(card.get("name") or symbol)
@@ -292,7 +292,6 @@ def build_fundamental_research(symbol: str, card: dict) -> dict:
         core_contradiction = f"{name}当前围绕现货基差修复、显性库存去化斜率与产业链利润重分配展开多空博弈。"
         signposts = ["现货基差与盘面升贴水变化", "交易所注册仓单增减", "主力合约持仓与成交放量方向"]
 
-    ai_cached = get_cached_ai_research(symbol)
     return {
         "symbol": symbol,
         "regime_tag": regime_tag,
@@ -305,7 +304,6 @@ def build_fundamental_research(symbol: str, card: dict) -> dict:
         },
         "signposts": signposts,
         "inst_report_count_30d": len(inst_items) + len(inst_hist),
-        "ai_deep": ai_cached,
     }
 
 
@@ -318,21 +316,23 @@ def _strip_json_fence(raw: str) -> str:
     return s[start : end + 1] if (start >= 0 and end > start) else s
 
 
-async def generate_ai_fundamental_research(symbol: str, card: dict, *, force: bool = False) -> dict:
-    """Run chief-analyst Buy-side vs. Sell-side deep synthesis using verified card evidence."""
-    baseline = build_fundamental_research(symbol, card)
+def _research_packet(symbol: str, card: dict) -> tuple[dict, str, str]:
+    card = futures_evidence.research_inputs(card)
+    baseline = _baseline(symbol, card)
     evidence_blob = json.dumps(
         {
             "symbol": symbol,
             "name": card.get("name"),
-            "baseline": {k: v for k, v in baseline.items() if k != "ai_deep"},
+            "baseline": baseline,
             "fundamentals": (card.get("research_brief") or {}).get("fundamentals"),
             "institutions": (card.get("research_brief") or {}).get("institutions"),
-            "basis": (card.get("basis") or {}).get("values"),
-            "inventory": (card.get("inventory") or {}).get("values"),
-            "spread": (card.get("spread") or {}).get("values"),
+            "observations": {
+                name: {k: (card.get(name) or {}).get(k) for k in ("data_as_of", "source", "values")}
+                for name in ("basis", "inventory", "spread")
+            },
+            "market_day": (card.get("market") or {}).get("data_as_of"),
             "margins": [
-                {"name": m.get("name"), "unit": m.get("unit"), "values": m.get("values")}
+                {k: m.get(k) for k in ("name", "unit", "values", "source", "data_as_of")}
                 for m in (card.get("margins") or [])
                 if m.get("status") == "collected"
             ],
@@ -343,8 +343,18 @@ async def generate_ai_fundamental_research(symbol: str, card: dict, *, force: bo
         sort_keys=True,
     )
     ev_hash = hashlib.sha256(evidence_blob.encode("utf-8")).hexdigest()[:24]
+    return baseline, evidence_blob, ev_hash
+
+
+def build_fundamental_research(symbol: str, card: dict) -> dict:
+    baseline, _, ev_hash = _research_packet(symbol, card)
+    return {**baseline, "ai_deep": get_cached_ai_research(symbol, ev_hash)}
+
+
+async def generate_ai_fundamental_research(symbol: str, card: dict, *, force: bool = False) -> dict:
+    _, evidence_blob, ev_hash = _research_packet(symbol, card)
     if not force:
-        cached = get_cached_ai_research(symbol)
+        cached = get_cached_ai_research(symbol, ev_hash)
         if cached:
             return cached
 

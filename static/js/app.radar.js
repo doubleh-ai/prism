@@ -1656,7 +1656,15 @@
     '.persona-tpl-card',
     '.um-kpi-card',
     '.um-model-card',
-    '.pa-watch-item'
+    '.pa-watch-item',
+    '.market-terminal-strip',
+    '.market-thermometer',
+    '.market-thermometer__pills > div',
+    '.market-etf-flows',
+    '.market-etf-flows__quote',
+    '.futures-breadth-tape',
+    '.team-seat-card',
+    '.qa-chip'
   ].join(', ');
 
   function initPrismCardSheen() {

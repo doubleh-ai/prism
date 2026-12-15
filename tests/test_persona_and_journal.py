@@ -242,7 +242,11 @@ async def test_futures_intelligence_native_tool_returns_v2_causal_and_chain_brid
                 "archetype_label": "贵金属宏观锚",
                 "market": {"status": "collected", "data_as_of": "2026-11-27", "values": {"close": 767.62}},
                 "technicals": {"status": "collected", "values": {"ema20": 772.0, "ema60": 780.0}},
-                "basis": {"status": "collected", "values": {"basis": -0.55, "basis_pct": -0.07}},
+                "basis": {
+                    "status": "collected",
+                    "data_as_of": "2026-11-27",
+                    "values": {"basis": -0.55, "basis_pct": -0.07, "quote_unit": "元/克"},
+                },
                 "inventory": {"status": "collected", "values": {"quantity": 15120}},
                 "spread": {"status": "collected", "values": {"far_minus_near": 16.62}},
                 "roll_guard": {"roll_suspect": False},

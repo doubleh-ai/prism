@@ -1734,7 +1734,7 @@ Object.assign(App, {
       try {
       stream.transportController = new AbortController();
       var reqBody = {question: q, skill: skillForReq, conv_id: sid, model: routeSpec.modelId || null, request_id: requestId};
-      if (this.teamEntitlement && this.teamEntitlement.enabled) {
+      if (self.teamEntitlement && self.teamEntitlement.enabled) {
         reqBody.team_mode = routeSpec.teamMode;
         if (routeSpec.targetSeat) reqBody.target_seat = routeSpec.targetSeat;
       }

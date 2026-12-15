@@ -28,10 +28,10 @@ REPLAY_WINDOWS = {
     "M": (datetime(2026, 11, 16, 18, tzinfo=SHANGHAI), datetime(2026, 11, 23, 18, tzinfo=SHANGHAI)),
     "EC": (datetime(2026, 11, 17, 16, 30, tzinfo=SHANGHAI), datetime(2026, 11, 24, 16, 30, tzinfo=SHANGHAI)),
 }
-# Keep the exact original evaluators for the 4 weekly-survey varieties, and bind ontology engines to the other 42.
+# Historical drafts keep their saved rule version and specialist evaluator.
 RULES = {
     **{
-        sym: {1: futures_generic_research.for_symbol(sym)}
+        sym: {1: futures_generic_research.for_symbol(sym), 2: futures_generic_research.for_symbol(sym)}
         for sym in futures_ontology.ONTOLOGY
         if sym not in {"JM", "RB", "M", "EC"}
     },
@@ -120,6 +120,7 @@ def _saved(row, symbol, *, include_review: bool = False) -> dict:
         "choice_id": choice["id"],
         "choice_label": choice["label"],
         "rule": choice["rule"],
+        "baseline": choice.get("baseline", {}),
     }
     if row["review_json"] is not None:
         review = json.loads(row["review_json"])
@@ -196,8 +197,18 @@ async def save_judgment(body: SaveJudgment, owner: Owner, symbol: Instrument):
         row = db.execute(query, params).fetchone()
         if not row:
             raise _missing()
-        if not any(c["id"] == body.choice_id for c in json.loads(row["snapshot_json"])["choices"]):
+        choices = json.loads(row["snapshot_json"])["choices"]
+        selected = next((c for c in choices if c["id"] == body.choice_id), None)
+        if selected is None:
             raise HTTPException(422, "请选择此次研究给出的判断")
+        baseline = selected.get("baseline") or {}
+        if (
+            row["saved_at"] is None
+            and row["session"] == "current"
+            and baseline.get("version") == futures_generic_research.RULE_VERSION
+            and now.date().isoformat() >= baseline["target"]
+        ):
+            raise HTTPException(410, "判断已到核验日，请重新查证")
         # The first writer wins. A retry with the same choice reads back the same record.
         saved = db.execute(
             f"""UPDATE {table} SET choice_id=:choice,saved_at=:saved,expires_at=NULL

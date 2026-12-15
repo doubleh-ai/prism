@@ -6,6 +6,9 @@
   var standaloneMode = window.matchMedia('(display-mode: standalone)');
   var installPrompt = null;
   var installed = false;
+  // A restricted browsing context can expose the property but deny access.
+  var workerContainer = null;
+  try { workerContainer = navigator.serviceWorker; } catch (_) {}
   var registrationPromise = null;
   var publicKeyPromise = null;
   var preparingSubscription = null;
@@ -20,7 +23,7 @@
   }
 
   function pushAvailable() {
-    return !!(window.isSecureContext && navigator.serviceWorker && window.PushManager &&
+    return !!(window.isSecureContext && workerContainer && window.PushManager &&
       window.Notification && (!isIOS || isStandalone()));
   }
 
@@ -29,9 +32,11 @@
   }
 
   function register() {
-    if (!navigator.serviceWorker) return Promise.reject(new Error('service_worker_unavailable'));
+    if (!workerContainer || typeof workerContainer.register !== 'function') return Promise.reject(new Error('service_worker_unavailable'));
     if (!registrationPromise) {
-      registrationPromise = navigator.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' })
+      registrationPromise = Promise.resolve().then(function () {
+        return workerContainer.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
+      })
         .catch(function (error) {
           registrationPromise = null;
           throw error;
@@ -46,7 +51,7 @@
     var timeout;
     try {
       return await Promise.race([
-        navigator.serviceWorker.ready,
+        workerContainer.ready,
         new Promise(function (_, reject) {
           timeout = setTimeout(function () { reject(new Error('service_worker_inactive')); }, 8000);
         })
@@ -261,8 +266,8 @@
   if (standaloneMode.addEventListener) standaloneMode.addEventListener('change', changed);
   else if (standaloneMode.addListener) standaloneMode.addListener(changed);
 
-  if (navigator.serviceWorker) {
-    navigator.serviceWorker.addEventListener('message', function (event) {
+  if (workerContainer) {
+    workerContainer.addEventListener('message', function (event) {
       var data = event.data;
       if (!data || data.type !== 'PRISM_PUSH_NAVIGATE' || typeof data.url !== 'string' ||
           !data.url.startsWith('/') || data.url.startsWith('//') || /[\\\u0000-\u0020]/.test(data.url)) return;

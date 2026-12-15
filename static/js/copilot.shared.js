@@ -132,9 +132,9 @@
   var ACCEPTED_ENGINES = ['prism-native', 'team-advisory', 'team-owner'];
 
   var TRIAGE_LABELS = {
-    L0_FAST: 'L0 极速直答',
-    L1_DUAL: 'L1 专科双席联审',
-    L2_ROUNDTABLE: 'L2 投决会圆桌对抗'
+    L0_FAST: 'L0 直接回答',
+    L1_DUAL: 'L1 专科分析',
+    L2_ROUNDTABLE: 'L2 圆桌讨论'
   };
 
   var STANCE_LABELS = {
@@ -289,16 +289,16 @@
     var level = teamMeta.triage_level || '';
     var seats = Array.isArray(teamMeta.seats) ? teamMeta.seats : [];
     var wallMode = engine === 'team-advisory'
-      ? '独立无状态投顾（隔绝内部账户）'
+      ? '仅使用本会话上下文，隔离内部账户'
       : (engine === 'team-owner' ? '全权限主理人视图' : '');
-    var label = triageLabel(level) || teamMeta.triage_label_cn || '多席位协同';
+    var label = teamMeta.triage_label_cn || triageLabel(level) || '顾问分析';
     return '<div class="team-triage-banner" data-triage="' + escAttr(level) + '">' +
       '<div class="team-triage-banner__left">' +
         '<span class="team-triage-pill">' + esc(label) + '</span>' +
         (teamMeta.reason_cn ? '<span class="team-triage-reason">' + esc(teamMeta.reason_cn) + '</span>' : '') +
       '</div>' +
       '<div class="team-triage-banner__right">' +
-        (seats.length ? '<span class="team-triage-count">' + esc(String(seats.length)) + ' 席协同</span>' : '') +
+        (seats.length ? '<span class="team-triage-count">' + esc(String(seats.length)) + ' 席参与</span>' : '') +
         (wallMode ? '<span class="team-wall-badge">' + esc(wallMode) + '</span>' : '') +
       '</div>' +
     '</div>';
@@ -425,7 +425,7 @@
     { id: 'cio', mention: '@泰山', name: '泰山 · 主投资官', role: '多头核心逻辑、赔率盈亏比与配置建议', badge: '主投', teamMode: 'direct', targetSeat: 'cio', ownerOnly: false },
     { id: 'cro', mention: '@蓝金', name: '蓝金 · 红队挑刺官', role: '逆向证伪、脆弱点压力测试与否决边界', badge: '红队', teamMode: 'direct', targetSeat: 'cro', ownerOnly: false },
     { id: 'arbiter', mention: '@雪豹', name: '雪豹 · 盲审裁判', role: '去身份偏见终裁与破局验证触发条件', badge: '终裁', teamMode: 'direct', targetSeat: 'arbiter', ownerOnly: false },
-    { id: 'discipline', mention: '@铁面', name: '铁面 · 纪委督察官', role: '事实溯源审计与无状态投顾隔离边界核查', badge: '督察', teamMode: 'direct', targetSeat: 'discipline', ownerOnly: false },
+    { id: 'discipline', mention: '@铁面', name: '铁面 · 纪委督察官', role: '事实溯源审计与顾问会话隔离核查', badge: '督察', teamMode: 'direct', targetSeat: 'discipline', ownerOnly: false },
     { id: 'gatekeeper', mention: '@德牧', name: '德牧 · 风控闸门官', role: '六道风控闸门与集中度上限硬检（主理人）', badge: '风控', teamMode: 'direct', targetSeat: 'gatekeeper', ownerOnly: true },
     { id: 'trader', mention: '@追风', name: '追风 · 持仓执行官', role: '实盘影子组合调仓、滑点与执行复核（主理人）', badge: '交易', teamMode: 'direct', targetSeat: 'trader', ownerOnly: true },
     { id: 'auditor', mention: '@寻迹', name: '寻迹 · 收盘审计官', role: 'T+5/T+20 归因复盘与预测误差审计（主理人）', badge: '审计', teamMode: 'direct', targetSeat: 'auditor', ownerOnly: true },

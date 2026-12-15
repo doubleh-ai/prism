@@ -57,14 +57,17 @@ def test_copilot_shared_renders_team_cards_and_accepts_engines():
 
     const badge = shared.renderTeamHeaderBadge('team-advisory', 'L2_ROUNDTABLE');
     assert.ok(badge.includes('copilot-engine-badge is-vip'));
-    assert.ok(badge.includes('L2 投决会圆桌对抗'));
+    assert.ok(badge.includes('L2 圆桌讨论'));
+    const solo = shared.renderTeamBanner({ triage_level: 'L1_DUAL', seats: ['commodities'] }, 'team-advisory');
+    assert.ok(solo.includes('1 席参与') && !solo.includes('双席'));
+    assert.ok(solo.includes('隔离内部账户'));
 
     const banner = shared.renderTeamBanner(
       { triage_level: 'L1_DUAL', reason_cn: '期货与宏观双席复核', seats: ['commodities', 'analyst'] },
       'team-advisory'
     );
     assert.ok(banner.includes('team-triage-banner'));
-    assert.ok(banner.includes('独立无状态投顾（隔绝内部账户）'));
+    assert.ok(banner.includes('仅使用本会话上下文，隔离内部账户'));
 
     const cards = shared.renderTeamSeatCards([
       { seat_id: 'commodities', speaker_name_cn: '司南', seat_title_cn: '大宗与跨市策略官', stance: 'bullish', summary_cn: '基差走强支撑近月。' },

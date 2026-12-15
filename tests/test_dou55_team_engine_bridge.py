@@ -206,6 +206,39 @@ async def test_team_engine_routes_entitled_vip_with_hmac_and_keeps_standard_nati
         "沪铜 CU" in (m.get("content") or "") for m in saved_conv["messages"] if m["role"] == "assistant"
     )
 
+    assert captured[0]["conv_id"] == conv["id"]
+    assert captured[0]["request_id"] and not captured[0]["history"]
+    follow = {"question": "那远月呢", "conv_id": conv["id"], "request_id": "follow-1", "team_mode": "auto"}
+    endpoint = "/api/agent/chat/stream"
+    assert (await client.post(endpoint, cookies=vip_cookies, json=follow)).status_code == 200
+    assert captured[1]["request_id"] != captured[0]["request_id"]
+    assert [x["sender_kind"] for x in captured[1]["history"]] == ["user", "assistant"]
+    assert all("沪铜 CU" in x["content_cn"] for x in captured[1]["history"])
+    assert (await client.post(endpoint, cookies=vip_cookies, json=follow)).status_code == 200
+    assert len(captured) == 2
+    changed = dict(follow, team_mode="roundtable")
+    assert (await client.post(endpoint, cookies=vip_cookies, json=changed)).status_code == 409
+    other = (await client.post("/api/convs", cookies=vip_cookies, json={})).json()
+    await client.post(endpoint, cookies=vip_cookies, json=dict(follow, conv_id=other["id"]))
+    assert not captured[2]["history"]
+    for bad in (dict(follow, question="x" * 2001), dict(follow, team_mode="surprise")):
+        assert (await client.post(endpoint, cookies=vip_cookies, json=bad)).status_code == 422
+    assert len(captured) == 3
+
+    vision_calls = []
+
+    def read_image(data, question):
+        vision_calls.append(question)
+        return "公开图表摘要"
+
+    monkeypatch.setattr("server.agent.vision.extract_ephemeral_image_digest", read_image)
+    image_turn = dict(follow, request_id="same-image", image_data_url="data:image/png;base64,AAAA")
+    for _ in range(2):
+        assert (await client.post(endpoint, cookies=vip_cookies, json=image_turn)).status_code == 200
+    rerouted = dict(image_turn, team_mode="roundtable")
+    assert (await client.post(endpoint, cookies=vip_cookies, json=rerouted)).status_code == 409
+    assert len(captured) == 4 and vision_calls == [follow["question"]]
+
     # 3. Standard user is NOT routed to team_engine even with TEAM_ENGINE_URL configured
     std_conv_res = await client.post(
         "/api/convs",

@@ -1057,6 +1057,9 @@ def _fmt_num(val, digits: int = 2) -> str:
 
 def build_causal_narrative(card: dict) -> dict:
     """Synthesize plain-Chinese headline, horizon tug-of-war, thermometers and If-Then scenarios from verified card data."""
+    from .futures_evidence import research_inputs
+
+    card = research_inputs(card)
     symbol = card["symbol"]
     name = card.get("name") or symbol
     meta = get(symbol)
@@ -1192,8 +1195,6 @@ def build_causal_narrative(card: dict) -> dict:
         mid_bull.append(f"日线均线偏多排列（收盘 {_fmt_num(tech_brief.get('close'))} > EMA20 > EMA60）")
     elif tech_brief.get("bias") == "bearish":
         mid_bear.append(f"日线均线偏空排列（收盘 {_fmt_num(tech_brief.get('close'))} < EMA20 < EMA60）")
-    elif tech_brief.get("bias") == "mixed":
-        mid_bull.append("短中期均线交织分歧，趋势正在重选方向")
 
     if spread.get("status") == "collected" and isinstance(s_vals.get("far_minus_near"), (int, float)):
         fmn = s_vals["far_minus_near"]
@@ -1258,7 +1259,7 @@ def build_causal_narrative(card: dict) -> dict:
     explain_parts = []
     if basis.get("status") == "collected" and b_vals.get("basis") is not None:
         if b_vals["basis"] > 0:
-            parts_head.append("现货贴水保护仍在")
+            parts_head.append("现货升水，期货贴水")
             explain_parts.append(
                 f"现货报价高于主力期货 {_fmt_num(b_vals['basis'])} {b_vals.get('quote_unit', '')}（期货贴水），向下追空有现货锚牵制"
             )
@@ -1295,8 +1296,8 @@ def build_causal_narrative(card: dict) -> dict:
         else:
             headline = f"{name}实时核验数据待读取，请对照下方已披露分项查看"
     elif len(parts_head) >= 2 and (
-        ("贴水保护" in parts_head[0] and "偏空" in parts_head[1])
-        or ("升水" in parts_head[0] and "偏多" not in parts_head[1])
+        ("期货贴水" in parts_head[0] and "偏空" in parts_head[1])
+        or ("期货升水" in parts_head[0] and "偏多" not in parts_head[1])
     ):
         headline = f"{parts_head[0]}，但{parts_head[1]}——典型「近端现实与盘面趋势劈叉」格局"
     else:
@@ -1319,7 +1320,7 @@ def build_causal_narrative(card: dict) -> dict:
             "id": "confirm_bull",
             "title": "情景 A · 偏多驱动确认条件",
             "if_condition": f"若后续披露的【{driver_0}】出现收紧/去化信号，现货升贴水走强{ema_cond_up}",
-            "then_implication": "确认现实端支撑向盘面传导成立，空头被动回补概率上升，可将该假设加入判断账本跟踪下一期数据对账。",
+            "then_implication": "再对照同日基差与持仓变化，检验现货支撑能否延续。",
         },
         {
             "id": "falsify_bear",

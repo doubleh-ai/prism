@@ -92,7 +92,7 @@ WARM_PRIORITY_SYMBOLS = (
     "ZN",
     "NI",
 )
-FRESH_DAYS = 4  # Same calendar-age boundary as the continuous futures reader.
+FRESH_DAYS = futures_evidence.FRESH_DAYS
 OVERVIEW_SECONDS = 1800
 _cards: dict[str, tuple[float, dict]] = {}
 _bg_card_tasks: dict[str, asyncio.Task] = {}
@@ -377,42 +377,36 @@ def _pick_tile_signal(
     bars: list[dict],
     pct_map: dict,
     observed: dict | None,
+    *,
+    today: date | None = None,
+    roll: dict | None = None,
 ) -> tuple[str | None, str | None]:
-    """Derive a concise O(1) fundamental or positioning badge for overview cards without guessing."""
-    c_prev = bars[-2].get("close")
-    o_now = bars[-1].get("open")
-    if (
-        isinstance(c_prev, (int, float))
-        and isinstance(o_now, (int, float))
-        and c_prev > 0
-        and o_now > 0
-        and abs(o_now / c_prev - 1.0) >= 0.045
+    today = today or _now().date()
+    if not futures_evidence.is_fresh(bars[-1].get("date"), today):
+        return None, None
+    roll = roll or futures.compute_roll_adjusted_metrics(bars)
+    if any(event["date"] == bars[-1]["date"] for event in roll["roll_events_20d"]):
+        return ("疑似换月", "warn")
+    prev = _l1_number(bars[-2].get("close"))
+    opening = _l1_number(bars[-1].get("open"))
+    if prev and opening and abs(opening / prev - 1) >= 0.045:
+        return ("开盘跳空", "warn")
+
+    basis = _basis_preview(symbol, observed, today, bars=bars)
+    basis_rate = _l1_number((basis.get("values") or {}).get("basis_rate_pct"))
+    inventory = (observed or {}).get("inventory") or _overview_warehouses.get(symbol) or {}
+    inv = inventory.get("values") or inventory
+    inv_chg = inv_qty = None
+    if inventory.get("status") == "collected" and futures_evidence.is_fresh(
+        inventory.get("data_as_of"), today
     ):
-        return ("换月跳空", "warn")
-
-    basis_rate: float | None = None
-    inv_chg: float | None = None
-    inv_qty: float | None = None
-    if observed:
-        b_vals = (observed.get("basis") or {}).get("values") or {}
-        if isinstance(b_vals.get("basis_rate_pct"), (int, float)):
-            basis_rate = float(b_vals["basis_rate_pct"])
-        i_vals = (observed.get("inventory") or {}).get("values") or {}
-        if isinstance(i_vals.get("change"), (int, float)):
-            inv_chg = float(i_vals["change"])
-        if isinstance(i_vals.get("quantity"), (int, float)):
-            inv_qty = float(i_vals["quantity"])
-    elif _overview_fundamentals is not None and symbol in _overview_fund_signals:
-        fs = _overview_fund_signals[symbol]
-        basis_rate = fs.get("basis_rate_pct")
-        inv_chg = fs.get("inv_chg")
-        inv_qty = fs.get("inv_qty")
-
+        inv_qty = _l1_number(inv.get("quantity"))
+        inv_chg = _l1_number(inv.get("change"))
     if basis_rate is not None and abs(basis_rate) >= 2.5:
         return (f"升水+{basis_rate:.1f}%", "bull") if basis_rate > 0 else (f"贴水{basis_rate:.1f}%", "bear")
     if inv_chg is not None and inv_chg != 0:
-        base_qty = max(1.0, (inv_qty - inv_chg) if (inv_qty is not None and inv_qty > inv_chg) else 1000.0)
-        if abs(inv_chg) / base_qty >= 0.015 or abs(inv_chg) >= 200:
+        base_qty = inv_qty - inv_chg if inv_qty is not None else None
+        if (base_qty and base_qty > 0 and abs(inv_chg) / base_qty >= 0.015) or abs(inv_chg) >= 200:
             return ("仓单去库", "bull") if inv_chg < 0 else ("仓单累库", "bear")
     if basis_rate is not None and abs(basis_rate) >= 0.5:
         return (f"升水+{basis_rate:.1f}%", "bull") if basis_rate > 0 else (f"贴水{basis_rate:.1f}%", "bear")
@@ -508,14 +502,20 @@ def universe(*, include_basis: bool = False):
             pct = pct_map.get("close_pct_5y")
             prev_c = bars[-2].get("close")
             chg = round((bars[-1]["close"] / prev_c - 1.0) * 100.0, 2) if prev_c else None
-            sig_tag, sig_tone = _pick_tile_signal(symbol, bars, pct_map, observed)
             roll = futures.compute_roll_adjusted_metrics(bars)
+            sig_tag, sig_tone = _pick_tile_signal(
+                symbol, bars, pct_map, observed, today=now.date(), roll=roll
+            )
             preview = {
                 "close": bars[-1]["close"],
                 "change_pct": chg,
                 "roll_adjusted_change_pct": roll["roll_adjusted_change_pct"],
                 "roll_adjusted_ret_20d_pct": roll["roll_adjusted_ret_20d_pct"],
                 "roll_event_detected": roll["roll_event_detected"],
+                "roll_on_observation_day": any(
+                    event["date"] == bars[-1]["date"] for event in roll["roll_events_20d"]
+                ),
+                "stale": not 0 <= (now.date() - date.fromisoformat(bars[-1]["date"])).days <= FRESH_DAYS,
                 "pct_5y": pct,
                 "pct_1y": pct_map.get("close_pct_1y"),
                 "seasonal_pct": pct_map.get("close_seasonal_pct"),
@@ -926,7 +926,6 @@ async def _read_card(symbol):
         symbol, histories, today=now.date(), fresh_days=FRESH_DAYS
     )
     value["research_brief"] = futures_evidence.research_brief(value, now, jm_editions, fresh_days=FRESH_DAYS)
-    value["fundamental_research"] = futures_fundamental_research.build_fundamental_research(symbol, value)
     value["chain_canvas"] = futures_equity_bridge.build_chain_canvas(
         symbol, value, histories, value["margins"]
     )

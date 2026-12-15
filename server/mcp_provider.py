@@ -170,6 +170,7 @@ class WindVaneArgs(ClosedModel):
 
 class SnapshotArgs(ClosedModel):
     symbol: FuturesSymbol
+    history_limit: int = Field(default=0, ge=0, le=320)
 
 
 def _supply_equity_code(symbol: str) -> str:
@@ -575,7 +576,7 @@ def _is_collected_receipt(receipt) -> bool:
     )
 
 
-async def futures_snapshot_read(symbol: str) -> dict:
+async def futures_snapshot_read(symbol: str, history_limit: int = 0) -> dict:
     key = (
         database.DB_PATH,
         symbol,
@@ -586,9 +587,17 @@ async def futures_snapshot_read(symbol: str) -> dict:
         id(public_network.async_client),
     )
     fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
-    return await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
+    snapshot = await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
         key, fresh_ttl=fresh_ttl, swr_ttl=swr_ttl, loader=partial(_read_futures_snapshot, symbol)
     )
+    if not history_limit or not snapshot.get("bars"):
+        return snapshot
+    bars = snapshot["bars"]
+    history = futures.series_history(symbol)
+    # Extend only an identical tail. Never join different observations or alter the SWR entry.
+    if history and len(history) > len(bars) and history[-len(bars) :] == bars:
+        bars = history
+    return {**snapshot, "bars": bars[-history_limit:], "price_unit": futures._QUOTE_UNITS.get(symbol)}
 
 
 @async_work("market")
@@ -1080,7 +1089,55 @@ def _is_cache_hit(data) -> bool:
     )
 
 
+def _equity_coverage(tool: str, value) -> str | None:
+    """Count usable observations, not the non-empty containers that carry them."""
+    if tool not in {"ashare_quotes", "ashare_observations", "ashare_fundamentals"}:
+        return None
+    rows = value
+    if isinstance(value, dict):
+        for key in ("quotes", "items", "observations", "rows"):
+            if key in value:
+                rows = value[key]
+                break
+    if isinstance(rows, dict):
+        # Flat quote maps may carry envelope metadata next to the actual symbols.
+        if rows is value:
+            rows = [row for key, row in rows.items() if str(key)[-6:].isdigit() and len(str(key)) >= 6]
+            if not rows and value.get("status"):
+                return None  # Status-only response, handled by the envelope validator.
+        else:
+            rows = list(rows.values())
+    if not isinstance(rows, list) or not rows:
+        return "no_data"
+    usable = stale = 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") in (
+            "unavailable",
+            "pit_filtered_unavailable",
+            "error",
+            "empty",
+            "no_data",
+        ):
+            continue
+        if row.get("stale") is True or row.get("status") == "stale":
+            stale += 1
+            continue
+        if not row or row.get("pit_verified") is False:
+            continue
+        usable += 1
+    if not usable:
+        return "stale_data" if stale else "no_data"
+    if usable < len(rows) or (isinstance(value, dict) and value.get("unavailable_symbols")):
+        return "partial_unavailable"
+    return "available"
+
+
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
+    coverage = _equity_coverage(tool_name, data)
+    if coverage == "no_data":
+        return "no_data", "no_data"
+    if coverage in {"stale_data", "partial_unavailable"}:
+        return "degraded", coverage
     if isinstance(data, list) and not data:
         if tool_name == "circle_public_intel":
             return "healthy", None
@@ -1484,6 +1541,44 @@ async def _execute(call: ToolCall) -> dict:
 @router.get("/tools")
 async def list_tools():
     return JSONResponse(_tool_list(), headers=_HEADERS)
+
+
+def _symbol_directory():
+    from .market.akshare_provider import _stock_list_cache
+
+    frame = _stock_list_cache()
+    if frame is None or frame.empty:
+        return []
+    names = {}
+    for code, name in frame[["code", "name"]].itertuples(index=False, name=None):
+        if not isinstance(code, str) or not isinstance(name, str):
+            continue
+        try:
+            instrument = market_thermometer.classify_ashare_instrument(code.strip())
+        except ValueError:
+            continue
+        name = name.strip()
+        if instrument["asset_kind"] == "stock" and re.fullmatch(r"[^<>\x00-\x1f]{1,80}", name):
+            names[instrument["symbol"]] = name
+    return [{"symbol": code, "name": name} for code, name in sorted(names.items())]
+
+
+@router.get("/symbols")
+@async_work("market")
+async def list_symbols(request: Request):
+    """Read-only lookup metadata. Clients resolve names locally without sending questions."""
+    if request.query_params:
+        raise HTTPException(400, "证券目录不接受查询参数", headers=_HEADERS)
+    if not _admit_call():
+        raise HTTPException(429, "证券目录请求过于频繁", headers=_HEADERS)
+    try:
+        async with asyncio.timeout(_CALL_TIMEOUT):
+            items = await get_manager().run_blocking("market", _symbol_directory)
+    except (TimeoutError, ValueError, KeyError, OSError):
+        items = []
+    if not items:
+        raise HTTPException(503, "证券目录暂不可用", headers=_HEADERS)
+    return JSONResponse({"items": items}, headers=_HEADERS)
 
 
 @router.post("/call")

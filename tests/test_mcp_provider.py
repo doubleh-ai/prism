@@ -1972,3 +1972,48 @@ def test_stdio_large_kline_batch_uses_bounded_standalone_budget(monkeypatch):
     assert result["data"]["items"] == items
     with pytest.raises(capabilities_mcp.BridgeUnavailable):
         bridge.request("call", {"name": "ashare_kline"})
+
+
+async def test_symbol_directory_is_read_only_filtered_and_uses_no_search_text(
+    client, mcp_headers, monkeypatch
+):
+    from server.market import akshare_provider
+
+    class Symbols:
+        empty = False
+
+        def __getitem__(self, keys):
+            assert keys == ["code", "name"]
+            return self
+
+        def itertuples(self, *, index, name):
+            return [
+                ("600000", "浦发银行"),
+                ("000001", "平安银行"),
+                ("600000", "浦发银行"),
+                ("510300", "ETF"),
+                ("bad", "unknown"),
+                ("600010", "<tag>"),
+                ("920123", "北证样例"),
+            ]
+
+    monkeypatch.setattr(akshare_provider, "_stock_list_cache", Symbols)
+    url = "/api/internal/mcp/symbols"
+    assert (await client.get(url)).status_code == 401
+    assert (await client.get(url, headers=mcp_headers, params={"q": "test"})).status_code == 400
+    assert (
+        await client.get(url, headers={**mcp_headers, "Origin": "https://example.invalid"})
+    ).status_code == 403
+    response = await client.get(url, headers=mcp_headers)
+    assert response.status_code == 200
+    assert response.json() == {
+        "items": [
+            {"symbol": "000001", "name": "平安银行"},
+            {"symbol": "600000", "name": "浦发银行"},
+            {"symbol": "920123", "name": "北证样例"},
+        ]
+    }
+    monkeypatch.setattr(akshare_provider, "_stock_list_cache", lambda: None)
+    assert (await client.get(url, headers=mcp_headers)).status_code == 503
+    monkeypatch.setattr(mcp_provider, "_admit_call", lambda: False)
+    assert (await client.get(url, headers=mcp_headers)).status_code == 429

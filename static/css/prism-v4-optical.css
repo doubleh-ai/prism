@@ -1,0 +1,884 @@
+/* Prism V4 — Botanical Jade, Warm Mineral Paper & Obsidian-Emerald Optical Engine
+   Preserves 100% of DoubleH V3.2 optical glass, grain texture, spring physics,
+   cursor-tracked spotlight, sonar rings & breathing shimmer dock while recasting
+   the Market Cockpit, Futures venue deck & responsive chrome in native V4 craft. */
+
+:root,
+html.light,
+.light,
+:root[data-theme="light"] {
+  --v4-rise: #cf222e;
+  --v4-rise-bg: rgba(207, 34, 46, 0.10);
+  --v4-fall: #1f7a4d;
+  --v4-fall-bg: rgba(31, 122, 77, 0.10);
+  --v4-card-edge: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --v4-on-accent: #ffffff;
+}
+
+html.dark,
+.dark,
+:root[data-theme="dark"] {
+  --v4-rise: #f2726c;
+  --v4-rise-bg: rgba(242, 114, 108, 0.16);
+  --v4-fall: #7ed6a2;
+  --v4-fall-bg: rgba(126, 214, 162, 0.15);
+  --v4-card-edge: inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --v4-on-accent: #0f1d16;
+}
+
+/* ── 1. Topbar Non-Truncation & Frosted Botanical-Jade Omnibar Balance ── */
+.topbar .workbench-page-title {
+  flex: 1 1 auto;
+  min-width: 72px;
+}
+
+.topbar :is(.omni-topbar-pill, .radar-topbar-pill, .topbar-ver-pill, .topbar-account-wrap) {
+  flex: 0 0 auto;
+}
+
+.topbar .radar-topbar-pill {
+  max-width: 228px;
+}
+
+.topbar .topbar-account-name {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 640px) {
+  .topbar .radar-topbar-pill {
+    flex: 0 1 auto;
+    max-width: 132px;
+  }
+}
+
+@media (min-width: 1120px) {
+  .app-shell:not(.copilot-split) .topbar .omni-topbar-pill,
+  .futures-shell:not(.copilot-split) .futures-topbar .omni-topbar-pill {
+    min-width: 176px;
+    justify-content: space-between;
+    padding-inline: 11px;
+  }
+}
+
+/* ── 2. Spotlight Floating Agent Dock: Keep V3.2 Breathing Shimmer + Zero Coverage ── */
+@media (min-width: 901px) {
+  html[data-agent-entry="spotlight"] .agent-entry-launcher {
+    width: min(580px, calc(100vw - 290px));
+    min-height: 54px;
+    bottom: 18px;
+    -webkit-backdrop-filter: saturate(180%) blur(18px);
+    backdrop-filter: saturate(180%) blur(18px);
+  }
+}
+
+@media (max-width: 900px) {
+  html[data-agent-entry="spotlight"] .agent-entry-launcher:not([hidden]) {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    right: 12px !important;
+    left: auto !important;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px)) !important;
+    transform: none !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: calc(100vw - 24px) !important;
+    min-height: 38px !important;
+    height: auto !important;
+    padding: 4px 12px 4px 7px !important;
+    gap: 7px !important;
+    --agent-dock-lift: translateY(-2px);
+    -webkit-backdrop-filter: saturate(180%) blur(18px);
+    backdrop-filter: saturate(180%) blur(18px);
+  }
+  html[data-agent-entry="spotlight"] .agent-entry-launcher :is(.agent-entry-spotlight, .agent-entry-invoke, .copilot-launcher__sub) {
+    display: none !important;
+  }
+  html[data-agent-entry="spotlight"] .agent-entry-launcher .copilot-launcher__spark {
+    grid-area: auto !important;
+    flex: 0 0 auto !important;
+    width: 26px !important;
+    height: 26px !important;
+  }
+  html[data-agent-entry="spotlight"] .agent-entry-launcher .copilot-launcher__spark img {
+    width: 26px !important;
+    height: 26px !important;
+  }
+  html[data-agent-entry="spotlight"] .agent-entry-launcher .copilot-launcher__meta {
+    display: flex !important;
+    align-items: center;
+    flex: 0 0 auto !important;
+    font-size: 12px;
+    font-weight: 650;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+  html[data-agent-entry="spotlight"]:has(.agent-entry-launcher:not([hidden])) .market-cockpit,
+  html[data-agent-entry="spotlight"]:has(.agent-entry-launcher:not([hidden])) .futures-main {
+    padding-bottom: calc(114px + env(safe-area-inset-bottom, 0px)) !important;
+  }
+}
+
+/* ── 3. V4 Market Cockpit (Command Strip + 4.3fr / 7.7fr Optical Bento) ── */
+.market-cockpit {
+  container-type: inline-size;
+  max-width: 1540px;
+  margin-inline: auto;
+  padding: 16px 20px 98px;
+  gap: 14px;
+}
+
+.market-cockpit.market-cockpit--empty {
+  min-height: 0 !important;
+  align-items: stretch !important;
+  justify-content: flex-start !important;
+}
+
+@keyframes prismJadeSonar {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #2d6b58) 46%, transparent); }
+  70%, 100% { box-shadow: 0 0 0 6px transparent; }
+}
+
+@keyframes prismStripSheen {
+  0% { transform: translateX(-130%); opacity: 0; }
+  8% { opacity: 0.55; }
+  26%, 100% { transform: translateX(135%); opacity: 0; }
+}
+
+.market-cockpit .market-terminal-strip {
+  position: relative;
+  overflow: hidden;
+  display: flex !important;
+  flex-direction: row !important;
+  flex: 0 0 auto !important;
+  flex-wrap: wrap;
+  align-items: center !important;
+  justify-content: space-between !important;
+  gap: 12px 20px;
+  width: 100% !important;
+  max-width: none !important;
+  height: auto !important;
+  min-height: 0 !important;
+  align-self: stretch !important;
+  margin: 0;
+  padding: 15px 20px !important;
+  text-align: left;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 24%, var(--border, #dfe5da));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent, #2d6b58) 9%, var(--surface, #ffffff)) 0%, var(--surface, #ffffff) 55%, color-mix(in srgb, var(--accent-dim, #7da58b) 6%, var(--surface, #ffffff)) 100%) !important;
+  box-shadow: var(--v4-card-edge), var(--shadow, 0 2px 10px rgba(20, 38, 28, 0.04));
+  transition: border-color 0.22s ease, box-shadow 0.24s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.market-cockpit .market-terminal-strip::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(112deg, transparent 34%, color-mix(in srgb, var(--accent, #2d6b58) 10%, rgba(255, 255, 255, 0.28)) 50%, transparent 66%);
+  transform: translateX(-130%);
+  animation: prismStripSheen 9.5s ease-in-out infinite;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .market-cockpit .market-terminal-strip:hover {
+    border-color: color-mix(in srgb, var(--accent, #2d6b58) 40%, var(--border, #dfe5da));
+    background-image:
+      radial-gradient(320px circle at var(--prism-mx, 50%) var(--prism-my, 0%), color-mix(in srgb, var(--accent, #2d6b58) 7.5%, transparent), transparent 74%),
+      linear-gradient(115deg, color-mix(in srgb, var(--accent, #2d6b58) 9%, var(--surface, #ffffff)) 0%, var(--surface, #ffffff) 55%, color-mix(in srgb, var(--accent-dim, #7da58b) 6%, var(--surface, #ffffff)) 100%) !important;
+  }
+}
+
+.market-terminal-strip__copy {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 240px;
+  flex: 1 1 320px;
+}
+
+.market-terminal-strip__eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent, #2d6b58);
+}
+
+.terminal-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent, #2d6b58);
+  animation: prismJadeSonar 2.6s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+}
+
+.market-terminal-strip h3 {
+  margin: 0;
+  font-family: var(--serif, "Newsreader", "Songti SC", serif);
+  font-size: 18.5px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text, #26382e);
+}
+
+.market-terminal-strip p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text2, #586d5b);
+}
+
+.market-terminal-strip kbd {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border2, #c9d5c4);
+  background: var(--bg2, #f0f3ed);
+  color: var(--text, #26382e);
+}
+
+.market-terminal-strip .market-calm-chips {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  margin: 0;
+  max-width: 590px;
+  flex: 0 1 auto;
+}
+
+.market-terminal-strip .qa-chip {
+  position: relative;
+  flex: 0 0 auto;
+  align-self: center;
+  height: auto;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border2, #c9d5c4);
+  background: color-mix(in srgb, var(--surface, #ffffff) 82%, var(--bg2, #f0f3ed));
+  color: var(--text, #26382e);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: var(--v4-card-edge);
+  transition: transform 0.2s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)), border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease, box-shadow 0.2s ease;
+}
+
+.market-terminal-strip .qa-chip small {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text3, #76866d);
+}
+
+.market-terminal-strip .qa-chip:is(:hover, :focus-visible) {
+  border-color: var(--accent, #2d6b58);
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+  transform: translateY(-2px);
+  box-shadow: var(--v4-card-edge), 0 6px 16px color-mix(in srgb, var(--accent, #2d6b58) 14%, transparent);
+}
+
+.market-terminal-bento {
+  display: grid;
+  grid-template-columns: minmax(305px, 4.3fr) minmax(0, 7.7fr);
+  align-items: start;
+  gap: 14px;
+  width: 100%;
+}
+
+@container (max-width: 920px) {
+  .market-terminal-bento {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.market-cockpit :is(.market-thermometer, .market-etf-flows) {
+  position: relative;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border, #dfe5da);
+  border-radius: 12px;
+  padding: 16px 18px;
+  box-shadow: var(--v4-card-edge), var(--shadow, 0 2px 10px rgba(20, 38, 28, 0.04));
+  transition: border-color 0.22s ease, box-shadow 0.24s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .market-cockpit :is(.market-thermometer, .market-etf-flows):hover {
+    border-color: color-mix(in srgb, var(--accent, #2d6b58) 36%, var(--border, #dfe5da));
+    background-image: radial-gradient(320px circle at var(--prism-mx, 50%) var(--prism-my, 0%), color-mix(in srgb, var(--accent, #2d6b58) 6.5%, transparent), transparent 74%);
+  }
+}
+
+.market-card-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+  margin-bottom: 12px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--border, #dfe5da);
+}
+
+.market-card-hd h3 {
+  margin: 0;
+  font-family: var(--serif, "Newsreader", "Songti SC", serif);
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+  color: var(--text, #26382e);
+}
+
+.market-card-meta {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text3, #76866d);
+}
+
+/* Thermometer Hero & Animated Dual-Segment Bar */
+.thermo-hero-band {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.thermo-hero-score {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+}
+
+.thermo-hero-score strong {
+  font-family: var(--mono);
+  font-size: 30px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--text, #26382e);
+}
+
+.thermo-hero-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.thermo-hero-meta small {
+  font-size: 11px;
+  color: var(--text3, #76866d);
+}
+
+.thermo-regime-pill {
+  font-style: normal;
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 28%, transparent);
+}
+
+.thermo-regime-pill[data-tone="hot"] {
+  background: var(--v4-rise-bg);
+  color: var(--v4-rise);
+  border-color: color-mix(in srgb, var(--v4-rise) 30%, transparent);
+}
+
+.thermo-regime-pill[data-tone="cold"] {
+  background: var(--v4-fall-bg);
+  color: var(--v4-fall);
+  border-color: color-mix(in srgb, var(--v4-fall) 30%, transparent);
+}
+
+.terminal-breadth-bar {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 9px;
+  width: 100%;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg2, #f0f3ed);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.06);
+  margin-bottom: 12px;
+}
+
+.terminal-breadth-bar__up,
+.terminal-breadth-bar__down {
+  height: 100%;
+  transform-origin: left center;
+  animation: prismBarGrow 0.56s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.terminal-breadth-bar__up {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--v4-rise) 82%, #ff7b72), var(--v4-rise));
+}
+
+.terminal-breadth-bar__down {
+  transform-origin: right center;
+  background: linear-gradient(90deg, var(--v4-fall), color-mix(in srgb, var(--v4-fall) 78%, var(--accent, #2d6b58)));
+}
+
+.market-cockpit .market-thermometer__pills {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.market-cockpit .market-thermometer__pills > div {
+  position: relative;
+  display: grid;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border, #dfe5da);
+  background: color-mix(in srgb, var(--bg2, #f0f3ed) 68%, var(--surface, #ffffff));
+  box-shadow: var(--v4-card-edge);
+  transition: transform 0.22s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)), border-color 0.18s ease, box-shadow 0.22s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .market-cockpit .market-thermometer__pills > div:hover {
+    transform: translateY(-1.5px);
+    border-color: color-mix(in srgb, var(--accent, #2d6b58) 38%, var(--border, #dfe5da));
+    background-image: radial-gradient(190px circle at var(--prism-mx, 50%) var(--prism-my, 0%), color-mix(in srgb, var(--accent, #2d6b58) 7%, transparent), transparent 72%);
+  }
+}
+
+.market-cockpit .market-thermometer__pills dt {
+  font-size: 11px;
+  color: var(--text2, #586d5b);
+}
+
+.market-cockpit .market-thermometer__pills dd {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text, #26382e);
+}
+
+.terminal-breadth-caption {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 12px;
+  font-size: 11px;
+  color: var(--text3, #76866d);
+}
+
+/* Smart-Money ETF Flow Matrix */
+.market-cockpit .market-etf-flows__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 218px), 1fr));
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.market-cockpit .market-etf-flows__quote {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  height: 100%;
+  text-align: left;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border, #dfe5da);
+  background: color-mix(in srgb, var(--bg2, #f0f3ed) 55%, var(--surface, #ffffff));
+  color: var(--text, #26382e);
+  box-shadow: var(--v4-card-edge);
+  cursor: pointer;
+  transition: transform 0.22s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)), border-color 0.2s ease, box-shadow 0.24s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)), background-color 0.18s ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .market-cockpit .market-etf-flows__quote:is(:hover, :focus-visible) {
+    transform: translateY(-2px);
+    border-color: color-mix(in srgb, var(--accent, #2d6b58) 52%, var(--border, #dfe5da));
+    box-shadow: var(--v4-card-edge), 0 10px 24px color-mix(in srgb, var(--accent, #2d6b58) 10%, rgba(20, 38, 28, 0.08));
+    background-image: radial-gradient(220px circle at var(--prism-mx, 50%) var(--prism-my, 0%), color-mix(in srgb, var(--accent, #2d6b58) 8.5%, transparent), transparent 72%);
+  }
+}
+
+.market-cockpit .market-etf-flows__quote:active {
+  transform: translateY(0) scale(0.99);
+}
+
+.etf-row-top,
+.etf-row-metrics {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.etf-row-top strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text, #26382e);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.etf-code-pill {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text3, #76866d);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border, #dfe5da);
+}
+
+.etf-primary-metric {
+  font-family: var(--mono);
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text, #26382e);
+}
+
+.etf-primary-metric.is-inflow {
+  color: var(--v4-rise);
+}
+
+.etf-primary-metric.is-outflow {
+  color: var(--v4-fall);
+}
+
+.etf-nav-meta {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text3, #76866d);
+}
+
+.etf-flow-meter {
+  display: block;
+  width: 100%;
+  height: 3.5px;
+  border-radius: 99px;
+  background: var(--border, #dfe5da);
+  overflow: hidden;
+}
+
+.etf-flow-meter i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent, #2d6b58);
+  transform-origin: left center;
+  animation: prismBarGrow 0.54s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.etf-flow-meter i.is-inflow {
+  background: var(--v4-rise);
+}
+
+.etf-flow-meter i.is-outflow {
+  background: var(--v4-fall);
+}
+
+.etf-row-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px 8px;
+  width: 100%;
+  margin-top: auto;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  color: var(--text3, #76866d);
+}
+
+.etf-lag-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--surface, #ffffff);
+  border: 1px solid var(--border, #dfe5da);
+  color: var(--text3, #76866d);
+}
+
+.etf-signal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 650;
+  background: var(--accent-bg, #edf4e9);
+  color: var(--accent, #2d6b58);
+  border: 1px solid color-mix(in srgb, var(--accent, #2d6b58) 28%, transparent);
+}
+
+/* ── 4. V4 Futures Overview: Botanical Breadth Tape & Frosted Venue Pills ── */
+body.futures-with-rail .futures-main {
+  width: min(100% - 36px, 1460px);
+  padding: 18px 0 98px;
+}
+
+.futures-heading .futures-search-box {
+  flex: 0 1 280px;
+}
+
+.futures-heading .futures-search-box input {
+  width: 100%;
+  min-width: 248px;
+}
+
+.futures-breadth-tape {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(180px, 1fr) auto;
+  align-items: center;
+  gap: 14px 20px;
+  padding: 13px 18px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border, var(--line, #dce3d5));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--accent, #256451) 6%, var(--surface, #fcfdf8)) 0%, var(--surface, #fcfdf8) 62%);
+  box-shadow: var(--v4-card-edge), 0 2px 10px rgba(20, 38, 28, 0.04);
+  transition: border-color 0.22s ease, box-shadow 0.24s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .futures-breadth-tape:hover {
+    border-color: color-mix(in srgb, var(--accent, #256451) 38%, var(--border, var(--line, #dce3d5)));
+    background-image:
+      radial-gradient(320px circle at var(--prism-mx, 50%) var(--prism-my, 0%), color-mix(in srgb, var(--accent, #256451) 6.5%, transparent), transparent 74%),
+      linear-gradient(115deg, color-mix(in srgb, var(--accent, #256451) 6%, var(--surface, #fcfdf8)) 0%, var(--surface, #fcfdf8) 62%);
+  }
+}
+
+.futures-breadth-tape.is-empty {
+  grid-template-columns: auto 1fr;
+}
+
+.futures-breadth-tape__title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.futures-breadth-tape__kicker {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--accent, #256451);
+}
+
+.futures-breadth-tape__title strong {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text, #23352b);
+}
+
+.futures-breadth-tape__track-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.futures-breadth-tape__counts {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--text2, var(--muted, #556558));
+}
+
+.futures-breadth-tape__counts strong {
+  margin-left: 4px;
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.futures-breadth-tape__counts span[data-tone="up"] strong { color: var(--v4-rise); }
+.futures-breadth-tape__counts span[data-tone="down"] strong { color: var(--v4-fall); }
+
+.futures-breadth-tape__bar {
+  display: flex;
+  gap: 2px;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--bg2, var(--soft, #eaf0e5));
+}
+
+.futures-breadth-tape__bar i {
+  transform-origin: left center;
+  animation: prismBarGrow 0.56s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1)) both;
+}
+
+.futures-breadth-tape__bar i[data-seg="up"] { background: var(--v4-rise); }
+.futures-breadth-tape__bar i[data-seg="flat"] { background: var(--text3, var(--muted, #556558)); opacity: 0.45; }
+.futures-breadth-tape__bar i[data-seg="down"] { background: var(--v4-fall); }
+
+.futures-breadth-tape__scope {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--text3, var(--muted, #556558));
+}
+
+.futures-breadth-tape__scope strong {
+  font-family: var(--mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text, #23352b);
+}
+
+.futures-filter-deck {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.futures-venue-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--border, var(--line, #dce3d5));
+  background: var(--bg2, var(--soft, #eaf0e5));
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.futures-venue-tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 0 !important;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text2, var(--muted, #556558));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.2s ease, transform 0.16s var(--prism-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+
+.futures-venue-tabs button span {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text, #23352b) 8%, transparent);
+}
+
+.futures-venue-tabs button:active {
+  transform: scale(0.968);
+}
+
+.futures-venue-tabs button[aria-pressed="true"] {
+  background: var(--accent, #256451) !important;
+  color: var(--v4-on-accent) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 3px 10px color-mix(in srgb, var(--accent, #256451) 26%, transparent);
+}
+
+.futures-venue-tabs button[aria-pressed="true"] span {
+  background: color-mix(in srgb, var(--v4-on-accent) 20%, transparent);
+}
+
+.futures-archetype-bar {
+  margin-bottom: 0;
+  gap: 6px;
+}
+
+@media (max-width: 900px) {
+  .market-cockpit {
+    padding: 12px 12px 98px;
+  }
+  .futures-breadth-tape {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 10px;
+  }
+  .futures-breadth-tape__track-wrap {
+    grid-row: 2;
+    grid-column: 1 / -1;
+  }
+  body.futures-with-rail .futures-main {
+    width: calc(100% - 20px);
+    padding: 14px 0 98px;
+  }
+  .futures-heading .futures-search-box {
+    flex: 1 1 100%;
+  }
+  .futures-heading .futures-search-box input {
+    min-width: 0;
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 640px) {
+  .market-cockpit .market-terminal-strip {
+    padding: 13px 14px !important;
+  }
+  .market-terminal-strip .market-calm-chips {
+    justify-content: flex-start;
+  }
+  .market-cockpit .market-thermometer__pills {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .market-cockpit .market-terminal-strip::after,
+  .terminal-live-dot,
+  .terminal-breadth-bar__up,
+  .terminal-breadth-bar__down,
+  .etf-flow-meter i,
+  .futures-breadth-tape__bar i {
+    animation: none !important;
+  }
+}

@@ -26,52 +26,7 @@
       ['交割结算', 'EC2611 的三次定价如何影响交割结算？'],
       ['停航影响', '停航公告能说明运力减少吗？'],
     ],
-    I: [
-      ['矿螺强弱', '铁矿石近期相对螺纹钢偏强还是偏弱？'],
-      ['期现基差', '铁矿石当前现货升贴水与盘面方向一致吗？'],
-      ['仓单趋势', '铁矿石仓单变化能印证交割压力吗？'],
-    ],
-    HC: [
-      ['卷螺差', '当前热卷相对螺纹钢的卷螺差处于什么位置？'],
-      ['期现基差', '热卷现货报价跟上期货盘面变化了吗？'],
-      ['仓单库存', '上期所热卷仓库仓单近期增减如何？'],
-    ],
-    CU: [
-      ['期现升贴水', '沪铜当前现货升贴水与上期所仓单如何配合？'],
-      ['历史分位', '沪铜收盘价在近5年处于什么历史分位？'],
-      ['期限结构', '沪铜近远月结算价差呈现升水还是贴水？'],
-    ],
-    LC: [
-      ['期现基差', '碳酸锂现货报价与期货主力基差收敛了吗？'],
-      ['趋势与波动', '碳酸锂当前价格处于上市以来什么分位？'],
-      ['持仓博弈', '碳酸锂持仓变化与日线趋势是否共振？'],
-    ],
-    AU: [
-      ['金银比价', '当前沪金银比处于近5年偏高还是偏低区间？'],
-      ['期现仓单', '沪金指定交割金库仓单与基差有何变化？'],
-      ['中长趋势', '沪金日线均线排列与历史分位如何？'],
-    ],
-    MA: [
-      ['MTO利润锚', '下游PP相对甲醇的MTO盘面价差目前能支撑甲醇吗？'],
-      ['基差与仓单', '甲醇现货基差与郑商所仓单最新变化如何？'],
-      ['趋势位置', '甲醇日线均线与近5年价格分位处于什么状态？'],
-    ],
-    SA: [
-      ['玻碱传导', '玻璃—纯碱盘面差反映下游玻璃厂承接力如何？'],
-      ['基差仓单', '纯碱现货基差与郑商所仓单有何变化？'],
-      ['历史分位', '纯碱当前价格在近5年处于什么分位？'],
-    ],
-    LH: [
-      ['养殖利润锚', '盘面猪料比指标当前处于近5年盈利还是亏损分位？'],
-      ['均价对照', '生猪现期走势与盘面方向一致吗？'],
-      ['趋势结构', '生猪连续日线均线与波动率处于什么状态？'],
-    ],
   };
-  const fallbackPresets = [
-    ['期现基差', symbol + ' 当前现货升贴水与盘面方向一致吗？'],
-    ['仓单库存', symbol + ' 最新仓单与交割库存有何变化？'],
-    ['历史分位', symbol + ' 收盘价在近5年历史区间处于什么位置？'],
-  ];
   const reviewLabels = {
     supported: '原判断得到支持',
     contradicted: '原判断未获支持',
@@ -151,7 +106,7 @@
     const list = make('ul', null, 'journal-evidence');
     for (const row of rows) {
       const item = make('li', row.label + ' · ' + row.value);
-      const src = make('small', shanghai(row.as_of) + ' ');
+      const src = make('small', (row.data_date ? '数据日 ' + row.data_date + ' · ' : '') + '可见于 ' + shanghai(row.as_of) + ' ');
       try {
         const url = new URL(row.source_url);
         if (!['https:', 'http:'].includes(url.protocol)) throw new Error();
@@ -193,7 +148,12 @@
         const row = make('div', null, 'journal-study-actions'), select = make('select'), rule = make('p', null, 'journal-study-meta');
         select.setAttribute('aria-label', '选择要跟踪的判断');
         for (const choice of answer.choices) { const opt = make('option', choice.label); opt.value = choice.id; select.append(opt); }
-        const showRule = () => { rule.textContent = answer.choices[select.selectedIndex].rule; };
+        const showRule = () => {
+          const choice = answer.choices[select.selectedIndex];
+          const base = choice.baseline || {};
+          const dates = base.period && base.target ? '基准日 ' + base.period + ' · 目标日 ' + base.target + '。' : '';
+          rule.textContent = dates + choice.rule;
+        };
         select.onchange = showRule; showRule();
         const save = button('保存判断', async () => {
           if (current !== answer) return;
@@ -215,6 +175,10 @@
   function renderRecord(item) {
     const card = make('article', null, 'journal-record'), result = make('div');
     card.append(make('h3', item.choice_label), make('p', item.question), make('p', shanghai(item.as_of) + ' · ' + item.rule, 'journal-study-meta'));
+    if (item.baseline?.target) {
+      const base = item.baseline;
+      card.append(make('p', '基准日 ' + base.period + ' · 目标日 ' + base.target + ' · ' + base.value + ' ' + base.unit, 'journal-study-meta'));
+    }
     const original = make('details'); original.append(make('summary', '当时的研究'), make('p', item.headline), make('p', item.explanation));
     if (item.evidence?.length) original.append(evidence(item.evidence)); card.append(original);
     if (item.auto_review) {
@@ -267,20 +231,29 @@
     }
   });
   by('form').onsubmit = e => { e.preventDefault(); if (!composing && !suppressSubmit) ask(); };
-  const presets = examples[symbol] || fallbackPresets;
+  const presets = examples[symbol] || JSON.parse(panel.dataset.presets || '[]');
   if (presets.length) input.placeholder = '例如：' + presets[0][1];
   for (const [label, question] of presets) {
     by('presets').append(button(label, () => { input.value = question; ask(); }));
   }
   by('saved').addEventListener('toggle', () => { if (by('saved').open) loadList(); });
   by('session').onchange = () => { reset(); if (by('saved').open) loadList(); };
-  window.PrismJournalTrackScenario = scenarioId => {
-    const picked = presets[scenarioId === 'falsify_bear' && presets[1] ? 1 : 0];
-    if (!picked) return;
-    by('session').value = 'current';
-    input.value = picked[1];
+  window.PrismJournalTrackScenario = (scenarioId, scenario) => {
+    if (!scenario || scenario.id !== scenarioId || busy) return;
+    if (by('session').value !== 'current') {
+      by('session').value = 'current';
+      by('session').onchange();
+    }
+    current = null;
+    input.value = '';
+    by('analysis').replaceChildren(
+      make('h3', scenario.title), make('p', scenario.if_condition),
+      make('p', '选择下方一项指标核对。复盘只检验你保存的单项规则。', 'journal-study-meta')
+    );
+    status('');
+    by('custom').open = true;
     panel.scrollIntoView?.({behavior: 'smooth', block: 'nearest'});
-    ask();
+    input.focus({preventScroll: true});
   };
   if (by('saved').open) loadList();
   window.addEventListener('pagehide', clearAccount);

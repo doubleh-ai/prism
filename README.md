@@ -181,7 +181,9 @@ docker run -d --name prism \
 
 量化选股的「央企高股息」预设按披露筛选国务院国资委控股且股息率至少 3.5% 的 A 股。随行 Agent 与只读 MCP 共用 `ashare_sasac_dividend_screen`，可核对实际控制人、主要股东、分红口径与连续分红年数。
 
-只读 MCP 每进程每分钟限 360 次工具调用，`platform_health_probe` 免扣配额。
+受限的 `GET /api/internal/mcp/symbols` 仅返回公开证券代码和名称。客户端可在本地按名称或拼音首字母查找，无需传输搜索词。目录读取与工具调用共享每进程每分钟 360 次的限额，`platform_health_probe` 免扣配额。
+
+期货研究可按市场和产业筛选。境内涨跌分布排除过期、当日换月和缺失数据。复盘使用目标日起首个可比观测，同时保留原判断的证据与日期。在只读接口上，`futures_snapshot` 可用 `history_limit` 请求不超过 320 根同源日线。
 `ashare_fundamentals` 提供近四季度市销率（`ps_ttm`）及营业总收入披露兜底，和 `equity_valuation_percentiles` 一样可用 `as_of` 查看历史时点可用数据。没有可用历史披露时，基本面可返回 `pit_filtered_unavailable`。
 
 日 K 线与已定稿的现货历史保存在 `STOCK_DATA_DIR` 对应数据目录的 SQLite 缓存，可跨进程重启复用。股票和 ETF 的只读 MCP 复权 K 线可附同日原始收盘价（`raw_close`）及复权因子（`adj_factor`），指数复权请求按原始点位读取。行情链会隔离异常报价，高频读取按交易阶段调整 SWR 缓存有效期。

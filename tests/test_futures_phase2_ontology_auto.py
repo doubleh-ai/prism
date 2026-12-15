@@ -68,7 +68,10 @@ def test_extended_institutional_opinion_extraction_covers_all_46_products():
 
 
 async def test_generic_research_journal_and_background_auto_reconciliation(client, auth_cookies, monkeypatch):
-    # Test CU (one of the 42 newly enabled ontology varieties) end-to-end + background auto-reconciliation!
+    # Fix the opening clock to the dated source and supply the intervening history.
+    from server import futures_journal
+
+    monkeypatch.setattr(futures_journal, "_now", lambda: datetime.fromisoformat("2026-11-20T18:00:00+08:00"))
     day1 = "2026-11-20"
     day2 = "2026-11-26"
     current_close = [74200.0]
@@ -81,6 +84,7 @@ async def test_generic_research_journal_and_background_auto_reconciliation(clien
             "data_as_of": current_day[0],
             "collected_at": current_day[0] + "T15:30:00+08:00",
             "latest": {"date": current_day[0], "close": current_close[0]},
+            "bars": [{"date": day1, "close": 74200.0}, {"date": current_day[0], "close": current_close[0]}],
             "source": {"name": "新浪财经", "url": "https://finance.sina.com.cn/futures/quotes/CU0.shtml"},
             "workspace_percentiles": {"close_pct_5y": 68.5, "span_label": "近5年"},
         }

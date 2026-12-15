@@ -15,7 +15,10 @@ from starlette.concurrency import run_in_threadpool
 
 from . import config
 from .agent import store
+from .agent.public_text import public_answer_text
 from .agent.runtime import Active, Outcome, _save_assistant_message
+from .database import get_db
+from .source_urls import redact_source_text
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +116,8 @@ def _seat_card_from_seat(seat: dict[str, Any]) -> dict[str, Any]:
         "animal_id": str(seat.get("animal_id") or ""),
         "stance": str(seat.get("stance") or "neutral"),
         "stance_cn": str(seat.get("stance_cn") or ""),
+        "source": str(seat.get("source") or ""),
+        "model_id": str(seat.get("model_id") or ""),
         "summary_cn": first_line[:220],
     }
 
@@ -137,6 +142,41 @@ def _build_team_meta(
             str(item.get("seat_id") or "") for item in seats if isinstance(item, dict) and item.get("seat_id")
         ]
     return meta
+
+
+def _advisory_context(user: str, run: dict) -> list[dict[str, str]]:
+    """Only forward the last two completed advisory exchanges in this owned dialogue."""
+    with get_db() as db:
+        rows = db.execute(
+            """SELECT q.content, json_extract(a.content,'$.text')
+               FROM native_agent_dialogues d
+               JOIN conversations c ON c.id=d.conv_id AND c.username=d.username
+               JOIN users u ON u.username=d.username
+               JOIN native_agent_runs r ON r.run_id=d.run_id AND r.username=d.username
+               JOIN messages q ON q.id=d.user_message_id AND q.conv_id=d.conv_id
+               JOIN messages a ON a.id=d.assistant_message_id AND a.conv_id=d.conv_id
+               WHERE d.username=? AND d.conv_id=? AND c.deleted_at IS NULL AND u.disabled_at IS NULL
+                 AND r.status='completed' AND q.role='user' AND a.role='assistant'
+                 AND a.id < (SELECT user_message_id FROM native_agent_dialogues
+                             WHERE run_id=? AND username=d.username AND conv_id=d.conv_id)
+                 AND CASE WHEN json_valid(a.content) THEN
+                     json_extract(a.content,'$.native_agent.engine')='team-advisory' ELSE 0 END
+               ORDER BY a.id DESC LIMIT 2""",
+            (user, run["conv_id"], run["run_id"]),
+        ).fetchall()
+    history = []
+    for question, reply in reversed(rows):
+        if not isinstance(reply, str) or "附图瞬时识别摘要" in question or "data:image/" in question:
+            continue
+        pair = [
+            redact_source_text(public_answer_text(item) or "").strip()[:180] for item in (question, reply)
+        ]
+        if all(pair):
+            history.extend(
+                {"sender_kind": role, "content_cn": content}
+                for role, content in zip(("user", "assistant"), pair, strict=True)
+            )
+    return history
 
 
 def start_federated_team_run(
@@ -181,6 +221,9 @@ def start_federated_team_run(
         engine_id = "team-owner" if tier == "studio_owner" else "team-advisory"
         payload = {
             "client_id": user,
+            "request_id": run_id,
+            "conv_id": run["conv_id"],
+            "history": await run_in_threadpool(_advisory_context, user, run) if tier == "studio_vip" else [],
             "access_tier": tier,
             "message": str(run["question"]),
             "mode": str(getattr(req, "team_mode", None) or "auto"),

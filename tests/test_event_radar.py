@@ -615,3 +615,42 @@ def test_near_duplicate_retitled_wires_merge_as_echo():
     assert event_radar._near_duplicate(a, b)
     assert not event_radar._near_duplicate(a, c)
     assert not event_radar._near_duplicate("央行降准", "央行加息")
+
+
+@pytest.mark.parametrize("stamp", ["", "???", "2026-02-30T17:00:00+08:00"])
+def test_radar_unverified_dates_cannot_become_fresh_alerts(stamp):
+    raw = f"<rss><item><title>example</title><pubDate>{stamp}</pubDate></item></rss>"
+    assert not event_radar._parse_rss_feed(raw.encode(), source_label="example", prefix="fed")
+    assert not event_radar._parse_eastmoney_rows(
+        {"data": {"fastNewsList": [{"title": "新闻", "code": "123", "showTime": stamp}]}}
+    )
+    now = datetime.fromisoformat("2026-12-15T09:10:00+08:00")
+    events = event_radar.ingest_raw_items(
+        [{"id": "sample", "title": "快讯", "published_at": stamp, "created_at": now.timestamp()}],
+        now=now,
+        tape=[],
+    )
+    assert events == []
+
+
+def test_radar_uses_original_source_time_even_when_poll_is_recent():
+    now = datetime.fromisoformat("2026-12-15T09:10:00+08:00")
+    row = {
+        "id": "sample",
+        "title": "美国联邦储备委员会披露决议",
+        "published_at": "2026-12-14T16:00:00Z",
+        "created_at": now.timestamp(),
+    }
+    minor_skew = {
+        **row,
+        "id": "skew",
+        "title": "欧洲央行同步更新指引",
+        "published_at": "2026-12-15T09:10:05+08:00",
+    }
+    future = {**row, "id": "future", "published_at": "2026-12-16T16:00:00Z"}
+    events = event_radar.ingest_raw_items([row, minor_skew, future], now=now, tape=[])
+    assert len(events) == 2
+    by_id = {ev["id"]: ev for ev in events}
+    assert by_id["sample"]["published_at"] == "2026-12-15T00:00:00+08:00"
+    assert by_id["sample"]["created_at"] == now.timestamp() - 33000
+    assert by_id["skew"]["created_at"] == now.timestamp()

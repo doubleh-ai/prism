@@ -91,6 +91,36 @@ def _date(value):
         return None
 
 
+FRESH_DAYS = 4
+
+
+def is_fresh(day, today, days=FRESH_DAYS):
+    observed = _date(day)
+    return observed is not None and 0 <= (today - observed).days <= days
+
+
+def research_inputs(card):
+    """Filter expired evidence for synthesis, keeping original observations visible on the card."""
+    inputs = dict(card)
+    today = _date(str(card.get("generated_at", ""))[:10])
+    for key in ("basis", "inventory", "spread", "market"):
+        item = card.get(key) or {}
+        if (
+            item.get("stale")
+            or item.get("status") in {"unavailable", "stale"}
+            or (today and not is_fresh(item.get("data_as_of"), today))
+        ):
+            inputs[key] = {}
+            if key == "market":
+                inputs["percentiles"] = {}
+    brief = dict(card.get("research_brief") or {})
+    fund = dict(brief.get("fundamentals") or {})
+    fund["rows"] = [r for r in (fund.get("rows") or []) if not r.get("stale")]
+    brief["fundamentals"] = fund
+    inputs["research_brief"] = brief
+    return inputs
+
+
 def _number(value):
     return type(value) in (int, float) and isfinite(value)
 

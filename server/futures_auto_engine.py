@@ -18,6 +18,7 @@ from .work_lifecycle import LifecycleError
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _LOG = logging.getLogger(__name__)
 _RUNNING_PREINTERPRET = 0
+_reconcile_cursor = ("", "", "")
 
 
 def active_preinterpret_count() -> int:
@@ -68,28 +69,39 @@ async def reconcile_pending_judgments(
     settled_count = 0
     failed = False
     with lease:
-        candidates: list[tuple[str, str, dict]] = []
+        # Only pending metadata participates in sorting. Skip future targets before applying
+        # the global cap, and rotate past unresolved rows rather than repeatedly picking one table.
+        global _reconcile_cursor
         with get_db() as db:
-            jm_rows = db.execute(
-                """SELECT id, username, session, as_of, snapshot_json, choice_id, saved_at
-                   FROM jm_research_journal
-                   WHERE saved_at IS NOT NULL AND review_json IS NULL
-                   ORDER BY saved_at ASC LIMIT ?""",
-                (limit,),
+            candidates = db.execute(
+                """WITH pending AS (
+                       SELECT id, 'JM' AS symbol, saved_at, session, snapshot_json, choice_id
+                         FROM jm_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
+                       UNION ALL
+                       SELECT id, symbol, saved_at, session, snapshot_json, choice_id
+                         FROM futures_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
+                     )
+                     SELECT id, symbol, saved_at FROM pending
+                      WHERE session != 'current' OR NOT EXISTS (
+                          SELECT 1 FROM json_each(CASE WHEN json_valid(snapshot_json)
+                              THEN snapshot_json ELSE '{}' END, '$.choices') c
+                           WHERE json_extract(c.value, '$.id') = choice_id AND json_extract(c.value, '$.baseline.target') > ?
+                      )
+                     ORDER BY (saved_at, id, symbol) <= (?, ?, ?), saved_at, id, symbol LIMIT ?""",
+                (current_time.date().isoformat(), *_reconcile_cursor, max(0, limit)),
             ).fetchall()
-            for r in jm_rows:
-                candidates.append(("jm_research_journal", "JM", dict(r)))
-            fut_rows = db.execute(
-                """SELECT id, username, symbol, session, as_of, snapshot_json, choice_id, saved_at
-                   FROM futures_research_journal
-                   WHERE saved_at IS NOT NULL AND review_json IS NULL
-                   ORDER BY saved_at ASC LIMIT ?""",
-                (limit,),
-            ).fetchall()
-            for r in fut_rows:
-                candidates.append(("futures_research_journal", r["symbol"], dict(r)))
-
-        for table, symbol, row in candidates[:limit]:
+        for item in candidates:
+            symbol = item["symbol"]
+            table, _ = futures_journal._journal(symbol)
+            _reconcile_cursor = (item["saved_at"], item["id"], symbol)
+            with get_db() as db:
+                row = db.execute(
+                    f"""SELECT id, session, as_of, snapshot_json, choice_id, saved_at FROM {table}
+                        WHERE id=? AND saved_at=? AND review_json IS NULL""",
+                    (item["id"], item["saved_at"]),
+                ).fetchone()
+            if row is None:
+                continue
             try:
                 snapshot = json.loads(row["snapshot_json"])
                 engine = futures_journal.RULES.get(symbol, {}).get(snapshot.get("rule_version", 1))
@@ -133,7 +145,7 @@ async def reconcile_pending_judgments(
                             settled_count += 1
             except Exception as exc:
                 failed = True
-                _LOG.warning("Auto-reconcile skipped %s/%s (%s)", symbol, row.get("id"), type(exc).__name__)
+                _LOG.warning("Auto-reconcile skipped %s/%s (%s)", symbol, item["id"], type(exc).__name__)
     return False if report_failures and failed else settled_count
 
 

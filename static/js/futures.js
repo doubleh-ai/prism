@@ -71,7 +71,7 @@ function renderMarketRadar(radar, quantProvider) {
   titleWrap.append(
     node('h2', '全市场异动与对账雷达'),
     node('span', radar.observed_products
-      ? '已核验 ' + radar.observed_products + ' / ' + (radar.total_products || 80) + ' 个活跃品种连续序列'
+      ? '已核验 ' + radar.observed_products + (radar.total_products ? ' / ' + radar.total_products : '') + ' 个活跃品种连续序列'
       : '正在按序建立历史分位与跨品种利润缓存', 'futures-meta')
   );
   head.append(titleWrap);
@@ -137,33 +137,114 @@ function renderMarketRadar(radar, quantProvider) {
   return wrap;
 }
 
+// Compare only observations from one trading day. Stale, unpriced and rollover rows
+// never enter the count as flat observations.
+function futuresBreadth(products) {
+  const samples = (Array.isArray(products) ? products : []).map(item => item.quote_preview).filter(q =>
+    q && !q.stale && /^\d{4}-\d{2}-\d{2}$/.test(q.data_as_of || '') && Number.isFinite(q.change_pct));
+  const day = samples.reduce((d, q) => q.data_as_of > d ? q.data_as_of : d, '');
+  const rows = samples.filter(q => q.data_as_of === day && !(q.roll_on_observation_day ?? q.roll_event_detected));
+  return {
+    day,
+    total: rows.length,
+    up: rows.filter(q => q.change_pct > 0).length,
+    down: rows.filter(q => q.change_pct < 0).length,
+  };
+}
+
+function renderMarketBalance(products) {
+  const {day, total, up, down} = futuresBreadth(products);
+  const flat = Math.max(0, total - up - down);
+  const tape = node('section', null, 'futures-breadth-tape');
+  tape.setAttribute('aria-label', '境内涨跌分布');
+  const titleWrap = node('div', null, 'futures-breadth-tape__title');
+  titleWrap.append(
+    node('span', '境内同日涨跌分布', 'futures-breadth-tape__kicker'),
+    node('strong', day || '暂无可比日线')
+  );
+  tape.append(titleWrap);
+  if (!total) {
+    tape.classList.add('is-empty');
+    return tape;
+  }
+  const trackWrap = node('div', null, 'futures-breadth-tape__track-wrap');
+  const counts = node('div', null, 'futures-breadth-tape__counts');
+  const bar = node('div', null, 'futures-breadth-tape__bar');
+  bar.setAttribute('aria-hidden', 'true');
+  for (const [seg, label, n] of [['up', '上涨', up], ['flat', '平盘', flat], ['down', '下跌', down]]) {
+    const item = node('span', label);
+    item.setAttribute('data-tone', seg);
+    item.append(node('strong', String(n)));
+    counts.append(item);
+    const fill = node('i');
+    fill.setAttribute('data-seg', seg);
+    fill.style.flexGrow = String(n);
+    bar.append(fill);
+  }
+  trackWrap.append(counts, bar);
+  const scope = node('div', null, 'futures-breadth-tape__scope');
+  scope.title = '仅统计最新观察日有涨跌幅、未过期且当日无换月事件的境内活跃品种';
+  scope.append(node('span', '可比品种'), node('strong', total + ' / ' + products.length));
+  tape.append(trackWrap, scope);
+  return tape;
+}
+
+let selectedVenue = 'all';
+let selectedIndustry = 'all';
+
 function renderUniverse(data) {
   const overview = node('div', null, 'futures-overview');
-  let activeArchetype = 'all';
+  const globals = Array.isArray(data.global_benchmarks) ? data.global_benchmarks : [];
+  overview.append(renderMarketBalance(data.products));
 
-  const radarEl = renderMarketRadar(data.radar, data.quant_provider);
-  if (radarEl) overview.append(radarEl);
+  const filterDeck = node('div', null, 'futures-filter-deck');
+  const venueBar = node('div', null, 'futures-venue-tabs');
+  venueBar.setAttribute('role', 'group');
+  venueBar.setAttribute('aria-label', '市场范围');
+  const venueBtns = [];
+  for (const [key, label, count] of [
+    ['all', '全部市场', data.products.length + globals.length],
+    ['domestic', '境内', data.products.length],
+    ['global', '外盘', globals.length],
+  ]) {
+    const btn = node('button', label);
+    btn.type = 'button';
+    btn.append(node('span', String(count)));
+    btn.setAttribute('aria-pressed', key === selectedVenue ? 'true' : 'false');
+    btn.addEventListener('click', () => {
+      selectedVenue = key;
+      for (const b of venueBtns) b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
+      draw();
+    });
+    venueBtns.push(btn);
+    venueBar.append(btn);
+  }
+  filterDeck.append(venueBar);
 
   if (Array.isArray(data.archetypes) && data.archetypes.length) {
     const filterBar = node('div', null, 'futures-archetype-bar');
     filterBar.setAttribute('role', 'toolbar');
     filterBar.setAttribute('aria-label', '按定价原型筛选品种');
-    const allItems = [{key: 'all', label: '全部品种 (' + data.products.length + ')'}, ...data.archetypes];
+    const allItems = [{key: 'all', label: '全部分类 (' + (data.products.length + globals.length) + ')'}, ...data.archetypes];
     const buttons = [];
     for (const item of allItems) {
       const btn = node('button', item.label, 'futures-archetype-chip');
       btn.type = 'button';
-      btn.setAttribute('aria-pressed', item.key === 'all' ? 'true' : 'false');
+      btn.setAttribute('aria-pressed', item.key === selectedIndustry ? 'true' : 'false');
       btn.addEventListener('click', () => {
-        activeArchetype = item.key;
+        selectedIndustry = item.key;
         for (const b of buttons) b.setAttribute('aria-pressed', b === btn ? 'true' : 'false');
         draw();
       });
       buttons.push(btn);
       filterBar.append(btn);
     }
-    overview.append(filterBar);
+    filterDeck.append(filterBar);
   }
+  overview.append(filterDeck);
+
+  const radarEl = renderMarketRadar(data.radar, data.quant_provider);
+  if (radarEl) overview.append(radarEl);
 
   const stateKey = node('div', null, 'futures-state-key');
   stateKey.append(
@@ -178,7 +259,8 @@ function renderUniverse(data) {
   function draw() {
     const term = $('futures-search').value.trim().toUpperCase();
     const products = data.products.filter(product => {
-      if (activeArchetype !== 'all' && product.archetype !== activeArchetype) return false;
+      if (selectedVenue === 'global') return false;
+      if (selectedIndustry !== 'all' && product.archetype !== selectedIndustry) return false;
       return [product.name, product.symbol, product.exchange, product.exchange_name, product.archetype_label || '']
         .join(' ').toUpperCase().includes(term);
     });
@@ -189,9 +271,11 @@ function renderUniverse(data) {
       exchanges.get(key).push(product);
     }
     const sections = [];
+    let globalSection = null;
     const rawGlobals = Array.isArray(data.global_benchmarks) ? data.global_benchmarks : [];
     const filteredGlobals = rawGlobals.filter(gb => {
-      if (activeArchetype !== 'all' && gb.archetype !== activeArchetype) return false;
+      if (selectedVenue === 'domestic') return false;
+      if (selectedIndustry !== 'all' && gb.archetype !== selectedIndustry) return false;
       return [gb.name, gb.code, gb.symbol, gb.exchange, gb.exchange_name, gb.archetype_label || '', (gb.domestic_symbols || []).join(' ')]
         .join(' ').toUpperCase().includes(term);
     });
@@ -199,7 +283,7 @@ function renderUniverse(data) {
       const gSection = node('section', null, 'futures-group futures-global-group');
       const gHeading = node('div', null, 'futures-group-heading');
       gHeading.append(
-        node('h2', '全球外盘基准合约（NYMEX · ICE · COMEX · LME · CBOT · 24h）'),
+        node('h2', '全球外盘基准合约（NYMEX · ICE · COMEX · LME · CBOT）'),
         node('span', String(filteredGlobals.length), 'futures-group-count')
       );
       const gGrid = node('div', null, 'futures-grid');
@@ -239,7 +323,7 @@ function renderUniverse(data) {
             link.append(mini);
           }
           const foot = node('div', null, 'futures-tile-foot');
-          const parityStr = qp.rmb_equiv != null ? ('折约 ' + qp.rmb_equiv + ' ' + qp.rmb_unit) : (qp.data_as_of || '24h实时');
+          const parityStr = qp.rmb_equiv != null ? ('折约 ' + qp.rmb_equiv + ' ' + qp.rmb_unit) : (qp.data_as_of || '时点待核');
           foot.append(node('span', parityStr, 'futures-tile-metrics'));
           if (Array.isArray(gb.domestic_symbols) && gb.domestic_symbols.length) {
             const domBadge = node('span', '联动 ' + gb.domestic_symbols.slice(0, 2).join('/'), 'futures-tile-tag');
@@ -249,7 +333,7 @@ function renderUniverse(data) {
           link.append(foot);
         } else {
           const foot = node('div', null, 'futures-tile-foot');
-          foot.append(node('span', '24h 外盘盘口同步中…', 'futures-tile-metrics'));
+          foot.append(node('span', '外盘报价待核', 'futures-tile-metrics'));
           if (Array.isArray(gb.domestic_symbols) && gb.domestic_symbols.length) {
             const domBadge = node('span', '联动 ' + gb.domestic_symbols.slice(0, 2).join('/'), 'futures-tile-tag');
             domBadge.setAttribute('data-tone', 'neutral');
@@ -260,7 +344,7 @@ function renderUniverse(data) {
         gGrid.append(link);
       }
       gSection.append(gHeading, gGrid);
-      sections.push(gSection);
+      globalSection = gSection;
     }
     for (const [exchange, items] of exchanges) {
       const section = node('section', null, 'futures-group');
@@ -336,6 +420,7 @@ function renderUniverse(data) {
       section.append(heading, grid);
       sections.push(section);
     }
+    if (globalSection) sections.push(globalSection);
     groups.replaceChildren(...sections);
     stateKey.hidden = products.length === 0 && filteredGlobals.length === 0;
     status.textContent = (products.length || filteredGlobals.length) ? (data.refreshing ? '正在分批核验数据…' : '') : '没有符合条件的品种。';
@@ -743,7 +828,7 @@ function renderScenariosCard(causalView) {
       trackBtn.type = 'button';
       trackBtn.addEventListener('click', () => {
         if (typeof window !== 'undefined' && window.PrismJournalTrackScenario) {
-          window.PrismJournalTrackScenario(sc.id);
+          window.PrismJournalTrackScenario(sc.id, sc);
         }
       });
       box.append(trackBtn);
@@ -1401,9 +1486,9 @@ const OVERVIEW_TOUR_STEPS = [
     note: null,
   },
   {
-    sel: '.futures-global-group, .futures-archetype-bar',
+    sel: '.futures-filter-deck, .futures-archetype-bar',
     title: '全球外盘基准与产业定价筛选',
-    text: '24 小时实时同步 NYMEX 原油、ICE 布伦特、COMEX 金银、LME 有色与 CBOT 农产品 16 个外盘基准及人民币折算价；也可按六大产业原型一键筛选国内 80 个活跃品种。',
+    text: '支持全部市场、境内、外盘与六大产业原型双轴筛选；顶部境内涨跌分布条仅统计最新交易日有涨跌幅、未过期且当日无换月的可比品种。',
     note: null,
   },
   {

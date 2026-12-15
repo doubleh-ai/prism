@@ -95,7 +95,7 @@ var _idb = (function() {
 })();
 
 var App = {
-  _clientAssetVersion: '246',
+  _clientAssetVersion: '253',
   user: '', skill: 'prism-research', convId: '', msgs: [], acIdx: -1, acItems: [], skills: [],
   model: '',
   features: {},
@@ -164,9 +164,10 @@ var App = {
     if (this._initCopilot) this._initCopilot();
     var params = new URLSearchParams(location.search);
     if ('serviceWorker' in navigator) {
-      var worker = window.PrismPWA ? window.PrismPWA.register() :
-        navigator.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
-      worker.then(function(reg) { return reg.update(); }).catch(function(){});
+      Promise.resolve().then(function() {
+        return window.PrismPWA ? window.PrismPWA.register() :
+          navigator.serviceWorker.register('/static/sw.js', { scope: '/', updateViaCache: 'none' });
+      }).then(function(reg) { return reg.update(); }).catch(function(){});
     }
     var savedPillar = '';
     try { savedPillar = localStorage.getItem('prism-last-pillar:' + this.user) || ''; } catch(e) {}
