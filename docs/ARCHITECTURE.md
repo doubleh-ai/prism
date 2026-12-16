@@ -133,7 +133,7 @@ SQLite 路径由 `server/config.py` 的 `STOCK_DATA_DIR` 和 `server/database.py
 | `server/agent/provider.py` | 分帧、工具参数、停止原因、用量完整性、提供方地址和超时 |
 | `server/agent/prompts.py` | 方法和研究规则；不能只靠提示词授予权限 |
 | `server/agent/tools.py` / `server/capabilities.py` | 封闭工具参数、真实账号与任务、审计、结果过滤和幂等 |
-| `server/mcp_provider.py` / `server/market/swr_cache.py` | 独立只读 MCP 鉴权、23 项工具 schema、SWR 缓存单飞刷新、定时预热与排空收尾 |
+| `server/mcp_provider.py` / `server/market/swr_cache.py` | 独立只读 MCP 鉴权、24 项工具 schema、SWR 缓存单飞刷新、定时预热与排空收尾 |
 | `server/market/state_ownership.py` / `server/indicators/scanner.py` | `ashare_sasac_dividend_screen` 与量化选股共享控股披露核验和现金股息率计算。有效控股分类缓存 30 天，上游暂缺时保留带过期标记的披露记录 |
 | `server/market/cache.py` / `server/database.py` | SQLite 持久化与进程内一致性 L1 缓存、失效边界及观测日期保留 |
 | `server/agent/sources.py` / `knowledge.py` / `public_text.py` | 外部资料与历史记录的安全、时效、公开文本投影 |

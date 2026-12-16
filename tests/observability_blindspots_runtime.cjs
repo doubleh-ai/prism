@@ -237,7 +237,7 @@ function prismWatchdog() {
   assert.equal(event.version, 'v0.30.2');
   assert.equal(event.context.server_revision, 'synthetic-revision');
   assert.equal(event.context.repair_scope, 'market');
-  assert.equal(event.context.client_asset_version, '253');
+  assert.equal(event.context.client_asset_version, '258');
 }
 
 async function fetchMonitor() {

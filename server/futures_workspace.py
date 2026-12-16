@@ -161,14 +161,21 @@ def _l1_number(value):
 def _market(raw, symbol, today):
     latest = raw.get("latest") or {}
     # Snapshot data_as_of can describe a different source when the bars are absent.
-    day = futures._evidence_day(latest.get("date") or raw.get("data_as_of"))
+    day = futures._evidence_day(latest.get("date"))
     source = futures_panel._source(raw.get("source"))
     price_fields = ("open", "high", "low", "close")
     fields = (*price_fields, "volume", "open_interest")
     values = {key: _l1_number(latest.get(key)) for key in fields}
     if raw.get("series_status") != "collected":
         return _unavailable("market_unavailable", "本次未取得连续日线。")
-    if not day or date.fromisoformat(day) > today or not source or values["close"] is None:
+    if (
+        not day
+        or date.fromisoformat(day) > today
+        or not source
+        or values["close"] is None
+        or raw.get("symbol", symbol) != symbol
+        or raw.get("series_symbol", symbol + "0") != symbol + "0"
+    ):
         return _unavailable("invalid_market_observation", "收盘价、数据日期或来源无法核对。")
     return _observed(
         day,
@@ -913,13 +920,14 @@ async def _read_card(symbol):
     own_bars = histories.get(symbol) or snapshot.get("bars") or []
     if own_bars and not histories.get(symbol):
         histories[symbol] = own_bars
-    dom_close = ((value.get("market") or {}).get("values") or {}).get("close")
     g_linkage = (
         {"status": "unavailable", "items": [], "cross_spreads": [], "usdcnh": None}
         if isinstance(global_raw, BaseException)
         else global_raw
     )
-    value["global_linkage"] = futures_global.enrich_linkage_with_domestic_close(g_linkage, symbol, dom_close)
+    value["global_linkage"] = futures_global.enrich_linkage_with_domestic_close(
+        g_linkage, symbol, value["market"]
+    )
     value["percentiles"] = snapshot.get("workspace_percentiles") or futures_signals.percentiles(own_bars)
     value["roll_guard"] = futures_signals.roll_diagnostics(own_bars, snapshot.get("exchange_daily"))
     value["margins"] = futures_margins.margins_for_symbol(
@@ -962,24 +970,42 @@ def _schedule_card_revalidate(symbol: str) -> None:
     )
 
 
+async def _serve_cached_card(symbol, cached):
+    cached_at, value = cached
+    result = {**value, "dimensions": _dimensions(symbol, _now(), value)}
+    previous = value.get("global_linkage")
+    if symbol in futures_global.DOMESTIC_TO_GLOBAL and previous:
+        # A cold miss is also cached. A second page read must not immediately repeat a failed fetch.
+        if not previous.get("items") and time.monotonic() - cached_at < futures_global.QUOTE_TTL_SECONDS:
+            link = previous
+        else:
+            # Keep the daily card warm. Only the intraday feed needs its shorter refresh cycle.
+            try:
+                link = await _bounded_source(futures_global.read_global_linkage(symbol))
+            except (httpx.HTTPError, TimeoutError):
+                link = futures_global.cached_linkage(symbol)
+        result["global_linkage"] = futures_global.enrich_linkage_with_domestic_close(
+            link, symbol, value["market"]
+        )
+    return result
+
+
 async def card(symbol: str, *, force_refresh: bool = False):
     if not force_refresh:
         existing = _cards.get(symbol)
         if existing is not None:
             age = time.monotonic() - existing[0]
-            if age < CACHE_SECONDS:
-                return {**existing[1], "dimensions": _dimensions(symbol, _now(), existing[1])}
             if age < STALE_WHILE_REVALIDATE_SECONDS:
-                _schedule_card_revalidate(symbol)
-                return {**existing[1], "dimensions": _dimensions(symbol, _now(), existing[1])}
+                if age >= CACHE_SECONDS:
+                    _schedule_card_revalidate(symbol)
+                return await _serve_cached_card(symbol, existing)
     async with _locks[symbol]:
         existing = _cards.get(symbol)
-        if not force_refresh and existing is not None and time.monotonic() - existing[0] < CACHE_SECONDS:
-            value = existing[1]
-        else:
+        if force_refresh or existing is None or time.monotonic() - existing[0] >= CACHE_SECONDS:
             value = await _read_card(symbol)
             _cards[symbol] = (time.monotonic(), value)
-    return {**value, "dimensions": _dimensions(symbol, _now(), value)}
+            return {**value, "dimensions": _dimensions(symbol, _now(), value)}
+    return await _serve_cached_card(symbol, existing)
 
 
 router = APIRouter(prefix="/api/futures", tags=["futures"])
@@ -1001,7 +1027,11 @@ async def read_global_quotes(request: Request):
     except Exception:
         usdcnh = None
     return JSONResponse(
-        {"benchmarks": futures_global.cached_universe_benchmarks(), "usdcnh": usdcnh},
+        {
+            "benchmarks": futures_global.cached_universe_benchmarks(),
+            "usdcnh": usdcnh,
+            "fx": futures_global.fx_observation(_now()),
+        },
         headers={"Cache-Control": "no-store"},
     )
 

@@ -1,5 +1,6 @@
 """Cross-check the evidence actually displayed, saved and reconciled by the futures workspace."""
 
+import asyncio
 import json
 from datetime import date, datetime, timedelta
 from html import unescape
@@ -31,6 +32,11 @@ def at(day, hour=18):
 def series(symbol, values):
     bars = [{"date": at(day).date().isoformat(), "close": value} for day, value in values]
     return {
+        "symbol": symbol,
+        "series_type": "continuous",
+        "series_symbol": symbol + "0",
+        "collected_at": at(values[-1][0], 16).isoformat(),
+        "data_as_of": bars[-1]["date"],
         "series_status": "collected",
         "bars": bars,
         "latest": bars[-1],
@@ -121,8 +127,9 @@ async def test_late_replay_uses_first_eligible_day_without_lookahead(monkeypatch
     values = [(9, 100)]
 
     async def prices(symbol, *, workspace):
-        return series(symbol, values)
+        return series(symbol, values[:2] if len(values) > 2 and cutoff_day == 14 else values)
 
+    cutoff_day = 14
     monkeypatch.setattr(futures, "snapshot", prices)
     engine = generic.for_symbol("AU")
     choice = (await engine.analyze("收盘", at(9)))["choices"][0]
@@ -131,6 +138,7 @@ async def test_late_replay_uses_first_eligible_day_without_lookahead(monkeypatch
     values.extend([(14, 101), (15, 99)])
     assert (await engine.review(choice, at(14, 10)))["status"] == "pending"
     for day in (14, 15):
+        cutoff_day = day
         result = await engine.review(choice, at(day))
         assert result["status"] == "supported" and result["evidence"][0]["data_date"] == "2026-12-14"
     values[:] = [(15, 99)]
@@ -141,6 +149,132 @@ async def test_late_replay_uses_first_eligible_day_without_lookahead(monkeypatch
     for key, value in (("target", "2026-12-15"), ("unit", "元/吨"), ("symbol", "AG")):
         wrong = {**choice, "baseline": {**choice["baseline"], key: value}}
         assert (await engine.review(wrong, at(15)))["status"] == "unverifiable"
+
+
+@pytest.mark.parametrize("version", [generic.RULE_VERSION, generic.LEGACY_VERSION])
+async def test_missing_close_requires_exact_backfill_and_consistent_source(monkeypatch, version):
+    snap = series("AU", [(9, 100)])
+
+    async def prices(symbol, *, workspace):
+        if snap is None:
+            raise TimeoutError
+        return snap
+
+    monkeypatch.setattr(futures, "snapshot", prices)
+    engine = generic.for_symbol("AU")
+    choice = (await engine.analyze("收盘", at(9)))["choices"][0]
+    choice["baseline"]["version"] = version
+    for values in (
+        [(9, 100), (16, 102)],
+        [(9, 100), (14, 99), (14, 101)],
+        [(9, 100), (14, 101), (14, 99)],
+        *([(9, 100), (14, bad), (16, 102)] for bad in (0, -1, None, True, float("nan"), float("inf"))),
+    ):
+        snap = series("AU", values)
+        result = await engine.review(choice, at(16))
+        assert result["status"] == "pending" and result["evidence"] == []
+        assert "2026-12-14" in result["explanation"]
+    snap = series("AU", [(16, 102)])
+    assert "覆盖" in (await engine.review(choice, at(16)))["explanation"]
+    complete = series("AU", [(9, 100), (14, 99), (14, 99), (16, 102)])
+    snap = None
+    assert "尚未采集" in (await engine.review(choice, at(16)))["explanation"]
+    for change in (
+        {"series_status": "unavailable"},
+        {"source": {}},
+        {"source": {"url": "unknown"}},
+        {"source": {"url": "https://example.com/AU", "status": "unavailable"}},
+        {"bars": 1},
+        {"symbol": "AG"},
+        {"series_symbol": "AU2701"},
+        {"latest": {"date": "2026-12-14", "close": 101}},
+    ):
+        snap = {**complete, **change}
+        assert (await engine.review(choice, at(16)))["status"] == "pending"
+    snap = complete
+    result = await engine.review(choice, at(16))
+    assert result["status"] == "contradicted"
+    assert result["evidence"][0]["data_date"] == "2026-12-14"
+
+
+@pytest.mark.parametrize("opening", [7, 8])
+async def test_weekend_waits_for_monday_close_in_shanghai(monkeypatch, opening):
+    values = [(opening, 100)]
+
+    async def prices(symbol, *, workspace):
+        return series(symbol, values)
+
+    monkeypatch.setattr(futures, "snapshot", prices)
+    engine = generic.for_symbol("AU")
+    choice = (await engine.analyze("收盘", at(opening)))["choices"][0]
+    values.append((14, 101))
+    for cutoff in (at(13), datetime.fromisoformat("2026-12-14T07:59:59+00:00")):
+        result = await engine.review(choice, cutoff)
+        assert result["status"] == "pending" and "2026-12-14" in result["explanation"]
+    result = await engine.review(choice, datetime.fromisoformat("2026-12-14T08:00:00+00:00"))
+    assert result["status"] == "supported" and result["evidence"][0]["data_date"] == "2026-12-14"
+
+
+@pytest.mark.parametrize("auto_first", [False, True])
+async def test_gap_then_concurrent_review_seals_only_once(client, auth_cookies, monkeypatch, auto_first):
+    now = at(9)
+    values = [(9, 100)]
+    entered, resume = asyncio.Event(), asyncio.Event()
+    pause_next = False
+
+    async def prices(symbol, *, workspace):
+        nonlocal pause_next
+        if pause_next:
+            pause_next = False
+            entered.set()
+            await resume.wait()
+        return series(symbol, values)
+
+    monkeypatch.setattr(futures, "snapshot", prices)
+    monkeypatch.setattr(futures_journal, "_now", lambda: now)
+    base = "/api/futures/CU/"
+    question = {"session": "current", "question": "沪铜收盘趋势"}
+    doc = (await client.post(base + "research", json=question, cookies=auth_cookies)).json()
+    payload = {"analysis_id": doc["analysis_id"], "choice_id": "close_up"}
+    jid = (await client.post(base + "judgments", json=payload, cookies=auth_cookies)).json()["id"]
+
+    async def manual():
+        return (await client.get(f"{base}judgments/{jid}/review", cookies=auth_cookies)).json()
+
+    async def automatic():
+        return await futures_auto_engine.reconcile_pending_judgments(Manager(), now=now)
+
+    def stored():
+        with database.get_db() as db:
+            row = db.execute("SELECT review_json FROM futures_research_journal WHERE id=?", (jid,)).fetchone()
+            logs = db.execute(
+                "SELECT status FROM futures_auto_reconcile_log WHERE judgment_id=?", (jid,)
+            ).fetchall()
+        return json.loads(row[0]) if row[0] else None, [r[0] for r in logs]
+
+    now = at(15)
+    values.append((15, 102))
+    assert (await manual())["status"] == "pending"
+    assert await automatic() == 0
+    assert stored() == (None, [])
+
+    values.insert(1, (14, 99))
+    pause_next = True
+    # Hold one reader in the source until the other has committed.
+    slow = asyncio.create_task(manual() if auto_first else automatic())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        winner = await automatic() if auto_first else await manual()
+    finally:
+        resume.set()
+    loser = await slow
+    result, logs = stored()
+    assert result["status"] == "contradicted" and result["evidence"][0]["data_date"] == "2026-12-14"
+    assert logs == (["contradicted"] if auto_first else [])
+    assert (winner, loser) == ((1, result) if auto_first else (result, 0))
+    values[1] = (14, 110)
+    assert await automatic() == 0 and await manual() == result
+    assert stored() == (result, logs)
 
 
 async def test_warehouse_requires_same_unit_and_earliest_report(monkeypatch):

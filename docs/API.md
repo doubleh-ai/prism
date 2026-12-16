@@ -125,13 +125,13 @@ conversation-scoped capability service.
 
 ### Market research tools
 
-The catalog has 23 tools. `tools/list` provides the full input schemas and
+The catalog has 24 tools. `tools/list` provides the full input schemas and
 advertises every tool as read-only and non-destructive.
 
 | Tool | Arguments | Result |
 |---|---|---|
 | `etf_opportunity_pool` | No arguments. | Curated ETF pool quotes, T+0 and stamp-tax flags, IOPV and premium/discount metrics when disclosed, linked futures five-year percentile and basis previews, and `share_flow` net creation/redemption previews. |
-| `ashare_observations` | `symbols` (1–30 six-digit A-share or ETF codes). | Latest price, change percentage, turnover, intraday volume pace, MA20 bias, five-session volume ratio, 20-session high drawdown, observation date, and source metadata. |
+| `ashare_observations` | `symbols` (1–30 six-digit A-share or ETF codes). | Latest price, `previous_close`, change percentage, turnover, intraday volume pace, MA20 bias, five-session volume ratio, 20-session high drawdown, observation date, and source metadata. |
 | `ashare_quotes` | `symbols` (1–50 stock, ETF or index codes, optionally prefixed with `sh`, `sz`, or `bj`). | Public real-time/close quotes with observation timestamps, units, and unavailable symbols when upstream omits a code. |
 | `ashare_kline` | `symbol`, optional `period` (`daily`, `weekly`, `monthly`, default `daily`), `limit` (5–500, default 60), and `adjustment` (`none`, `qfq`, `hfq`, default `none`). | Time-ordered OHLCV bars, `adjustment`, `effective_adjustment`, `cache_hit`, units, Shanghai observation date, and provider provenance with freshness. An index returns `effective_adjustment: "none"` for every adjustment request. Missing bars yield `status: "unavailable"`. |
 | `ashare_kline_batch` | `symbols` (1–30 stock, ETF or index codes), optional `period` and `adjustment` as in `ashare_kline`, and `limit` (5–500, default 250 per symbol). | Single-series results in input order, `symbol_count`, `cache_hit_count`, and `unavailable_symbols`. Fetch concurrency is limited to eight symbols. |
@@ -140,7 +140,8 @@ advertises every tool as read-only and non-destructive.
 | `margin_and_capital_flows` | Optional `symbols` (1–30 six-digit stock or ETF codes) and `days` (5–60, default 20 disclosure observations). | `market_margin` gives Shanghai and Shenzhen financing balance and its 5- and 20-session changes. Optional per-security rows give financing balance, 5- and 20-session net financing buys, same-day `margin_buy_turnover_pct`, provider-reported main net inflow when available, and a crowding tag. |
 | `futures_term_structure` | Optional `symbols` (1–80 domestic futures varieties). Omission selects 16 core varieties. | Near, dominant and deferred contract prices, spread percentage, linear annualized long roll yield, and warehouse receipt coverage. Restricted or uncovered exchange reports can fall back to same-session Sina settlement or closing quotes. Convertible receipts must match the official settlement date. Sina curves can use receipts up to three calendar days older, with both dates reported. |
 | `radar_recent_events` | `limit` (1–50, default 25) and optional `min_tier`. `T0` selects T0 events. `T1` selects T0 and T1. `T2` or omission includes all tiers. | Recent events with public source URLs, deterministic `macro_theme`, normalized `direction` (`tailwind`/`headwind`/`neutral`), `related_assets` (empty when no clear macro theme matches), and available tier, score, theme, echo count, window tag, and tape verdict. Recent events also include `policy_authority_tier` and `has_hard_numbers` as described below. |
-| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes, and optional `as_of` (`YYYY-MM-DD`). | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
+| `ashare_fundamentals` | `symbols`, a list of 1–20 six-digit A-share codes, and optional `as_of` (`YYYY-MM-DD`). | Batched valuation, financial metrics, currency, source, timestamp and freshness in `items`. Tencent valuations are supplemented with Sina disclosed indicators and Eastmoney quarterly disclosures when available, preserving `notice_date`, `revision_date` and `quarterly_source_url` for as-of visibility checks. `unavailable_fields` lists missing metrics. Observed zeros remain numeric. Duplicate codes are coalesced and failures appear in `unavailable_symbols`. |
+| `ashare_industry_constituents` | `industry_code` (one of 11 Shenwan coal/steel level-1 and level-3 codes). | Current dated constituent list (`items[{symbol, name, included_on}]`), `count`, `data_as_of`, `source_ref`, `status`, `stale`, `cache_hit`, and `reason_code` under schema `ashare.industry.v1`. Industry membership does not measure revenue exposure or reconstruct historical index membership. |
 | `ashare_calendar` | `symbols`, a list of 1–30 six-digit codes, and optional `start_date`, `end_date`, and `as_of`. | Public earnings appointments and revisions, restricted-share expirations, and ex-dividend events. Each row identifies its source, dates and status. Point-in-time filtering, checked symbols and unavailable reasons distinguish historically known events, quiet dates and unavailable coverage. |
 | `ashare_sasac_dividend_screen` | `ownership_scope` (`central_sasac` by default, `all_central`, `local_sasac`, or `all_state`), optional `symbols` (1–50 six-digit codes), `min_dividend_yield_pct` (0–30, default 3.5), `min_consecutive_years` (0–20, default 1), `exclude_st` (default true), and `limit` (1–50, default 20). | Disclosure-based class, controller, leading shareholder, report date and source, along with quote, dividend and valuation fields when available. Returns counts, unavailable symbols and examples of ownership exclusions. Omit symbols to screen a bounded candidate pool. |
 | `etf_share_flows` | Optional `symbols`, a list of 1–30 six-digit ETF codes, `start_date`, `end_date`, and `limit` (1–250, default 30). | Disclosed daily shares, unit NAV, estimated net creation in CNY, and current divergence signals. Bullish signals require net creation on the signal date, and bearish signals require net redemption. Includes unavailable symbols and reasons, with a separate status for unchanged shares and disclosure lag. |
@@ -152,7 +153,7 @@ advertises every tool as read-only and non-destructive.
 | `global_macro_parity` | Optional domestic futures `symbol`. | With a symbol, returns linked overseas benchmarks and available parity notes. Without one, returns all benchmark definitions with available quotes. Both forms include `usdcnh` and available `cross_spreads` such as the Brent − WTI spread, COMEX gold/silver ratio, and COMEX–LME copper premium. |
 | `futures_spot_history` | Futures `symbol`, optional `start_date` and `end_date` (`YYYY-MM-DD`), and `limit` (5–600, default 260). | Observed spot prices in `items` and `observations`, plus `aligned_basis` and `missing_dates`. Each `items` row includes `date`, `price`, `unit`, and `source`. Basis uses observations aligned by date and unit. Unverified units yield `unit_unverified`. Each array is bounded by `limit`. |
 | `circle_public_intel` | Optional `limit` (1–50, default 20). | Active, non-expired public circle intelligence items with timestamps, structured scenario branches, and verification metadata. |
-| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 23 tools. The error count is cached for 2 seconds. `latency_warning_ms` is 800. |
+| `platform_health_probe` | No arguments. | Version, validated deployed revision, response timestamp, aggregate 24-hour errors and process-local telemetry for all 24 tools. The error count is cached for 2 seconds. `latency_warning_ms` is 800. |
 
 `ashare_sasac_dividend_screen` distinguishes the State Council SASAC from
 other central state entities such as the Ministry of Finance and Central Huijin,
@@ -1295,8 +1296,18 @@ the existing CSRF protection and reject account switches.
 | `GET /api/knowledge/items?query=...&before=...&limit=30` | Search the account's structured claims with full-text ranking, entity alias expansion and bounded cursor pagination |
 | `GET /api/knowledge/items/{id}` | Claim, source passages, review history and affected owned research |
 | `PUT /api/knowledge/items/{id}/review` | `expected_version`, state, note, optional correction link; reviewed claims require a future validity time, incomplete citations cannot be promoted |
+| `GET/PUT /api/user/model-settings` | Current account only. PUT changes `preferred_model`. Both return per-account request counts, estimated spend and optional advisory usage. Responses are not cached. |
 | `GET/PUT /api/admin/model-routes[/{purpose}]` | Administrator-only `research` model selection and bounded request/token/time quotas; only registered model IDs, no key material |
 | `GET /api/industry/research?q=...&before=...&limit=20` | Owned structured relationship candidates, original source excerpts, supporting/opposing claim review state, finite transmission hypotheses and cursor pagination; background seed edges excluded |
+
+`usage` uses Shanghai calendar days. Estimates aggregate known tokens per model.
+`unknown_calls` includes incomplete metering. If every request lacks both counts,
+tokens and cost are null. A measured zero stays zero. `quota.daily_calls_limit`
+is the personal cap. `platform_daily_calls_limit` is shared across research
+requests. `team_usage.status` is `disabled`, `unavailable` or `available`.
+Only the last includes `current` and `prior_holds` grouped by turn opening month.
+A turn may use multiple requests. Confirmed costs and pending holds are in CNY.
+Neither the usage read nor a model preference change releases held amounts.
 
 Application model settings cover investment research. Historical
 `work_planning`, `feedback_triage`, `suggestion_review` and `validation` settings

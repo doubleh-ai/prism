@@ -361,7 +361,7 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
     if path.startswith("/api/watchlist"):
         return ActivityEventSpec("watchlist", "update" if method != "GET" else "list")
 
-    if path.startswith("/api/user/model-preference"):
+    if path == "/api/user/model-settings" or path.startswith("/api/user/model-preference"):
         return ActivityEventSpec("model", "set" if method == "PUT" else "get")
 
     if path.startswith("/api/scans") or path.startswith("/api/screener"):

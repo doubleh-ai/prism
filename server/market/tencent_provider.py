@@ -21,6 +21,7 @@ from .. import public_network
 from ..work_lifecycle import LifecycleError, get_manager
 from .clock import MARKET_TZ, market_timestamp
 from .models import Fundamentals, KLine, KLineProvenance, PriceAdjustment, Quote, SearchHit
+from .pit_disclosure import _disclosure_date, filing_inputs
 from .provider import ProviderNotFound, ProviderUnavailable
 from .resample import daily_fetch_limit, resample_kline
 
@@ -40,7 +41,7 @@ _SINA_INDICATORS_URL = "https://hq.sinajs.cn/list="
 _SINA_INDICATOR_ROW = re.compile(r'var\s+hq_str_((?:sh|sz|bj)[0-9]{6})_i\s*=\s*"([^"\r\n]*)"')
 _EASTMONEY_FINANCIALS_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 _EASTMONEY_FINANCIALS_COLUMNS = (
-    "SECURITY_CODE,REPORT_DATE,REPORT_YEAR,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
+    "SECURITY_CODE,REPORT_DATE,REPORT_YEAR,NOTICE_DATE,UPDATE_DATE,KCFJCXSYJLR,KCFJCXSYJLRTZ,"
     "DJD_DEDUCTDPNP_YOY,PARENTNETPROFIT,ROEJQ,TOTAL_EQUITY_PK,TOTALOPERATEREVE"
 )
 _QUARTER_BY_END = {(3, 31): 1, (6, 30): 2, (9, 30): 3, (12, 31): 4}
@@ -369,6 +370,7 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
     if roe_ttm is None and quarter == 4:
         roe_ttm = roe
     computed = {
+        "quarterly_filings": filing_inputs(rows),
         "latest_quarter": f"{year}Q{quarter}",
         "report_period": period,
         "deducted_net_profit_yoy_pct": round(yoy, 4) if yoy is not None else None,
@@ -378,6 +380,9 @@ def _compute_quarterly_inflection(rows: list[dict]) -> dict:
         "net_profit": net_profit,
         "roe": roe,
     }
+    for raw, key in (("NOTICE_DATE", "notice_date"), ("UPDATE_DATE", "revision_date")):
+        if stamp := _disclosure_date(latest.get(raw)):
+            computed[key] = stamp.isoformat()
     if revenue is not None:
         computed["revenue"] = revenue
     if ttm_revenue is not None and ttm_revenue > 0:
@@ -392,7 +397,9 @@ def _fetch_eastmoney_quarterly_batch(batch: list[str], timeout: float) -> dict[s
         "columns": _EASTMONEY_FINANCIALS_COLUMNS,
         "filter": f"(SECURITY_CODE in ({quoted}))",
         "pageNumber": "1",
-        "pageSize": str(max(30, len(batch) * 6)),
+        # The 210-day window can contain three quarters. Computing the oldest
+        # one needs its prior-year predecessor, plus room for revised filings.
+        "pageSize": str(max(30, len(batch) * 10)),
         "sortTypes": "-1",
         "sortColumns": "REPORT_DATE",
     }
@@ -800,11 +807,17 @@ class TencentProvider:
         if quarter_extra and not is_fund:
             for field, value in quarter_extra.items():
                 financials.setdefault(field, value)
-            financials.setdefault(
-                "original_source_url",
+            if "quarterly_filings" in financials:
+                financials["quarterly_filings"] = [
+                    {**item, "symbol": item.get("symbol") or ticker}
+                    for item in financials["quarterly_filings"]
+                ]
+            quarterly_url = (
                 "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/Index"
-                f"?type=web&code={_sina_symbol(ticker)}",
+                f"?type=web&code={_sina_symbol(ticker)}"
             )
+            financials.setdefault("original_source_url", quarterly_url)
+            financials["quarterly_source_url"] = quarterly_url
             accounting_scope += "及东方财富季度财报指标"
 
         def _opt_float(idx: int) -> float | None:

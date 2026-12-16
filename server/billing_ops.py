@@ -11,12 +11,13 @@ from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config, model_network
 from .agent.provider import configuration_status
-from .auth import require_admin, require_auth, verify_csrf
+from .auth import require_account_context, require_admin, require_auth, verify_csrf
 from .database import get_db
 from .model_routes import init_model_routes_db
 
@@ -1214,57 +1215,62 @@ def compute_user_usage_summary(username: str) -> dict[str, Any]:
     with get_db() as db:
         rows = db.execute(
             """
-            SELECT model_id, day, status,
+            SELECT model_id, substr(day,1,7) AS period, day=? AS is_today,
                    COUNT(*) AS calls,
-                   COALESCE(SUM(input_tokens), 0) AS in_tok,
-                   COALESCE(SUM(output_tokens), 0) AS out_tok
+                   SUM(status='unknown' OR input_tokens IS NULL OR output_tokens IS NULL) AS unknown_calls,
+                   SUM(input_tokens IS NULL AND output_tokens IS NULL) AS unmetered_calls,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens
             FROM model_request_reservations
-            WHERE actor=?
-            GROUP BY model_id, day, status
+            WHERE actor=? AND (substr(day,1,7)=? OR (day<? AND
+                (status='unknown' OR input_tokens IS NULL OR output_tokens IS NULL)))
+            GROUP BY model_id, period, is_today
             """,
-            [username],
+            [today, username, month_prefix, month_prefix],
         ).fetchall()
 
-    today_stats = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
-    month_stats = {"calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
-    by_model_month: dict[str, dict[str, Any]] = {}
+    fields = ("calls", "unknown_calls", "unmetered_calls", "input_tokens", "output_tokens")
+    today_stats = dict.fromkeys(fields, 0)
+    month_stats = dict.fromkeys(fields, 0)
+    by_model: dict[str, dict[str, Any]] = {}
+    prior: dict[str, int] = {}
+    daily_cost = 0.0
+    for row in rows:
+        period = row["period"]
+        if period != month_prefix:
+            prior[period] = prior.get(period, 0) + row["unknown_calls"]
+            continue
+        mid = row["model_id"]
+        model = by_model.setdefault(mid, {"model_id": mid, **dict.fromkeys(fields, 0)})
+        for key in fields:
+            model[key] += row[key]
+            month_stats[key] += row[key]
+            if row["is_today"]:
+                today_stats[key] += row[key]
+        if row["is_today"]:
+            daily_cost += _estimate_cost_usd(mid, row["input_tokens"], row["output_tokens"])
 
-    for r in rows:
-        mid = str(r["model_id"] or "unknown")
-        day = str(r["day"] or "")
-        calls = int(r["calls"] or 0)
-        in_tok = int(r["in_tok"] or 0)
-        out_tok = int(r["out_tok"] or 0)
-        cost = _estimate_cost_usd(mid, in_tok, out_tok)
-        if day == today:
-            today_stats["calls"] += calls
-            today_stats["input_tokens"] += in_tok
-            today_stats["output_tokens"] += out_tok
-            today_stats["cost_usd"] = round(today_stats["cost_usd"] + cost, 6)
-        if day.startswith(month_prefix):
-            month_stats["calls"] += calls
-            month_stats["input_tokens"] += in_tok
-            month_stats["output_tokens"] += out_tok
-            month_stats["cost_usd"] = round(month_stats["cost_usd"] + cost, 6)
-            acc = by_model_month.setdefault(
-                mid, {"model_id": mid, "calls": 0, "input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0}
-            )
-            acc["calls"] += calls
-            acc["input_tokens"] += in_tok
-            acc["output_tokens"] += out_tok
-            acc["cost_usd"] = round(acc["cost_usd"] + cost, 6)
-
-    today_stats["cost_cny"] = round(today_stats["cost_usd"] * USD_TO_CNY, 4)
-    month_stats["cost_cny"] = round(month_stats["cost_usd"] * USD_TO_CNY, 4)
+    # Match admission: aggregate metered tokens by model before rounding the monthly estimate.
+    for mid, model in by_model.items():
+        model["cost_usd"] = _estimate_cost_usd(mid, model["input_tokens"], model["output_tokens"])
+    today_stats["cost_usd"] = round(daily_cost, 6)
+    month_stats["cost_usd"] = round(sum(m["cost_usd"] for m in by_model.values()), 6)
+    for stats in (today_stats, month_stats, *by_model.values()):
+        if stats["calls"] and stats["calls"] == stats["unmetered_calls"]:
+            stats.update(cost_usd=None, cost_cny=None, input_tokens=None, output_tokens=None)
+        else:
+            stats["cost_cny"] = round(stats["cost_usd"] * USD_TO_CNY, 6)
     return {
+        "as_of": now_sh.isoformat(timespec="seconds"),
         "today": today_stats,
         "month": month_stats,
-        "by_model_month": sorted(by_model_month.values(), key=lambda x: (-x["calls"], x["model_id"])),
+        "prior_unknown": [{"month": m, "unknown_calls": prior[m]} for m in sorted(prior, reverse=True)],
+        "by_model_month": sorted(by_model.values(), key=lambda x: (-x["calls"], x["model_id"])),
     }
 
 
 def get_user_model_settings_payload(username: str) -> dict[str, Any]:
-    from .model_routes import _route
+    from .model_routes import _route, route_daily_limit
 
     sync_ops_provider_credentials()
     init_model_routes_db()
@@ -1273,7 +1279,7 @@ def get_user_model_settings_payload(username: str) -> dict[str, Any]:
     with get_db() as db:
         route = _route(db, "research")
     platform_default = str(route.get("model_id") or config.DEFAULT_MODEL)
-    platform_daily_cap = int(route.get("daily_calls_max", 200))
+    platform_daily_cap = route_daily_limit(route)
 
     available = []
     for mid, mcfg in config.MODELS.items():
@@ -1309,15 +1315,14 @@ def get_user_model_settings_payload(username: str) -> dict[str, Any]:
         "quota": {
             "unlimited": qcfg["unlimited_quota"],
             "daily_calls_limit": None if qcfg["unlimited_quota"] else qcfg["daily_calls_limit"],
-            "effective_daily_calls_limit": (
-                None if qcfg["unlimited_quota"] else (qcfg["daily_calls_limit"] or platform_daily_cap)
-            ),
+            "effective_daily_calls_limit": (None if qcfg["unlimited_quota"] else qcfg["daily_calls_limit"]),
             "platform_daily_calls_limit": platform_daily_cap,
             "daily_calls_used": usage["today"]["calls"],
             "monthly_budget_usd": None if qcfg["unlimited_quota"] else qcfg["monthly_budget_usd"],
             "monthly_spend_usd": usage["month"]["cost_usd"],
         },
         "usage": usage,
+        "_entitlement": resolve_user_team_entitlement(username, qcfg),
     }
 
 
@@ -1612,17 +1617,35 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
     return out
 
 
+def _settings_user(request: Request) -> str:
+    username = require_auth(request)
+    require_account_context(request, username)
+    if request.query_params:
+        raise HTTPException(422, "仅可读取当前账号的用量")
+    return username
+
+
+async def _settings_response(payload):
+    from .team_engine import fetch_client_usage
+
+    payload["team_usage"] = await fetch_client_usage(
+        payload["username"], payload.pop("_entitlement"), payload["quota"]
+    )
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+
 @user_router.get("/model-settings")
 async def api_get_user_model_settings(request: Request):
-    username = require_auth(request)
-    return await run_in_threadpool(get_user_model_settings_payload, username)
+    username = _settings_user(request)
+    return await _settings_response(await run_in_threadpool(get_user_model_settings_payload, username))
 
 
 @user_router.put("/model-settings")
 async def api_update_user_model_settings(body: UserModelPreferenceUpdateRequest, request: Request):
-    username = require_auth(request)
+    username = _settings_user(request)
     verify_csrf(request)
     try:
-        return await run_in_threadpool(save_user_preferred_model, username, body.preferred_model)
+        payload = await run_in_threadpool(save_user_preferred_model, username, body.preferred_model)
     except ValueError:
         raise HTTPException(422, "所选模型当前不可用或未配置，请刷新重试") from None
+    return await _settings_response(payload)

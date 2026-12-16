@@ -28,7 +28,7 @@ async def client(tmp_path, monkeypatch):
 def test_sensor_registry_aligns_with_mcp_and_native_capabilities():
     report = verify_sensor_registry_alignment()
     assert report["ok"] is True
-    assert report["sensor_count"] == 23
+    assert report["sensor_count"] == 24
     assert set(SENSOR_METADATA) == set(mcp_provider._TOOLS)
     for name, spec in SENSOR_METADATA.items():
         assert spec.title_cn

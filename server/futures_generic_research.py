@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import futures, futures_basis, futures_evidence, futures_inventory, futures_margins, futures_spread
+from .source_urls import public_source_url
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 RULE_VERSION = "ontology-daily-v2"
@@ -63,8 +64,48 @@ def _day(value):
         return None
 
 
+def _instant(raw):
+    try:
+        stamp = datetime.fromisoformat(raw)
+        return stamp.astimezone(SHANGHAI) if stamp.utcoffset() is not None else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _confirmed(raw, day, cutoff):
+    stamp = _instant(raw)
+    return bool(
+        stamp
+        and day
+        and cutoff
+        and datetime(day.year, day.month, day.day, 16, tzinfo=SHANGHAI) <= stamp <= cutoff
+    )
+
+
+def missing_close_proof(choice, as_of, saved_at):
+    """Old display timestamps could fall back to the request clock. Never infer collection from them."""
+    if choice.get("id") not in {"close_up", "close_down"}:
+        return None
+    base = choice.get("baseline") or {}
+    period = _day(base.get("period"))
+    observed, saved = _instant(as_of), _instant(saved_at)
+    if (
+        not _confirmed(base.get("collected_at"), period, observed)
+        or not saved
+        or saved < observed
+        or saved.date() >= (_day(base.get("target")) or date.min)
+        or not public_source_url(base.get("source_url"))
+    ):
+        return _outcome(
+            "unverifiable",
+            "原收盘基线待核",
+            "原记录缺少可核实的盘后采集时间、来源或有效封存时点，保留原判断，不计入印证率。",
+        )
+    return None
+
+
 def _evidence(label, text, row, observed, local):
-    src = row.get("source") or {}
+    src = row["source"] if isinstance(row.get("source"), dict) else {}
     return {
         "label": label,
         "value": text,
@@ -92,6 +133,8 @@ def _choice(symbol, choice_id, row, observed, value, unit):
     }
     if inv:
         baseline.update(segment=row.get("segment"), basis=row.get("basis"))
+    else:
+        baseline["collected_at"] = row["collected_at"]
     return {
         "id": choice_id,
         "label": f"{label}{verb} {value} {unit}",
@@ -154,14 +197,20 @@ async def _settlements(symbol, snap, local):
     return _outcome("available", shape, text, [_evidence("远月减近月", f"{val:+g} {unit}", obs, day, local)])
 
 
-def _price(snap, symbol):
+def _price(snap, symbol, cutoff):
     latest = snap.get("latest") or {}
-    close = latest.get("close")
+    close = latest.get("close") if isinstance(latest, dict) else None
     if snap.get("series_status") != "collected" or not _finite(close) or close <= 0:
         return None
     unit = futures._QUOTE_UNITS[symbol]
     pct = snap.get("workspace_percentiles") or {}
     rank = pct.get("close_pct_5y")
+    day = _day(latest.get("date"))
+    if not day:
+        return None
+    confirmed, reason = _first_close(snap, day, symbol, cutoff)
+    if confirmed is None:
+        return latest["date"], f"行情参考 {close} {unit}。{reason}，暂不能保存为收盘判断。", close, unit, ()
     text = f"连续收盘 {close} {unit}。"
     text += f"位于{pct.get('span_label', '历史')} {rank}% 分位。" if _finite(rank) else "历史分位暂不可核对。"
     tech = snap.get("workspace_technicals") or {}
@@ -195,7 +244,7 @@ class GenericOntologyEngine:
     def __init__(self, symbol: str):
         self.symbol = symbol.strip().upper()
 
-    async def analyze(self, question: str, cutoff: datetime) -> dict:
+    async def analyze(self, question: str, cutoff: datetime, *, clock=None) -> dict:
         if cutoff.utcoffset() is None:
             raise ValueError("cutoff requires a timezone")
         local = cutoff.astimezone(SHANGHAI)
@@ -237,13 +286,16 @@ class GenericOntologyEngine:
             "basis": lambda: futures_basis.snapshot(symbol),
         }
         rows = await asyncio.gather(*(_read(readers[t]()) for t in topics))
+        if clock and "price" in topics:
+            local = clock().astimezone(SHANGHAI)
+            base["as_of"] = local.isoformat()
         evidence, choices, parts = [], [], []
         stale = False
         for topic, row in zip(topics, rows, strict=True):
             title = TOPICS[topic][0]
             row = row or {}
             reading = (
-                _price(row, symbol)
+                _price(row, symbol, local)
                 if topic == "price"
                 else _inventory(row)
                 if topic == "inventory"
@@ -258,7 +310,10 @@ class GenericOntologyEngine:
                 parts.append(f"{title}数据止于 {day}，等待更新。")
                 continue
             parts.append(day + " " + text)
-            evidence.append(_evidence(name + title, text, row, day, local))
+            item = _evidence(name + title, text, row, day, local)
+            if topic == "price":
+                item["as_of"] = row.get("collected_at") if _instant(row.get("collected_at")) else None
+            evidence.append(item)
             choices.extend(_choice(symbol, cid, row, day, value, unit) for cid in actions)
         status = "available" if evidence else "stale" if stale else "unavailable"
         return {
@@ -269,7 +324,7 @@ class GenericOntologyEngine:
             "choices": choices,
         }
 
-    async def review(self, choice: dict, cutoff: datetime) -> dict:
+    async def review(self, choice: dict, cutoff: datetime, *, clock=None) -> dict:
         if cutoff.utcoffset() is None:
             raise ValueError("cutoff requires a timezone")
         local = cutoff.astimezone(SHANGHAI)
@@ -292,15 +347,23 @@ class GenericOntologyEngine:
         ):
             return _outcome("unverifiable", "判断基线无法核对", "品种、核验日、单位或指标与封存规则不一致。")
         started = choice.get("tracking_started_at")
+        if not inv:
+            issue = missing_close_proof(
+                choice,
+                choice.get("baseline_as_of", started or base.get("collected_at")),
+                started or base.get("collected_at"),
+            )
+            if issue:
+                return issue
         if started:
             when = datetime.fromisoformat(started).astimezone(SHANGHAI).date()
             if when < period or when >= target:
                 return _outcome(
                     "unverifiable", "封存时点不适用", f"判断须在 {period} 至 {target} 上海时间零点前封存。"
                 )
-        if local.date() < target:
-            return _outcome("pending", "尚未到达目标核验日", f"等待 {target} 起首次披露。")
         if inv:
+            if local.date() < target:
+                return _outcome("pending", "尚未到达目标核验日", f"等待 {target} 起首次披露。")
             observed = await _first_inventory(self.symbol, target, local.date())
             if observed is None:
                 return _outcome(
@@ -314,11 +377,19 @@ class GenericOntologyEngine:
                 )
             day, value, label = observed["data_as_of"], observed.get("quantity"), "仓单"
         else:
+            # Missing weekdays are not proof of an exchange holiday.
+            expected = target
+            while expected.weekday() >= 5:
+                expected += timedelta(days=1)
+            if local.date() < expected or (local.date() == expected and local.hour < 16):
+                return _outcome("pending", "等待收盘", f"等待 {expected} 上海时间 16:00 后核验日线。")
             observed = await _read(futures.snapshot(self.symbol, workspace=True)) or {}
-            bar = _first_close(observed, target, local)
-            if bar is None:
-                return _outcome("pending", "等待完整日线", f"尚不能确认 {target} 起首个已收盘交易日。")
-            day, value, label = bar["date"], bar["close"], "连续收盘价"
+            if clock:
+                local = clock().astimezone(SHANGHAI)
+            value, reason = _first_close(observed, expected, self.symbol, local)
+            if value is None:
+                return _outcome("pending", "等待完整日线", f"{expected} {reason}。")
+            day, label = expected.isoformat(), "连续收盘价"
         if not _finite(value):
             return _outcome("pending", "等待有效读数", "当期数值未披露。")
         delta = value - base["value"]
@@ -333,21 +404,48 @@ class GenericOntologyEngine:
         )
 
 
-def _first_close(snap, target, local):
-    if snap.get("series_status") != "collected":
-        return None
-    bars = snap.get("bars") or [snap.get("latest") or {}]
-    indexed = {d: b for b in bars if (d := _day(b.get("date"))) and d <= local.date()}
-    # An expired historical window cannot prove that a newer close was the first.
-    if not indexed or min(indexed) > target:
-        return None
-    day = min((d for d in indexed if d >= target), default=None)
-    if not day or (day == local.date() and local.hour < 16):
-        return None
-    bar = indexed[day]
-    if not _finite(bar.get("close")) or bar["close"] <= 0:
-        return None
-    return bar
+def _first_close(snap, expected: date, symbol: str, cutoff: datetime) -> tuple[float | None, str]:
+    """Require a single unambiguous close on the first eligible date."""
+    if not isinstance(snap, dict) or snap.get("series_status") != "collected":
+        return None, "日线尚未采集，等待数据源恢复"
+    if not _confirmed(snap.get("collected_at"), expected, cutoff):
+        return None, "需核实上海时间 16:00 起采集的日线"
+    source = snap.get("source") or {}
+    if (
+        snap.get("symbol") != symbol
+        or snap.get("series_type") != "continuous"
+        or snap.get("series_symbol") != symbol + "0"
+        or not isinstance(source, dict)
+        or source.get("status", "collected") != "collected"
+        or not public_source_url(source.get("url"))
+    ):
+        return None, "连续日线的品种或来源无法确认"
+    latest = snap.get("latest")
+    if not isinstance(latest, dict) or snap.get("data_as_of") != latest.get("date"):
+        return None, "日线日期与来源不一致"
+    last_day = _day(latest.get("date"))
+    if not last_day or not expected <= last_day <= _instant(snap["collected_at"]).date():
+        return None, "日线覆盖日期与采集时间不一致"
+    bars = snap.get("bars", [])
+    if not isinstance(bars, list):
+        return None, "日线格式异常，等待来源核对"
+    closes = []
+    covered = False
+    for bar in [*bars, snap.get("latest")]:
+        day = _day(bar.get("date")) if isinstance(bar, dict) else None
+        if day and day > last_day:
+            return None, "日线晚于来源标记的最新日期"
+        if day and day <= expected:
+            covered = True
+        if day == expected:
+            closes.append(bar.get("close"))
+    if not covered:
+        return None, "不在现有历史窗口的覆盖范围内"
+    if not closes or any(not _finite(price) or price <= 0 for price in closes):
+        return None, "缺少有效收盘价，等待当日数据补齐"
+    if len(set(closes)) != 1:
+        return None, "同日收盘价不一致，等待来源核对"
+    return closes[0], ""
 
 
 async def _first_inventory(symbol, target, today):

@@ -32,6 +32,7 @@
     contradicted: '原判断未获支持',
     observed: '已记录核对结果',
     pending: '等待下一期数据披露',
+    unverifiable: '原依据不可核验（不计入印证率）',
   };
   let owner = null;
   let generation = 0;
@@ -106,7 +107,8 @@
     const list = make('ul', null, 'journal-evidence');
     for (const row of rows) {
       const item = make('li', row.label + ' · ' + row.value);
-      const src = make('small', (row.data_date ? '数据日 ' + row.data_date + ' · ' : '') + '可见于 ' + shanghai(row.as_of) + ' ');
+      const timeLabel = row.as_of ? ('可见于 ' + shanghai(row.as_of) + ' ') : '采集时点待核 ';
+      const src = make('small', (row.data_date ? '数据日 ' + row.data_date + ' · ' : '') + timeLabel);
       try {
         const url = new URL(row.source_url);
         if (!['https:', 'http:'].includes(url.protocol)) throw new Error();
@@ -121,7 +123,9 @@
     container.className = 'journal-review';
     container.dataset.status = next.status || 'observed';
     const headRow = make('div', null, 'journal-review-head');
-    const modeLabel = next.auto_reconciled ? '后台已自动对账' : '到期复盘核对';
+    const modeLabel = next.status === 'unverifiable'
+      ? '历史基线待核'
+      : (next.auto_reconciled ? '后台已自动对账' : '到期复盘核对');
     const badge = make('span', modeLabel + ' · ' + (reviewLabels[next.status] || next.status), 'journal-review-badge');
     badge.dataset.status = next.status || 'observed';
     headRow.append(badge);
@@ -185,7 +189,10 @@
       fillReviewResult(result, item.auto_review);
     }
     const actions = make('div', null, 'journal-study-actions');
-    const review = button(item.auto_review ? '查看复盘明细' : (item.session === 'current' ? '检查下一期' : '查看复盘'), async () => {
+    const reviewLabel = item.auto_review
+      ? (item.auto_review.status === 'unverifiable' ? '查看待核说明' : '查看复盘明细')
+      : (item.session === 'current' ? '检查下一期' : '查看复盘');
+    const review = button(reviewLabel, async () => {
       review.disabled = true;
       try {
         const next = await api(base + '/judgments/' + encodeURIComponent(item.id) + '/review');

@@ -12,6 +12,7 @@ from typing import Any
 from .futures_global import GLOBAL_BENCHMARKS
 from .futures_workspace import UNIVERSE
 from .release import APP_VERSION
+from .sensor_registry import SENSOR_METADATA
 
 DOMESTIC_FUTURES_COUNT = len(UNIVERSE)
 GLOBAL_FUTURES_COUNT = len(GLOBAL_BENCHMARKS)
@@ -64,15 +65,18 @@ CHAPTERS: dict[str, dict[str, Any]] = {
             f"全域速查：在行情或期货工作区点击顶栏『速查 /』，或按 /、⌘P（Ctrl+P），可直达 A 股、自选、{DOMESTIC_FUTURES_COUNT} 个国内期货品种、{GLOBAL_FUTURES_COUNT} 个全球外盘基准及工作区。",
             "1. 行情工作区 (/prism?mode=market)：A 股实时盘口、多周期 K 线、量价体检和产业链传导。市场全景展示涨跌家数、涨跌停、炸板率、情绪温度及 ETF 份额申赎，个股详情提供防雷日历与五年估值和股息率分位。",
             "2. 盘后龙虎榜 (/prism?mode=lhb)：每日收盘汇总沪深北交易所公开龙虎榜与上期/上期能源/郑商所期货主力持仓龙虎榜，提炼机构专用席位净买入榜、知名游资动向、拉萨散户集中营风险预警及个股买五/卖五席位拆解。",
-            f"3. 期货研究 (/futures)：覆盖国内六大交易所 {DOMESTIC_FUTURES_COUNT} 个活跃品种与 {GLOBAL_FUTURES_COUNT} 个全球外盘基准（共 {TOTAL_FUTURES_COUNT} 品种）。可查看内外盘比价、期现基差、仓单、技术指标、会员席位及细分产业链画布上的龙头和中盘弹性联动标的。",
+            f"3. 期货研究 (/futures)：覆盖国内六大交易所 {DOMESTIC_FUTURES_COUNT} 个活跃品种与 {GLOBAL_FUTURES_COUNT} 个全球外盘基准（共 {TOTAL_FUTURES_COUNT} 品种）。可查看内外盘四态比价（同日可比、仅单边折算、产业链关联参照、比价待核，并列展示各腿报价日期、仅含时钟的日期待核提示、历史分位实际跨度与截止日期及离岸汇率时效，样本不足 20 个交易日时不给出虚假分位并完整保留真实 0% 分位，不直接断言进口套利窗口）、期现基差、仓单、技术指标、会员席位及细分产业链画布上的龙头和中盘弹性联动标的。",
             "4. 风向雷达 (/prism?mode=radar)：7×24h 宏观/政策/大宗催化三级分级（T0核弹/T1强催化/T2快讯）、24h跨市场资金锚（含WTI油/布油/美黄金/伦铜）、Gemini 全球联网早午晚作战简报。从『PWA 推送』安装应用并管理多端通知。",
             "5. 圈内情报 (/prism?mode=intel)：群聊/调研线索结构化拆解（空仓/底仓/重仓分支）、客观盘口温度计核验、到期自动实盘对账，以及个人微信长按转发直入情报池。",
             "6. 全市场选股与指标实验室 (/prism?mode=screener & /prism?mode=indicators)：内置六种量价预设和『央企高股息』，支持设置实控人属性和最低股息率，也可用中文自然语言生成量化公式。",
-            "7. 研究与复盘 (/prism?mode=reports)：深度研报归档库与跨股票/期货可证伪判断复盘账本；全站任意页面点击顶栏『?』可开启分模块新手指引，鼠标悬停带虚线的专业指标自动弹出白话解释。",
+            "7. 研究与复盘 (/prism?mode=reports)：深度研报归档库与跨股票/期货可证伪判断复盘账本（通用期货收盘判断要求基准日与目标日均具备上海时间 16:00 起的原始采集日线，缺凭据旧记录单列「基线待核」且不计入胜率）；全站任意页面点击顶栏『?』可开启分模块新手指引，鼠标悬停带虚线的专业指标自动弹出白话解释。",
             (
-                "只读 MCP 传感器网关 (/api/internal/mcp/*)：开放 23 项只读市场与事件工具，覆盖 ETF 盘中参考净值（IOPV）与折溢价率、"
+                f"只读 MCP 传感器网关 (/api/internal/mcp/*)：开放 {len(SENSOR_METADATA)} 项只读市场与事件工具，"
+                "ashare_industry_constituents 按 industry_code 读取申万煤炭、钢铁及三级行业的当前名单，按 data_as_of 区分日期，stale 表示陈旧，纳入日不能还原历史名单。"
+                "覆盖 ETF 盘中参考净值（IOPV）与折溢价率、"
                 "按披露核验实控人和已实施分红的 A 股筛选（ashare_sasac_dividend_screen）、"
-                "盘中分时量能节奏与量价背离、单季扣非净利润同比与 ROE 拐点（ashare_fundamentals 标记超 210 天过期报告期并保留真实零值）、"
+                "盘中分时量能节奏与量价背离、单季扣非净利润同比与 ROE 拐点（ashare_fundamentals 标记超 210 天过期报告期并保留真实零值，"
+                "指定 as_of 时按 quarterly_evidence 区分单季直报与累计值推算，缺少当时可见的依据则不提供该值）、"
                 "风向雷达宏观主题映射及政策发布层级与正式量化条款（policy_authority_tier / has_hard_numbers），"
                 "以及上期所/上期能源/郑商所/广期所官方仓单与大商所公开仓单序列（futures_snapshot 保留零仓单与 report_date）。"
                 "期现基差和历史回放新增 14 个品种，玻璃、生猪和鸡蛋使用经校验的单位换算。"
@@ -298,7 +302,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
                 "估值分位会注明亏损 PE、ETF 成分估值缺失与样本不足。"
             ),
             "6. ETF 份额申赎：市场全景列出最新净申赎、单位净值及披露滞后。价格回落、成交量未明显放大且份额持续净申购时标记底背离。Agent 可用 etf_share_flows 核查逐日份额、净值和信号。",
-            "7. 多股强弱对比：Agent 可用 ashare_observations 一次读取最多 30 个 A 股或 ETF 代码的现价、涨跌幅、成交额、MA20 乖离率、5 日量比及近 20 日高点回撤，并核对来源、行情时点和缺数状态。",
+            "7. 多股强弱对比：Agent 可用 ashare_observations 一次读取最多 30 个 A 股或 ETF 代码的现价、涨跌幅、成交额、MA20 乖离率、5 日量比及近 20 日高点回撤，并核对来源、行情时点和缺数状态。session_evidence 记录当日交易所公告依据，开市、休市、未知与个股是否有报价分别核对。",
             (
                 "8. 批量 K 线：Agent 可用 ashare_kline_batch 查询最多 30 个 A 股、ETF 和指数的日、周、月 K 线。"
                 "股票和 ETF 的复权 K 线可附同日原始收盘价（raw_close）和复权因子（adj_factor），用于核对成交价及连续收益率。"
@@ -387,7 +391,7 @@ CHAPTERS: dict[str, dict[str, Any]] = {
         "sections": [
             "1. 从底部浮岛或按 ⌘K / Ctrl+K 打开随行 Agent，切换到其他工作区可继续当前会话。"
             "点击面板齿轮进入 Agent 控制中心，可在底部浮岛、右侧拉手、左栏席位和顶栏入口中选择一项，"
-            "设定默认推演深度和模型偏好，并查看配额。",
+            "设定默认推演深度和模型偏好，分别查看个人请求、研究路由共享限制与团队顾问轮次。团队按开轮月归集已确认费用和待核占额。",
             "2. 附图瞬时识别（零上下文污染）：在随行 Agent 输入框直接按 Ctrl+V / ⌘V 粘贴K线图/研报表格/持仓图，或点击左下角『附图』按钮上传图片。系统在当轮用多模态模型瞬时提取结构化文字摘要送入分析，原图字节阅后即焚、绝不存入历史会话数据库，彻底杜绝多轮对话 Token 膨胀与跑偏污染。",
             "3. 独立『问题上报』通道（Bug 反馈不进对话）：遇到界面显示异常或功能报错时，点击 Agent 输入栏右下角『反馈』按钮（或粘贴截图后点提示条一键转入），自动附带当前页面路径、版本号、视口尺寸与近期前端诊断码及问题截图直达运维治理台，完全不占用投研对话上下文。",
             "4. 在控制中心可设置私人仓位、零模型消耗的盯盘规则、投研画像和排雷清单。"

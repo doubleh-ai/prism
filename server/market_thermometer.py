@@ -19,6 +19,7 @@ from .market.factory import get_chain
 from .market.models import KLine
 from .market.swr_cache import AsyncSWRCache
 from .market.tencent_provider import _decode_gbk, _fetch_public, _finite_float, _sina_symbol
+from .market.trading_sessions import is_open, market_of, prior_sessions, session_evidence
 from .work_lifecycle import get_manager
 
 INDEXES = {"sh000001": "上证指数", "sh000300": "沪深300", "sz399006": "创业板指", "sz399001": "深证成指"}
@@ -182,6 +183,7 @@ def _fetch_quotes(symbols):
         premium_discount = 100.0 * (price / iopv - 1.0) if iopv else None
         out[symbol] = {
             "price": price,
+            "previous_close": prev,
             "name": parts[1][:80],
             "change_pct": round(100 * (price / prev - 1), 4) if prev else None,
             "volume": volume * 100 if volume is not None else None,
@@ -274,12 +276,34 @@ def _t0_flag(symbol: str) -> bool | None:
         return None
 
 
+def _history_status(rows, quote_date, stale, market):
+    """Certify the entire window, including duplicates at the oldest boundary."""
+    if stale:
+        return "stale_history"
+    end = datetime.fromisoformat(quote_date).date()
+    if is_open(market, end) is not True:
+        return "coverage_gap"
+    if len(rows) < 20:
+        return "missing_history"
+    expected = prior_sessions(market, end, 20)
+    if len(expected) != 20:
+        return "coverage_gap"
+    days = [datetime.fromtimestamp(bar.timestamp, MARKET_TZ).date() for bar in rows]
+    if days[-20:] != expected[::-1] or any(d >= expected[-1] for d in days[:-20]):
+        return "coverage_gap"
+    if not all(math.isfinite(bar.close) and bar.close > 0 for bar in rows[-20:]):
+        return "missing_history"
+    if not all(math.isfinite(bar.volume) and bar.volume > 0 for bar in rows[-5:]):
+        return "missing_volume"
+    return "complete"
+
+
 async def _prior_day_bars(symbol, quote_date, history_limit, deadline, history_slots):
     try:
         chain = get_chain()
         method = chain.get_kline_with_cache
     except Exception:
-        return ()
+        return (), None
     cache_key = None
     if getattr(method, "__func__", None) is _GET_KLINE_WITH_CACHE:
         # A different chain or method must never reuse these bars.
@@ -289,32 +313,32 @@ async def _prior_day_bars(symbol, quote_date, history_limit, deadline, history_s
             entry = _OBS_KLINE_CACHE.get(cache_key)
             if entry is not None and now - entry[0] <= _OBS_KLINE_TTL:
                 _OBS_KLINE_CACHE.move_to_end(cache_key)
-                return entry[1]
+                return entry[1], False
     try:
         async with asyncio.timeout_at(deadline), history_slots:
             bars, stale, _ = await method(symbol, period="1d", limit=history_limit, adjustment="none")
     except Exception:
-        return ()
+        return (), None
     rows = tuple(
         bar
         for bar in bars
-        if math.isfinite(bar.close)
-        and bar.close > 0
-        and datetime.fromtimestamp(bar.timestamp, MARKET_TZ).date().isoformat() < quote_date
+        if datetime.fromtimestamp(bar.timestamp, MARKET_TZ).date().isoformat() < quote_date
     )
-    if cache_key is not None and rows and not stale:
-        last_day = datetime.fromtimestamp(rows[-1].timestamp, MARKET_TZ).date()
-        if (datetime.fromisoformat(quote_date).date() - last_day).days > 7:
-            return rows
+    if (
+        cache_key is not None
+        and stale is False
+        and _history_status(rows, quote_date, stale, market_of(symbol)) == "complete"
+    ):
         with _OBS_KLINE_LOCK:
             _OBS_KLINE_CACHE[cache_key] = (time.monotonic(), rows)
             _OBS_KLINE_CACHE.move_to_end(cache_key)
             if len(_OBS_KLINE_CACHE) > _OBS_KLINE_SIZE:
                 _OBS_KLINE_CACHE.popitem(last=False)
-    return rows
+    return rows, stale
 
 
 async def _observations(items, *, history_limit=22):
+    session_day = datetime.now(MARKET_TZ).date()
     symbols = [symbol for symbol, _ in items]
     quotes = await fetch_autopilot_quotes(symbols)
     deadline = asyncio.get_running_loop().time() + _HISTORY_TIMEOUT
@@ -342,18 +366,34 @@ async def _observations(items, *, history_limit=22):
             "futures_pct_5y": None,
             "t0_eligible": _t0_flag(symbol),
             **quote,
+            "session_evidence": session_evidence(market_of(symbol), session_day),
+            "history_status": "missing_history",
+            "history_stale": None,
+            "kline_data_as_of": None,
         }
         if not quote:
             return result
         quote_date = (quote.get("data_as_of") or "")[:10]
-        rows = await _prior_day_bars(symbol, quote_date, history_limit, deadline, history_slots)
+        if (
+            not quote_date
+            or is_open(market_of(symbol), datetime.fromisoformat(quote_date).date()) is not True
+        ):
+            result["history_status"] = "coverage_gap"
+            return result
+        rows, stale = await _prior_day_bars(symbol, quote_date, history_limit, deadline, history_slots)
+        result["history_stale"] = stale
+        result["history_status"] = _history_status(rows, quote_date, stale, market_of(symbol))
+        rows = tuple(bar for bar in rows if math.isfinite(bar.close) and bar.close > 0)
         if not rows:
             return result
         latest = rows[-1]
         date = datetime.fromtimestamp(latest.timestamp, MARKET_TZ).date()
         result["kline_data_as_of"] = date.isoformat()
         result["kline_source_url"] = latest.provenance.source_url if latest.provenance else None
-        if (datetime.fromisoformat(quote_date).date() - date).days > 7:
+        if stale is not False or (
+            (datetime.fromisoformat(quote_date).date() - date).days > 7
+            and result["history_status"] != "complete"
+        ):
             return result
         avg_volume = (
             mean(item.volume for item in rows[-5:])
@@ -363,6 +403,8 @@ async def _observations(items, *, history_limit=22):
         pace_ratio = compute_intraday_vol_pace_ratio(
             quote.get("volume"), avg_volume, quote.get("data_timestamp")
         )
+        if result["history_status"] == "complete" and pace_ratio is None:
+            result["history_status"] = "missing_volume"
         result["intraday_vol_pace_ratio"] = pace_ratio
         result["volume_price_divergence"] = classify_volume_price_divergence(
             quote.get("change_pct"), pace_ratio
@@ -390,7 +432,9 @@ async def _observations(items, *, history_limit=22):
 
 
 async def fetch_symbol_observations(symbols: list[str], *, history_limit: int = 22) -> list[dict]:
-    """Return observations for up to thirty validated A-share or ETF codes."""
+    """Return up to thirty rows. Quote status is independent of history_status,
+    history_stale and kline_data_as_of. Only complete history may drive ranking.
+    """
     if not 1 <= len(symbols) <= 30:
         raise ValueError("expected 1 to 30 A-share or ETF symbols")
     items = []

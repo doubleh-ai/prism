@@ -29,7 +29,7 @@ def provider_cache_key(method: str, provider_name: str, *parts: str) -> str:
     if method == "kline-v3" and provider_name == "akshare":
         method = "kline-v4"
     if method == "fundamentals":
-        method = "fundamentals-v2"
+        method = "fundamentals-v3"
     return f"{method}:{provider_name}:" + ":".join(parts)
 
 

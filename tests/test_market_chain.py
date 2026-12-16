@@ -55,6 +55,21 @@ class FakeProvider:
         return not self._fail
 
 
+@pytest.mark.parametrize("updates", [{"stale": True}, {"ticker": "600519"}])
+async def test_fundamentals_never_promote_stale_or_foreign_filings(updates):
+    bad, good = FakeProvider("bad"), FakeProvider("good")
+    ticker = "600030"
+    invalid = (await bad.get_fundamentals(ticker)).model_copy(update=updates)
+    bad.get_fundamentals = AsyncMock(return_value=invalid)
+    bad.get_fundamentals_batch = AsyncMock(return_value={ticker: invalid})
+    chain = ProviderChain([bad, good], cache=MarketCache())
+    for row, stale in [
+        (await chain.get_fundamentals_batch([ticker]))[ticker],
+        await chain.get_fundamentals(ticker),
+    ]:
+        assert (row.ticker, row.source, stale) == (ticker, "good", False)
+
+
 async def test_adjustment_contract_separates_cache_and_rejects_wrong_fallback():
     class Bars(FakeProvider):
         async def get_kline(self, ticker, period="1d", limit=120, *, adjustment="none"):

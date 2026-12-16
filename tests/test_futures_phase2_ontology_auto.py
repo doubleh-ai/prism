@@ -76,15 +76,22 @@ async def test_generic_research_journal_and_background_auto_reconciliation(clien
     day2 = "2026-11-26"
     current_close = [74200.0]
     current_day = [day1]
+    intervening = []
 
     async def fake_snapshot(symbol, *, workspace=False):
         return {
             "symbol": symbol,
             "series_status": "collected",
+            "series_type": "continuous",
+            "series_symbol": symbol + "0",
             "data_as_of": current_day[0],
-            "collected_at": current_day[0] + "T15:30:00+08:00",
+            "collected_at": current_day[0] + "T16:00:00+08:00",
             "latest": {"date": current_day[0], "close": current_close[0]},
-            "bars": [{"date": day1, "close": 74200.0}, {"date": current_day[0], "close": current_close[0]}],
+            "bars": [
+                {"date": day1, "close": 74200.0},
+                *intervening,
+                {"date": current_day[0], "close": current_close[0]},
+            ],
             "source": {"name": "新浪财经", "url": "https://finance.sina.com.cn/futures/quotes/CU0.shtml"},
             "workspace_percentiles": {"close_pct_5y": 68.5, "span_label": "近5年"},
         }
@@ -141,10 +148,12 @@ async def test_generic_research_journal_and_background_auto_reconciliation(clien
     early = datetime.fromisoformat("2026-11-22T17:00:00+08:00")
     assert await futures_auto_engine.reconcile_pending_judgments(Manager(), now=early) == 0
 
-    # Advance market to Nov 26 with higher close -> background auto-reconcile settles it automatically!
+    # A later close alone cannot establish the target day's result.
     current_day[0] = day2
     current_close[0] = 75100.0
     later = datetime.fromisoformat("2026-11-26T17:00:00+08:00")
+    assert await futures_auto_engine.reconcile_pending_judgments(Manager(), now=later) == 0
+    intervening.append({"date": "2026-11-25", "close": 75100.0})
     settled = await futures_auto_engine.reconcile_pending_judgments(Manager(), now=later)
     assert settled == 1
 
@@ -153,4 +162,5 @@ async def test_generic_research_journal_and_background_auto_reconciliation(clien
     assert len(listed) == 1 and listed[0]["id"] == jid
     assert listed[0]["auto_review"]["status"] == "supported"
     assert listed[0]["auto_review"]["auto_reconciled"] is True
+    assert listed[0]["auto_review"]["evidence"][0]["data_date"] == "2026-11-25"
     assert "75100" in listed[0]["auto_review"]["explanation"]

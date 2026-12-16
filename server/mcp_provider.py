@@ -43,10 +43,11 @@ from .event_radar import extract_macro_transmission_tags, extract_policy_authori
 from .internal_tokens import load_tokens
 from .market.clock import MARKET_TZ, adaptive_swr_ttls, in_market_hours
 from .market.factory import get_chain
+from .market.industry_constituents import IndustryArgs, constituents
 from .market.kline_reads import ashare_kline, ashare_kline_batch
 from .market.margin_flows import fetch_margin_and_capital_flows
 from .market.models import Fundamentals, PriceAdjustment
-from .market.pit_disclosure import fetch_pit_fundamentals, is_report_visible_as_of
+from .market.pit_disclosure import dated_quarters, fetch_pit_fundamentals, is_report_visible_as_of
 from .market.provider import NoProviderAvailable, ProviderError
 from .market.sensor_args import (
     AShareCalendarArgs,
@@ -219,6 +220,8 @@ def _fundamentals_cutoff(fund: Fundamentals, anchor: date) -> tuple[bool, str | 
     period = fund.report_period or reporting_period
     if not is_report_visible_as_of(period, anchor, notice_date=fund.notice_date):
         return False, period
+    if fund.revision_date and not is_report_visible_as_of(period, anchor, notice_date=fund.revision_date):
+        return False, period
     # A provider may combine statement fields from two different reporting periods.
     if (
         reporting_period
@@ -249,6 +252,7 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
         results = await asyncio.gather(*(read(code) for code in codes))
         funds = {code: fund for code, fund in zip(codes, results, strict=True) if fund is not None}
 
+    funds = {code: pair for code, pair in funds.items() if code in codes and pair[0].ticker == code}
     anchor = date.fromisoformat(as_of) if as_of is not None else None
     excluded = {}
     historical = {}
@@ -302,12 +306,46 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
         }
         status = "available"
         data_timestamp = fund.data_timestamp or fund.timestamp
+        proofs = []
+        proof = None
         if anchor is not None:
-            if code in excluded and summary is None:
+            proofs, gaps, mixed = dated_quarters(funds.get(code), summary, code, anchor)
+            # The realtime bundle may start with a future or superseded revision.
+            # Never mix its amounts/valuation with a separately dated quarter.
+            proof = next((p for p in proofs if p["period"] == fund.report_period), None)
+            if (
+                code in excluded
+                and proofs
+                and (not summary or proofs[0]["period"] > (summary.report_period or ""))
+            ):
+                proof = proofs[0]
+            fields["deducted_net_profit_yoy_pct"] = proof["value"] if proof else None
+            if mixed:
+                fields.update(dict.fromkeys(("roe_ttm", "profit_turnaround", "ps_ttm")))
+                if (
+                    not summary
+                    and sum(r.get("period") == fund.report_period for r in fund.quarterly_filings or []) > 1
+                ):
+                    fields.update(dict.fromkeys(("net_profit", "revenue", "roe")))
+            if proof and (fund.revision_date or fund.notice_date) != proof["inputs"][0]["revision"]:
+                fields.update(dict.fromkeys(("net_profit", "revenue", "roe")))
+            if (code in excluded and summary is None) or (
+                proof and (proof["period"] != fund.report_period or reporting_period_expired)
+            ):
                 fields = dict.fromkeys(fields)
-                status = "pit_filtered_unavailable"
                 data_timestamp = reporting_period_expired = None
-                unavailable.append(code)
+                if proof:
+                    target = date.fromisoformat(proof["period"])
+                    fields.update(
+                        reporting_period=proof["period"],
+                        report_period=proof["period"],
+                        latest_quarter=f"{target.year}Q{target.month // 3}",
+                        accounting_scope="东方财富季度财报指标",
+                        deducted_net_profit_yoy_pct=proof["value"],
+                    )
+                else:
+                    status = "pit_filtered_unavailable"
+                    unavailable.append(code)
             elif summary is not None:
                 data_timestamp = summary.data_timestamp
             elif datetime.fromtimestamp(data_timestamp, MARKET_TZ).date() > anchor:
@@ -331,8 +369,19 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
             row["monetary_unit"] = fund.monetary_unit
         if anchor is not None:
             row.update(as_of=as_of, pit_verified=status == "available")
+            if proofs or gaps:
+                row["quarterly_evidence"] = proofs
+            if gaps:
+                row["quarterly_unavailable_periods"] = gaps
             if status == "available" and fund.notice_date:
                 row["notice_date"] = fund.notice_date
+            if status == "available" and fund.revision_date:
+                row["revision_date"] = fund.revision_date
+            if proof:
+                row["notice_date"] = proof["inputs"][0]["notice"]
+                row["revision_date"] = proof["inputs"][0]["revision"]
+            if status == "available" and fund.quarterly_source_url:
+                row["quarterly_source_url"] = public_source_url(fund.quarterly_source_url)
             if excluded.get(code) and (summary is None or summary.report_period != excluded[code]):
                 row["pit_excluded_report_period"] = excluded[code]
         items.append(row)
@@ -433,52 +482,18 @@ async def _read_global_macro(symbol: str | None) -> dict:
     if symbol is not None:
         return _public_urls(await futures_global.read_global_linkage(symbol))
 
-    quotes, usdcnh = await futures_global.refresh_global_quotes()
-    items = []
-    for code, spec in futures_global.GLOBAL_BENCHMARKS.items():
-        quote = quotes.get(code, {})
-        items.append(
-            {
-                "code": code,
-                "name": spec.name,
-                "exchange": spec.exchange,
-                "quote_unit": spec.quote_unit,
-                "domestic_symbols": list(spec.domestic_symbols),
-                "role_note": spec.role_note,
-                "status": "collected" if quote.get("price") is not None else "unavailable",
-                "price": quote.get("price"),
-                "change_pct": quote.get("change_pct"),
-                "data_as_of": quote.get("data_as_of"),
-                "source": quote.get("source"),
-            }
-        )
-    return _public_urls(
-        {
-            "status": "collected" if quotes else "unavailable",
-            "items": items,
-            "usdcnh": usdcnh,
-            "cross_spreads": futures_global.cross_market_spreads(quotes),
-        }
-    )
+    quotes, _ = await futures_global.refresh_global_quotes()
+    return _public_urls(futures_global.macro_snapshot(quotes))
 
 
 async def global_macro_parity(symbol: str | None) -> dict:
-    key = (
-        symbol,
-        id(futures_global.read_global_linkage),
-        id(futures_global.refresh_global_quotes),
-        id(futures_global.parse_usdcnh),
-        id(futures_global._compute_parity_item),
-        id(futures_global.cross_market_spreads),
-        id(public_network.async_client),
-    )
-    fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
+    # Coalesce only in-flight calls. The quote layer owns freshness, including outside A-share hours.
     return await _GLOBAL_MACRO_SWR.get_or_fetch(
-        key,
-        fresh_ttl=fresh_ttl,
-        swr_ttl=swr_ttl,
+        symbol,
+        fresh_ttl=0,
+        swr_ttl=0,
         loader=partial(_read_global_macro, symbol),
-        mark_cached=False,
+        can_cache=lambda _: False,
     )
 
 
@@ -1324,6 +1339,9 @@ _TOOLS = {
     ),
     "futures_term_structure": _registered_tool(
         "futures_term_structure", FuturesTermStructureArgs, futures_term_structure.snapshot
+    ),
+    "ashare_industry_constituents": _registered_tool(
+        "ashare_industry_constituents", IndustryArgs, constituents
     ),
     "ashare_fundamentals": _registered_tool("ashare_fundamentals", FundamentalsArgs, ashare_fundamentals),
     "ashare_calendar": _registered_tool("ashare_calendar", AShareCalendarArgs, ashare_calendar_read),

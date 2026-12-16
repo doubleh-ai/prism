@@ -8,9 +8,11 @@ import hmac
 import json
 import logging
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config
@@ -51,6 +53,85 @@ def sign_team_engine_headers(
         "X-Team-Timestamp": ts,
         "X-Team-Body-Sha256": body_hash,
         "X-Team-Signature": signature,
+    }
+
+
+class _UsageMonth(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+    today_turns: int = Field(ge=0)
+    turns: int = Field(ge=0)
+    legacy_turns: int = Field(ge=0)
+    calls: int = Field(ge=0)
+    pending_calls: int = Field(ge=0)
+    estimated_calls: int = Field(ge=0)
+    confirmed_cny: float = Field(ge=0)
+    held_cny: float = Field(ge=0)
+
+
+class _ClientUsage(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    client_id: str
+    access_tier: str
+    as_of: str
+    current: _UsageMonth
+    prior_holds: list[_UsageMonth]
+
+
+def _team_budget_cny(monthly_usd):
+    return round(float(monthly_usd) * _USD_CNY_REF, 2) if monthly_usd is not None else None
+
+
+async def fetch_client_usage(username: str, entitlement: dict, quota: dict) -> dict:
+    """Read the authenticated customer's statement without using the shared routing cache."""
+    if not entitlement["authorized"]:
+        return {"status": "disabled"}
+    unavailable = {"status": "unavailable"}
+    if not entitlement["enabled"] or not team_engine_configured():
+        return unavailable
+    path = "/api/bridge/client-usage"
+    tier = entitlement["tier"]
+    raw = json.dumps({"client_id": username, "access_tier": tier}, ensure_ascii=False).encode()
+    headers = sign_team_engine_headers(method="POST", path=path, body_bytes=raw)
+    try:
+        async with (
+            asyncio.timeout(2),
+            httpx.AsyncClient(transport=_CUSTOM_TRANSPORT, timeout=1.5, trust_env=False) as client,
+        ):
+            response = await client.post(
+                str(config.TEAM_ENGINE_URL).strip().rstrip("/") + path,
+                content=raw,
+                headers={**headers, "Content-Type": "application/json"},
+            )
+        if response.status_code != 200:
+            return unavailable
+        data = _ClientUsage.model_validate_json(response.content)
+        stamp = datetime.fromisoformat(data.as_of)
+        months = [row.month for row in data.prior_holds]
+        if (
+            data.client_id != username
+            or data.access_tier != tier
+            or stamp.utcoffset() != timedelta(hours=8)
+            or data.current.month != stamp.strftime("%Y-%m")
+            or len(set(months)) != len(months)
+            or any(m >= data.current.month for m in months)
+            or any(
+                row.today_turns > row.turns
+                or row.legacy_turns > row.turns
+                or not row.estimated_calls <= row.pending_calls <= row.calls
+                for row in [data.current, *data.prior_holds]
+            )
+        ):
+            return unavailable
+    except (httpx.HTTPError, TimeoutError, ValueError, OSError, httpx.InvalidURL):
+        return unavailable
+    return {
+        "status": "available",
+        "daily_turns_limit": quota["daily_calls_limit"],
+        "monthly_budget_cny": _team_budget_cny(quota["monthly_budget_usd"]),
+        **data.model_dump(exclude={"client_id", "access_tier"}),
     }
 
 
@@ -216,7 +297,7 @@ def start_federated_team_run(
         unlimited = bool(q_cfg.get("unlimited_quota"))
         daily_cap = None if unlimited else q_cfg.get("daily_calls_limit")
         monthly_usd = None if unlimited else q_cfg.get("monthly_budget_usd")
-        monthly_cny = round(float(monthly_usd) * _USD_CNY_REF, 2) if monthly_usd is not None else None
+        monthly_cny = _team_budget_cny(monthly_usd)
         tier = str(entitlement.get("tier") or "studio_vip")
         engine_id = "team-owner" if tier == "studio_owner" else "team-advisory"
         payload = {

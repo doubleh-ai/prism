@@ -57,6 +57,7 @@ TOOL_NAMES = {
     "margin_and_capital_flows",
     "futures_term_structure",
     "ashare_fundamentals",
+    "ashare_industry_constituents",
     "ashare_calendar",
     "ashare_sasac_dividend_screen",
     "etf_share_flows",
@@ -180,7 +181,7 @@ async def rpc_request(client, headers, method, params=None, request_id=1):
 
 def assert_read_only_tools(tools):
     assert {tool["name"] for tool in tools} == TOOL_NAMES
-    assert len(tools) == len(TOOL_NAMES) == 23
+    assert len(tools) == len(TOOL_NAMES) == 24
     for tool in tools:
         assert tool["annotations"]["readOnlyHint"] is True
         assert tool["annotations"]["destructiveHint"] is False
@@ -983,11 +984,32 @@ async def test_global_macro_parity_all_benchmarks_and_cross_spreads(client, mcp_
     prices = {"CL": 80, "OIL": 85, "GC": 2400, "SI": 30, "HG": 450, "CAD": 9900}
     quote_calls = 0
 
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 10, 19, 16, tzinfo=MARKET_TZ).astimezone(tz)
+
+    monkeypatch.setattr(futures_global, "datetime", Clock)
+    stamp = {
+        "data_as_of": day,
+        "quote_time": "16:00:00",
+        "collected_at": Clock.now(MARKET_TZ).isoformat(),
+        "source": {"name": "fixture"},
+    }
+    monkeypatch.setitem(futures_global._quote_cache, "fx", {**stamp, "rate": 7.1})
+
     async def quotes():
         nonlocal quote_calls
         quote_calls += 1
         return {
-            code: {"price": price, "change_pct": 1.5, "data_as_of": day} for code, price in prices.items()
+            code: {
+                **stamp,
+                "code": code,
+                "quote_unit": futures_global.GLOBAL_BENCHMARKS[code].quote_unit,
+                "price": price,
+                "change_pct": 1.5,
+            }
+            for code, price in prices.items()
         }, 7.1
 
     monkeypatch.setattr(futures_global, "refresh_global_quotes", quotes)

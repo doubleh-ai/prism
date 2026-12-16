@@ -106,7 +106,13 @@ def _baseline(symbol: str, card: dict) -> dict:
     pct_5y = pct_map.get("close_pct_5y")
     oi_pct = pct_map.get("open_interest_pct_rank")
     global_link = card.get("global_linkage") or {}
-    global_items = global_link.get("items") or [] if global_link.get("status") == "collected" else []
+    global_items = [
+        item
+        for item in global_link.get("items", [])
+        if global_link.get("status") == "collected"
+        and item.get("comparison_status") in {"comparable", "conversion_only"}
+        and item.get("parity")
+    ]
 
     # 1. Sell-side consensus bullets (supply-demand balance, inventory & margin valuation)
     sell_side: list[str] = []
@@ -153,7 +159,7 @@ def _baseline(symbol: str, card: dict) -> dict:
         chg_g = g0.get("change_pct")
         chg_s = f"（{'+' if chg_g and chg_g > 0 else ''}{chg_g}%）" if chg_g is not None else ""
         sell_side.append(
-            f"外盘成本与比价锚：{g0['exchange']} {g0['name']} 报 {g0['price']} {g0['quote_unit']}{chg_s}"
+            f"同日外盘参照（{g0['data_as_of']}）{g0['exchange']} {g0['name']} 报 {g0['price']} {g0['quote_unit']}{chg_s}"
             + (f"，{p_note}。" if p_note else "。")
         )
 

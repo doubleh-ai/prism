@@ -59,6 +59,7 @@ async def reconcile_pending_judgments(
 ) -> int | Literal[False]:
     """Settle eligible judgments and optionally surface any failed attempt to the caller."""
     from . import futures_journal
+    from .futures_generic_research import missing_close_proof
 
     try:
         lease = manager.admit("market", persist_required=False)
@@ -73,23 +74,36 @@ async def reconcile_pending_judgments(
         # the global cap, and rotate past unresolved rows rather than repeatedly picking one table.
         global _reconcile_cursor
         with get_db() as db:
-            candidates = db.execute(
+            rows = db.execute(
                 """WITH pending AS (
-                       SELECT id, 'JM' AS symbol, saved_at, session, snapshot_json, choice_id
+                       SELECT id, 'JM' AS symbol, saved_at, session, as_of, snapshot_json, choice_id
                          FROM jm_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
                        UNION ALL
-                       SELECT id, symbol, saved_at, session, snapshot_json, choice_id
+                       SELECT id, symbol, saved_at, session, as_of, snapshot_json, choice_id
                          FROM futures_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
                      )
-                     SELECT id, symbol, saved_at FROM pending
-                      WHERE session != 'current' OR NOT EXISTS (
-                          SELECT 1 FROM json_each(CASE WHEN json_valid(snapshot_json)
+                     SELECT p.id, symbol, saved_at, as_of, choice_id,
+                            CASE WHEN choice_id IN ('close_up','close_down') THEN c.value END AS price_choice
+                       FROM pending p
+                       JOIN json_each(CASE WHEN json_valid(snapshot_json)
                               THEN snapshot_json ELSE '{}' END, '$.choices') c
-                           WHERE json_extract(c.value, '$.id') = choice_id AND json_extract(c.value, '$.baseline.target') > ?
-                      )
-                     ORDER BY (saved_at, id, symbol) <= (?, ?, ?), saved_at, id, symbol LIMIT ?""",
-                (current_time.date().isoformat(), *_reconcile_cursor, max(0, limit)),
-            ).fetchall()
+                         ON c.type='object' AND json_extract(c.value, '$.id')=choice_id
+                      WHERE session != 'current' OR coalesce(json_extract(c.value, '$.baseline.target'),'') <= ?
+                     ORDER BY (saved_at, p.id, symbol) <= (?, ?, ?), saved_at, p.id, symbol""",
+                (current_time.date().isoformat(), *_reconcile_cursor),
+            )
+            candidates = []
+            try:
+                for item in rows:
+                    if len(candidates) >= limit:
+                        break
+                    if item["price_choice"] and missing_close_proof(
+                        json.loads(item["price_choice"]), item["as_of"], item["saved_at"]
+                    ):
+                        continue
+                    candidates.append(item)
+            finally:
+                rows.close()
         for item in candidates:
             symbol = item["symbol"]
             table, _ = futures_journal._journal(symbol)
@@ -119,12 +133,10 @@ async def reconcile_pending_judgments(
                 choice = next((c for c in snapshot.get("choices", []) if c["id"] == row["choice_id"]), None)
                 if choice is None:
                     continue
-                tracked = {**choice, "tracking_started_at": row["saved_at"] if is_current else row["as_of"]}
-                outcome = {
-                    **(await engine.review(tracked, cutoff)),
-                    "as_of": cutoff.isoformat(),
-                    "auto_reconciled": True,
-                }
+                outcome = await futures_journal.review_at(
+                    engine, choice, row, cutoff, live=is_current and now is None
+                )
+                outcome["auto_reconciled"] = True
                 if outcome.get("status") in {"supported", "contradicted", "observed"}:
                     with get_db() as db:
                         updated = db.execute(
@@ -139,7 +151,9 @@ async def reconcile_pending_judgments(
                                     row["id"],
                                     symbol,
                                     outcome["status"],
-                                    current_time.isoformat(timespec="seconds"),
+                                    outcome["as_of"]
+                                    if is_current
+                                    else current_time.isoformat(timespec="seconds"),
                                 ),
                             )
                             settled_count += 1

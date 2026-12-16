@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta
 from math import isfinite
 from urllib.parse import urlsplit
 
-from . import futures_basis, futures_weekly
+from . import futures_basis, futures_global, futures_weekly
 
 # Each key compares observations of one actual series with a stable definition.
 # Forecasts and contract prices are intentionally excluded from survey comparisons.
@@ -117,6 +117,7 @@ def research_inputs(card):
     fund = dict(brief.get("fundamentals") or {})
     fund["rows"] = [r for r in (fund.get("rows") or []) if not r.get("stale")]
     brief["fundamentals"] = fund
+    inputs["global_linkage"] = futures_global.research_linkage(inputs)
     inputs["research_brief"] = brief
     return inputs
 

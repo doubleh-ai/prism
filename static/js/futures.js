@@ -317,13 +317,31 @@ function renderUniverse(data) {
             const barTrack = node('span', null, 'futures-tile-pct-track');
             const barFill = node('i');
             barFill.setAttribute('data-zone', pctZone(qp.pct_5y));
-            barFill.setAttribute('style', 'width:' + Math.max(4, Math.min(100, qp.pct_5y)) + '%');
+            barFill.setAttribute('style', 'width:' + (qp.pct_5y === 0 ? 0 : Math.max(4, Math.min(100, qp.pct_5y))) + '%');
             barTrack.append(barFill);
-            mini.append(barTrack, node('em', Math.round(qp.pct_5y) + '%分位'));
-            link.append(mini);
+            const spanTxt = qp.span_label || '历史';
+            if (isIsoDay(qp.percentiles_as_of)) {
+              mini.append(barTrack, node('em', spanTxt + ' ' + formatPctReading(qp.pct_5y) + '%分位'));
+              link.append(mini);
+            } else {
+              const warnP = node('span', '分位日期待核', 'futures-tile-tag');
+              warnP.setAttribute('data-tone', 'warn');
+              link.append(warnP);
+            }
           }
           const foot = node('div', null, 'futures-tile-foot');
-          const parityStr = qp.rmb_equiv != null ? ('折约 ' + qp.rmb_equiv + ' ' + qp.rmb_unit) : (qp.data_as_of || '时点待核');
+          const qDateTxt = formatQuoteTimestamp(qp.data_as_of, qp.quote_time);
+          const pctCutNote = (isIsoDay(qp.percentiles_as_of) && qp.percentiles_as_of !== qp.data_as_of)
+            ? ('分位截止 ' + qp.percentiles_as_of)
+            : '';
+          let parityStr = [qDateTxt, pctCutNote].filter(Boolean).join(' · ');
+          if (qp.rmb_equiv != null) {
+            parityStr = ['折约 ' + qp.rmb_equiv + ' ' + qp.rmb_unit, qDateTxt, pctCutNote].filter(Boolean).join(' · ');
+          } else if (qp.comparison_status === 'reference_only') {
+            parityStr = [qDateTxt, '关联参照', pctCutNote].filter(Boolean).join(' · ');
+          } else if (qp.reason) {
+            parityStr = [qDateTxt, qp.reason, pctCutNote].filter(Boolean).join(' · ');
+          }
           foot.append(node('span', parityStr, 'futures-tile-metrics'));
           if (Array.isArray(gb.domestic_symbols) && gb.domestic_symbols.length) {
             const domBadge = node('span', '联动 ' + gb.domestic_symbols.slice(0, 2).join('/'), 'futures-tile-tag');
@@ -429,7 +447,11 @@ function renderUniverse(data) {
   $('futures-search').oninput = draw;
   root.replaceChildren(overview);
   draw();
-  if (Array.isArray(data.global_benchmarks) && data.global_benchmarks.some(g => !g.quote_preview) && typeof fetch === 'function') {
+  if (
+    Array.isArray(data.global_benchmarks)
+    && data.global_benchmarks.some(g => !g.quote_preview || g.quote_preview.stale || !isIsoDay(g.quote_preview.data_as_of) || (g.quote_preview.fx && g.quote_preview.fx.status !== 'collected'))
+    && typeof fetch === 'function'
+  ) {
     fetch('/api/futures/global/quotes?bg=1', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).then(payload => {
       if (payload && Array.isArray(payload.benchmarks)) {
         data.global_benchmarks = payload.benchmarks;
@@ -718,55 +740,126 @@ function renderChainCanvas(card) {
   return wrap;
 }
 
+function isIsoDay(value) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function formatQuoteTimestamp(dataAsOf, quoteTime) {
+  if (isIsoDay(dataAsOf)) return quoteTime ? (dataAsOf + ' ' + quoteTime) : dataAsOf;
+  if (quoteTime) return '日期待核（仅报价时刻 ' + quoteTime + '）';
+  return '日期待核';
+}
+
+function formatPctReading(pct) {
+  return Number.isInteger(pct) ? String(pct) : String(Number(pct.toFixed(1)));
+}
+
+function comparisonStatusMeta(status) {
+  if (status === 'comparable') return ['同日可比', 'accent'];
+  if (status === 'conversion_only') return ['仅单边折算', 'neutral'];
+  if (status === 'reference_only') return ['产业链关联参照', 'neutral'];
+  return ['比价待核', 'warn'];
+}
+
+function formatFxMeta(fx, usdcnh) {
+  const rate = fx?.rate ?? fx?.price ?? usdcnh;
+  if (fx && fx.status === 'collected' && typeof rate === 'number' && Number.isFinite(rate)) {
+    const when = (fx.data_as_of || fx.quote_time) ? formatQuoteTimestamp(fx.data_as_of, fx.quote_time) : '';
+    return '离岸汇率 USD/CNH ' + rate + (when ? '（' + when + '）' : '');
+  }
+  if (fx && fx.reason) return '离岸汇率：' + fx.reason;
+  if (typeof usdcnh === 'number' && Number.isFinite(usdcnh)) return '离岸汇率 USD/CNH ' + usdcnh;
+  return '离岸汇率待核';
+}
+
 function renderGlobalLinkageCard(linkage) {
-  if (!linkage || linkage.status !== 'collected' || !Array.isArray(linkage.items) || !linkage.items.length) {
+  const items = Array.isArray(linkage?.items) ? linkage.items : [];
+  const spreads = Array.isArray(linkage?.cross_spreads) ? linkage.cross_spreads : [];
+  if (!linkage || linkage.status === 'not_applicable' || (!items.length && !spreads.length)) {
     return null;
   }
   const section = node('section', null, 'futures-card futures-global-linkage');
   const head = node('div', null, 'futures-global-linkage-head');
-  head.append(node('h3', '全球外盘锚与内外实时比价'));
-  if (linkage.usdcnh) {
-    head.append(node('span', '离岸汇率 USD/CNH ' + linkage.usdcnh, 'futures-meta'));
+  const headTitle = node('div', null, 'futures-global-row-title');
+  headTitle.append(node('h3', '全球外盘锚与同日比价参考'));
+  if (linkage.status === 'partial' || linkage.status === 'stale') {
+    const stPill = node('span', linkage.status === 'partial' ? '部分可用' : '较早/待刷新', 'futures-pill');
+    stPill.setAttribute('data-tone', 'warn');
+    headTitle.append(stPill);
   }
+  head.append(headTitle, node('span', formatFxMeta(linkage.fx, linkage.usdcnh), 'futures-meta'));
   section.append(head);
 
-  for (const item of linkage.items) {
+  for (const item of items) {
     const row = node('div', null, 'futures-margin-row futures-global-row');
     const top = node('div', null, 'futures-margin-head');
     const leftTitle = node('div', null, 'futures-global-row-title');
     const jumpLink = node('a', item.exchange + ' · ' + item.name + ' ↗', 'futures-chain-link');
     jumpLink.href = globalProductLink(item.code);
     leftTitle.append(jumpLink);
-    if (item.pct_5y != null) {
-      leftTitle.append(node('span', '近5年 ' + Math.round(item.pct_5y) + '%分位', 'futures-pill'));
+    const [statusLabel, statusTone] = comparisonStatusMeta(item.comparison_status);
+    const cmpPill = node('span', statusLabel, 'futures-pill');
+    cmpPill.setAttribute('data-tone', statusTone);
+    leftTitle.append(cmpPill);
+    if (typeof item.pct_5y === 'number' && Number.isFinite(item.pct_5y)) {
+      if (isIsoDay(item.percentiles_as_of)) {
+        const pSpan = item.span_label || '历史';
+        const pCut = item.percentiles_as_of !== item.data_as_of ? (' · 截止 ' + item.percentiles_as_of) : '';
+        leftTitle.append(node('span', pSpan + ' ' + formatPctReading(item.pct_5y) + '%分位' + pCut, 'futures-pill'));
+      } else {
+        const pWarn = node('span', '分位日期待核', 'futures-pill');
+        pWarn.setAttribute('data-tone', 'warn');
+        leftTitle.append(pWarn);
+      }
     }
     const rightVal = node('div', null, 'futures-global-row-quote');
-    rightVal.append(node('strong', item.price + ' ' + item.quote_unit));
-    const chgTxt = formatSignedPct(item.change_pct);
-    if (chgTxt) {
-      const chg = node('span', chgTxt, 'futures-tile-chg');
-      chg.setAttribute('data-dir', item.change_pct > 0 ? 'up' : item.change_pct < 0 ? 'down' : 'flat');
-      rightVal.append(chg);
+    if (typeof item.price === 'number' && Number.isFinite(item.price)) {
+      rightVal.append(node('strong', item.price + (item.quote_unit ? ' ' + item.quote_unit : '')));
+      const chgTxt = formatSignedPct(item.change_pct);
+      if (chgTxt) {
+        const chg = node('span', chgTxt, 'futures-tile-chg');
+        chg.setAttribute('data-dir', item.change_pct > 0 ? 'up' : item.change_pct < 0 ? 'down' : 'flat');
+        rightVal.append(chg);
+      }
+    } else {
+      rightVal.append(node('span', '报价待核', 'futures-meta'));
     }
     top.append(leftTitle, rightVal);
     row.append(top);
-    if (item.parity?.note) {
-      row.append(node('p', item.parity.note, 'futures-margin-hint'));
+    if (item.parity) {
+      let detail = item.parity.note || ('折算约 ' + item.parity.rmb_equiv + ' ' + item.parity.rmb_unit);
+      if (item.parity.spread_anchor != null && !String(detail).includes(String(item.parity.spread_anchor))) {
+        detail += '（对比基准锚 ' + item.parity.spread_anchor + ' ' + item.parity.rmb_unit + '）';
+      }
+      row.append(node('p', detail, 'futures-margin-hint'));
+    } else {
+      row.append(node('p', item.reason || '比价待核', 'futures-margin-hint'));
     }
-    const metaParts = [item.data_as_of, item.quote_time].filter(Boolean).join(' ');
+    const pctMeta = isIsoDay(item.percentiles_as_of) && item.percentiles_as_of !== item.data_as_of
+      ? ('分位截止 ' + item.percentiles_as_of)
+      : '';
+    const timeParts = [
+      '外盘 ' + formatQuoteTimestamp(item.data_as_of, item.quote_time),
+      pctMeta,
+      item.domestic_as_of ? ('国内日线 ' + item.domestic_as_of) : '',
+      item.stale && item.reason && item.parity ? item.reason : '',
+    ].filter(Boolean);
     const srcRow = node('p', null, 'futures-meta');
-    if (metaParts) srcRow.append(metaParts + ' · ');
-    srcRow.append(sourceLink(item.source));
+    srcRow.append(timeParts.join(' · ') + ' · ', sourceLink(item.source));
     row.append(srcRow);
     section.append(row);
   }
 
-  for (const sp of linkage.cross_spreads || []) {
+  for (const sp of spreads) {
     const spRow = node('div', null, 'futures-margin-row futures-global-spread');
     const spTop = node('div', null, 'futures-margin-head');
-    spTop.append(node('strong', sp.label), node('span', sp.value, 'futures-margin-val'));
+    spTop.append(node('strong', sp.label), node('span', sp.value != null ? sp.value : (sp.reason || '待核'), 'futures-margin-val'));
     spRow.append(spTop);
-    if (sp.hint) spRow.append(node('p', sp.hint, 'futures-meta'));
+    const legMeta = Array.isArray(sp.legs) && sp.legs.length
+      ? sp.legs.map(l => l.code + ' ' + formatQuoteTimestamp(l.data_as_of, l.quote_time)).join(' / ')
+      : '';
+    const hintText = [legMeta, sp.value == null && sp.reason ? sp.reason : sp.hint].filter(Boolean).join(' · ');
+    if (hintText) spRow.append(node('p', hintText, 'futures-meta'));
     section.append(spRow);
   }
   return section;
@@ -1174,23 +1267,34 @@ function renderGlobalCard(card) {
   const exchPill = node('span', card.exchange + ' 24h 全球基准', 'futures-pill');
   exchPill.setAttribute('data-tone', 'accent');
   tags.append(exchPill);
+  const [cmpHeroLabel, cmpHeroTone] = comparisonStatusMeta(card.comparison_status);
+  const cmpHeroPill = node('span', cmpHeroLabel, 'futures-pill');
+  cmpHeroPill.setAttribute('data-tone', cmpHeroTone);
+  tags.append(cmpHeroPill);
   if (card.archetype_label) tags.append(node('span', card.archetype_label, 'futures-pill'));
-  if (card.usdcnh) tags.append(node('span', '离岸汇率 USD/CNH ' + card.usdcnh, 'futures-pill'));
+  tags.append(node('span', formatFxMeta(card.fx, card.usdcnh), 'futures-pill'));
   hero.append(tags);
 
   if (card.role_note) {
     hero.append(node('h2', card.role_note, 'futures-causal-headline'));
   }
   if (card.parity?.note) {
-    hero.append(node('p', '内外盘折算参考：' + card.parity.note, 'futures-causal-explain'));
+    hero.append(node('p', '单边折算参考：' + card.parity.note, 'futures-causal-explain'));
+  } else if (card.reason) {
+    hero.append(node('p', '折算状态：' + card.reason, 'futures-causal-explain'));
   }
 
-  const pct5 = card.percentiles?.close_pct_5y;
-  if (typeof pct5 === 'number' && Number.isFinite(pct5)) {
+  const pctObj = card.percentiles || {};
+  const pct5 = pctObj.close_pct_5y;
+  const pctDate = pctObj.data_as_of;
+  const spanLabel = pctObj.span_label || '历史';
+  const quoteDay = card.live_quote ? card.live_quote.data_as_of : card.market?.data_as_of;
+  const quoteTime = card.live_quote ? card.live_quote.quote_time : card.market?.values?.quote_time;
+  if (typeof pct5 === 'number' && Number.isFinite(pct5) && isIsoDay(pctDate)) {
     const thermoGrid = node('div', null, 'futures-thermometers');
     const box = node('div', null, 'futures-thermo');
     const top = node('div', null, 'futures-thermo-head');
-    top.append(node('span', '近 5 年外盘价格历史分位', 'futures-thermo-label'), node('strong', pct5 + '% 分位'));
+    top.append(node('span', spanLabel + '外盘价格历史分位', 'futures-thermo-label'), node('strong', formatPctReading(pct5) + '% 分位'));
     const track = node('div', null, 'futures-thermo-track');
     const fill = node('span', null, 'futures-thermo-fill');
     const pct = Math.max(0, Math.min(100, Number(pct5) || 0));
@@ -1200,15 +1304,37 @@ function renderGlobalCard(card) {
     pin.setAttribute('style', 'left:' + pct + '%');
     track.append(fill, pin);
     const scale = node('div', null, 'futures-thermo-scale');
-    scale.append(node('span', '0% 五年低位'), node('em', pct + '% 分位'), node('span', '100% 五年高位'));
-    box.append(top, track, scale);
+    scale.append(node('span', '0% ' + spanLabel + '低位'), node('em', formatPctReading(pct5) + '% 分位'), node('span', '100% ' + spanLabel + '高位'));
+    const cmpDateLine = (!isIsoDay(quoteDay) || quoteDay !== pctDate)
+      ? ('报价时点 ' + formatQuoteTimestamp(quoteDay, quoteTime) + ' · 分位样本截止 ' + pctDate)
+      : ('报价与分位截止 ' + pctDate);
+    box.append(top, track, scale, node('p', cmpDateLine, 'futures-meta'));
     thermoGrid.append(box);
     hero.append(thermoGrid);
+  } else if (pct5 != null && !isIsoDay(pctDate)) {
+    hero.append(node('p', '历史分位缺少有效截止日期，分位待核。', 'futures-meta'));
+  } else {
+    const nBars = card.market?.values?.bars?.length || 0;
+    hero.append(node(
+      'p',
+      nBars > 0 && nBars < 20
+        ? ('历史日线仅 ' + nBars + ' 交易日（不足 20 日门槛），暂不计算历史分位。')
+        : '历史日线样本不足 20 交易日，暂不计算历史分位。',
+      'futures-meta'
+    ));
   }
   panels.append(hero);
 
-  const market = observation('外盘连续日线与实时盘口', card.market, (section, values) => {
-    const timeMeta = [values.series_symbol, values.quote_time ? ('北京时间 ' + values.quote_time + ' 刷新') : ''].filter(Boolean).join(' · ');
+  const market = observation('外盘连续日线与公开盘口', card.market, (section, values) => {
+    const mktDateTxt = isIsoDay(card.market?.data_as_of)
+      ? ('数据日 ' + card.market.data_as_of)
+      : formatQuoteTimestamp(card.market?.data_as_of, values.quote_time);
+    const timeMeta = [
+      values.series_symbol,
+      mktDateTxt,
+      isIsoDay(card.market?.data_as_of) && values.quote_time ? ('报价时刻 ' + values.quote_time) : '',
+      isIsoDay(pctDate) && pctDate !== card.market?.data_as_of ? ('分位样本截止 ' + pctDate) : '',
+    ].filter(Boolean).join(' · ');
     section.append(node('p', timeMeta, 'futures-meta'));
     const priceHero = node('div', null, 'futures-price');
     const headline = node('div');
@@ -1293,22 +1419,33 @@ function renderGlobalCard(card) {
   const leftCol = node('div', null, 'futures-panel-group');
   leftCol.append(node('h2', '国内联动与跨市价差', 'futures-section-title'));
   const peersCard = node('section', null, 'futures-card');
-  peersCard.append(node('h3', '对应国内期货品种与内外比价'));
+  peersCard.append(node('h3', '国内关联品种与同日比价核对'));
   if (Array.isArray(card.domestic_peers) && card.domestic_peers.length) {
     for (const dp of card.domestic_peers) {
       const row = node('div', null, 'futures-margin-row');
       const top = node('div', null, 'futures-margin-head');
+      const pWrap = node('div', null, 'futures-global-row-title');
       const pLink = node('a', dp.name + ' (' + dp.symbol + ') ↗', 'futures-chain-link');
       pLink.href = productLink(dp.symbol);
-      top.append(pLink);
+      const [dpLabel, dpTone] = comparisonStatusMeta(dp.comparison_status);
+      const dpPill = node('span', dpLabel, 'futures-pill');
+      dpPill.setAttribute('data-tone', dpTone);
+      pWrap.append(pLink, dpPill);
+      top.append(pWrap);
       if (dp.close != null) {
         const chgTxt = formatSignedPct(dp.change_pct);
-        top.append(node('span', '国内收盘 ' + dp.close + (chgTxt ? ' (' + chgTxt + ')' : ''), 'futures-margin-val'));
+        const unitStr = dp.quote_unit ? (' ' + dp.quote_unit) : '';
+        const dateStr = dp.domestic_as_of ? (' · ' + dp.domestic_as_of) : '';
+        top.append(node('span', '国内收盘 ' + dp.close + unitStr + (chgTxt ? ' (' + chgTxt + ')' : '') + dateStr, 'futures-margin-val'));
       } else {
-        top.append(node('span', '点击进入国内品种页核验', 'futures-meta'));
+        top.append(node('span', '国内日线待核', 'futures-meta'));
       }
       row.append(top);
-      if (dp.parity_note) row.append(node('p', dp.parity_note, 'futures-margin-hint'));
+      let peerHint = dp.parity_note || dp.reason || '比价待核';
+      if (dp.parity?.spread_anchor != null && !String(peerHint).includes(String(dp.parity.spread_anchor))) {
+        peerHint += '（对比基准锚 ' + dp.parity.spread_anchor + ' ' + dp.parity.rmb_unit + '）';
+      }
+      row.append(node('p', peerHint, 'futures-margin-hint'));
       peersCard.append(row);
     }
   } else {
@@ -1317,9 +1454,13 @@ function renderGlobalCard(card) {
   for (const sp of card.cross_spreads || []) {
     const spRow = node('div', null, 'futures-margin-row');
     const spTop = node('div', null, 'futures-margin-head');
-    spTop.append(node('strong', sp.label), node('span', sp.value, 'futures-margin-val'));
+    spTop.append(node('strong', sp.label), node('span', sp.value != null ? sp.value : (sp.reason || '待核'), 'futures-margin-val'));
     spRow.append(spTop);
-    if (sp.hint) spRow.append(node('p', sp.hint, 'futures-meta'));
+    const legMeta = Array.isArray(sp.legs) && sp.legs.length
+      ? sp.legs.map(l => l.code + ' ' + formatQuoteTimestamp(l.data_as_of, l.quote_time)).join(' / ')
+      : '';
+    const hintText = [legMeta, sp.value == null && sp.reason ? sp.reason : sp.hint].filter(Boolean).join(' · ');
+    if (hintText) spRow.append(node('p', hintText, 'futures-meta'));
     peersCard.append(spRow);
   }
   leftCol.append(peersCard);
@@ -1426,24 +1567,32 @@ async function load(background = false) {
       renderCard(data);
       if (typeof window !== 'undefined' && window.PrismFuturesCopilot) {
         const prod = data.product || {};
-        const pct5 = data.percentiles?.close_pct_5y;
+        const pctObj = data.percentiles || {};
+        const pct5 = pctObj.close_pct_5y;
+        const pctTxt = (typeof pct5 === 'number' && Number.isFinite(pct5))
+          ? ((pctObj.span_label || '近5年') + ' ' + formatPctReading(pct5) + '% 分位' + (isIsoDay(pctObj.data_as_of) ? ('（截止 ' + pctObj.data_as_of + '）') : ''))
+          : '';
         const headline = data.causal_view?.headline || '';
         window.PrismFuturesCopilot.setContext({
           surface: 'futures_detail',
           symbol: prod.symbol || symbol,
           name: prod.name || symbol,
-          summary: [pct5 != null ? ('近5年 ' + pct5 + '% 分位') : '', headline].filter(Boolean).join(' · ')
+          summary: [pctTxt, headline].filter(Boolean).join(' · ')
         });
       }
     } else if (globalSymbol) {
       renderGlobalCard(data);
       if (typeof window !== 'undefined' && window.PrismFuturesCopilot) {
-        const pct5 = data.percentiles?.close_pct_5y;
+        const pctObj = data.percentiles || {};
+        const pct5 = pctObj.close_pct_5y;
+        const pctTxt = (typeof pct5 === 'number' && Number.isFinite(pct5) && isIsoDay(pctObj.data_as_of))
+          ? ((pctObj.span_label || '历史') + ' ' + formatPctReading(pct5) + '% 分位（截止 ' + pctObj.data_as_of + '）')
+          : '';
         window.PrismFuturesCopilot.setContext({
           surface: 'futures_global_detail',
           symbol: data.symbol || ('HF_' + globalSymbol),
           name: data.name || globalSymbol,
-          summary: [data.exchange_name || data.exchange, pct5 != null ? ('近5年 ' + pct5 + '% 分位') : '', data.role_note || ''].filter(Boolean).join(' · ')
+          summary: [data.exchange_name || data.exchange, pctTxt, data.role_note || ''].filter(Boolean).join(' · ')
         });
       }
     } else {
@@ -1500,7 +1649,7 @@ const OVERVIEW_TOUR_STEPS = [
   {
     sel: '#futuresCopilotLauncher, #futuresCopilotShell .copilot-hd, #futuresRailAgentBtn, #futuresTopbarAgentBtn',
     title: '跨模块随行 Agent',
-    text: '点击底部浮岛或按 ⌘K 唤起 Agent，期货与股票工作区共享当前会话，Agent 会关联当前品种。若账号已开通「多席位投研顾问团」，输入 @ 或点击「@ 席位」即可直接点名 @司南 或 @投委会，并可在下拉框切换「投研团队引擎」与「单模型直连」。在 Agent 设置中可切换入口并配置投研画像、仓位盯盘和模型偏好。',
+    text: '点击底部浮岛或按 ⌘K 唤起 Agent，期货与股票工作区共享当前会话，Agent 会关联当前品种。若账号已开通「多席位投研顾问团」，输入 @ 或点击「@ 席位」即可直接点名 @司南 或 @投委会，并可在下拉框切换「投研团队引擎」与「单模型直连」。在 Agent 设置中可切换入口、配置投研画像和仓位盯盘，分开查看单模型请求和团队轮次。',
     note: '随时点击右上角「?」可再次打开本指引。',
   },
 ];
@@ -1520,8 +1669,8 @@ const DETAIL_TOUR_STEPS = [
   },
   {
     sel: '.futures-fund-research, .futures-global-linkage',
-    title: '买方 vs 卖方基本面研究 & 内外盘实时比价',
-    text: '在基本面顶部提炼「卖方主流共识（供需平衡表与成本估值）」与「买方交易预期差（多空抓手与抢跑计价）」，支持一键触发 AI 深度研判（7日缓存），并实时对照外盘基准折人民币比价与近 30 日机构研报脉络。',
+    title: '买方 vs 卖方基本面研究 & 内外盘四态同日比价',
+    text: '在基本面顶部提炼「卖方主流共识（供需平衡表与成本估值）」与「买方交易预期差（多空抓手与抢跑计价）」，支持一键触发 AI 深度研判（7日缓存），并按外盘报价日期、分位实际样本跨度/截止日与离岸汇率时效展示四态比价及近 30 日机构研报脉络。',
     note: null,
   },
   {
@@ -1545,7 +1694,7 @@ const DETAIL_TOUR_STEPS = [
   {
     sel: '#journal-study',
     title: '我的判断账本与单项查证',
-    text: '页面底部集中沉淀你的历史判断与自动对账记录；如需单独核验某项细分指标或查看历史回放时点，展开「自定义单项指标查证」即可。',
+    text: '页面底部集中沉淀你的历史判断与自动对账记录（通用收盘判断须分别核验基准日与目标日上海时间 16:00 起采集的日线，盘中报价仅供参考；缺基线采集凭据的历史记录会单列「原依据不可核验」且不计入胜率）；如需单独核验某项细分指标或查看历史回放时点，展开「自定义指标核对与回放查证」即可。',
     note: '随时点击顶栏右上角「?」可重看本页指引。',
   },
   OVERVIEW_TOUR_STEPS.at(-1),

@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import database, futures, futures_panel
+from . import database, futures, futures_generic_research, futures_panel
 from .auth import require_account_context, require_auth
 from .database import check_rate_limit, get_db
 
@@ -90,6 +90,8 @@ def _format_futures_row(row, symbol: str) -> dict | None:
     else:
         rule_summary = str(choice.get("summary") or "")
     review = _decode_json(row["review_json"]) if row["review_json"] else None
+    if review is None:
+        review = futures_generic_research.missing_close_proof(choice, row["as_of"], row["saved_at"])
     status = review.get("status") if isinstance(review, dict) else "pending"
     return {
         "id": row["id"],
@@ -103,7 +105,9 @@ def _format_futures_row(row, symbol: str) -> dict | None:
         "question": str(doc.get("question") or ""),
         "choice_label": str(choice.get("label") or ""),
         "rule_summary": rule_summary,
-        "status": status if status in {"supported", "contradicted", "observed"} else "pending",
+        "status": status
+        if status in {"supported", "contradicted", "observed", "unverifiable"}
+        else "pending",
         "review": review,
         "href": f"/futures?symbol={symbol}",
     }
@@ -168,7 +172,7 @@ def collect_user_journal_in_tx(db, owner: str, *, limit: int = 80) -> tuple[dict
     items.sort(key=lambda item: str(item.get("saved_at") or ""), reverse=True)
     items = items[:limit]
 
-    counts = {"supported": 0, "contradicted": 0, "observed": 0, "pending": 0}
+    counts = {"supported": 0, "contradicted": 0, "observed": 0, "pending": 0, "unverifiable": 0}
     futures_count = 0
     equity_count = 0
     for item in items:
@@ -185,6 +189,8 @@ def collect_user_journal_in_tx(db, owner: str, *, limit: int = 80) -> tuple[dict
         bias_hint = "近期证伪触发次数高于印证次数，建议收紧追涨分位阈值并预留更明确的安全边际。"
     elif decided >= 3 and win_rate is not None and win_rate >= 65.0:
         bias_hint = "近期已对账判断印证率较高，继续保持预设失效线与周期纪律。"
+    elif counts["unverifiable"] and not counts["pending"]:
+        bias_hint = "原收盘基线缺少可核实的采集证据，相关判断保留在账本中，不计入印证率。"
     elif len(items) > 0:
         bias_hint = "已有在途跟踪判断，建议结合最新基差、量价或财报披露验证预设失效条件。"
     else:
@@ -199,6 +205,7 @@ def collect_user_journal_in_tx(db, owner: str, *, limit: int = 80) -> tuple[dict
         "contradicted": counts["contradicted"],
         "observed": counts["observed"],
         "pending": counts["pending"],
+        "unverifiable": counts["unverifiable"],
         "win_rate_pct": win_rate,
         "bias_hint": bias_hint,
     }

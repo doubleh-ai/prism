@@ -244,6 +244,10 @@ def resolve(purpose, *, explicit_model=None):
     return model_id, {**model, "_model_purpose": purpose}, route
 
 
+def route_daily_limit(route):
+    return route.get("daily_calls_max", 1000)
+
+
 def reserve(purpose, actor, request_id, model_id, *, expected_route_version, minimum_available=1):
     _require_purpose(purpose)
     if type(minimum_available) is not int or minimum_available not in {1, 2}:
@@ -270,7 +274,7 @@ def reserve(purpose, actor, request_id, model_id, *, expected_route_version, min
             ).fetchone()[0]
             user_quota = _read_user_quota_in_tx(db, actor)
             if not user_quota["unlimited_quota"]:
-                if count + minimum_available > route.get("daily_calls_max", 1000):
+                if count + minimum_available > route_daily_limit(route):
                     raise HTTPException(429, "该用途已达到每日模型请求上限")
                 u_daily = user_quota["daily_calls_limit"]
                 if u_daily is not None:

@@ -3,6 +3,7 @@
 from datetime import date
 from itertools import accumulate, pairwise
 from math import isfinite, log, sqrt
+from operator import itemgetter
 from statistics import median
 
 _DAYS_COMMON = (0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
@@ -44,32 +45,26 @@ def _parse_iso_year_yday(raw: str) -> tuple[int, int]:
     return parsed.year, (parsed - date(parsed.year, 1, 1)).days + 1
 
 
-def _bars_cache_key(bars: list[dict]) -> tuple | None:
-    if not isinstance(bars, list) or len(bars) < 20:
+def _valid_interest(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0
+
+
+def _bars_cache_key(window: list[dict]) -> tuple | None:
+    """Take immutable columns. List identities and sparse samples miss revised bars."""
+    try:
+        days = tuple(map(itemgetter("date"), window))
+        closes = tuple(map(itemgetter("close"), window))
+        interest = tuple(b.get("open_interest") for b in window)
+    except (KeyError, TypeError, AttributeError):
         return None
-    first, mid, prev, last = bars[0], bars[len(bars) // 2], bars[-2], bars[-1]
-    if not (
-        isinstance(first, dict)
-        and isinstance(mid, dict)
-        and isinstance(prev, dict)
-        and isinstance(last, dict)
+    # In particular True == 1 in a tuple key, but a boolean is not a price or position.
+    if (
+        set(map(type, days)) != {str}
+        or not set(map(type, closes)) <= {int, float}
+        or not set(map(type, interest)) <= {int, float, type(None)}
     ):
         return None
-    return (
-        id(bars),
-        len(bars),
-        first.get("date"),
-        first.get("close"),
-        mid.get("date"),
-        mid.get("close"),
-        prev.get("date"),
-        prev.get("close"),
-        prev.get("open_interest"),
-        last.get("date"),
-        last.get("open"),
-        last.get("close"),
-        last.get("open_interest"),
-    )
+    return days, closes, interest
 
 
 def _smooth(values, period, weight):
@@ -277,12 +272,13 @@ def _day_distance(d1: date, d2: date) -> int:
 
 def percentiles(bars: list[dict]) -> dict:
     """Compute up to 5-year (~1250 trading days) historical & seasonal percentiles without guessing."""
-    cache_key = _bars_cache_key(bars)
+    if not bars or len(bars) < 20:
+        return {}
+    cache_key = _bars_cache_key(bars[-1250:])
     if cache_key is not None:
         cached = _PERCENTILES_CACHE.get(cache_key)
         if cached is not None:
             return dict(cached)
-
     valid = [
         b
         for b in (bars or [])
@@ -332,22 +328,11 @@ def percentiles(bars: list[dict]) -> dict:
         ]
     vol_pct_rank = _empirical_percentile_clean(vol_series, vol_series[-1]) if len(vol_series) >= 20 else None
 
-    oi_series = [
-        float(b["open_interest"])
-        for b in window
-        if isinstance(b.get("open_interest"), (int, float))
-        and not isinstance(b.get("open_interest"), bool)
-        and isfinite(b["open_interest"])
-        and b["open_interest"] > 0
-    ]
+    oi_series = [float(b["open_interest"]) for b in window if _valid_interest(b.get("open_interest"))]
     latest_oi = window[-1].get("open_interest")
     oi_pct_rank = (
         _empirical_percentile_clean(oi_series, float(latest_oi))
-        if isinstance(latest_oi, (int, float))
-        and not isinstance(latest_oi, bool)
-        and isfinite(latest_oi)
-        and latest_oi > 0
-        and len(oi_series) >= 20
+        if _valid_interest(latest_oi) and len(oi_series) >= 20
         else None
     )
 
@@ -365,7 +350,8 @@ def percentiles(bars: list[dict]) -> dict:
         "volatility20_pct_rank": vol_pct_rank,
         "open_interest_pct_rank": oi_pct_rank,
     }
-    if cache_key is not None:
+    # If a gap pulled an earlier row into the window, the raw tail alone is not a key.
+    if cache_key is not None and len(valid) == len(bars):
         if len(_PERCENTILES_CACHE) >= _PERCENTILES_CACHE_MAX:
             _PERCENTILES_CACHE.pop(next(iter(_PERCENTILES_CACHE)))
         _PERCENTILES_CACHE[cache_key] = result

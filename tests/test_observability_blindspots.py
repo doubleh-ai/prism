@@ -56,7 +56,7 @@ async def test_futures_page_supplies_account_for_standalone_diagnostics(client, 
     response = await client.get(f"/futures{query}", cookies=auth_cookies)
     assert response.status_code == 200
     assert 'id="futures-content" data-account="testuser"' in response.text
-    assert 'src="/static/js/app.diagnostics.js?v=253" defer' in response.text
+    assert 'src="/static/js/app.diagnostics.js?v=258" defer' in response.text
     assert response.headers["Cache-Control"] == "no-store"
 
 
@@ -525,7 +525,7 @@ async def test_admin_mcp_ops_requires_ops_auth_and_reports_categories(
     assert response.status_code == 200
     payload = response.json()
     assert payload["token_configured"] is True
-    assert payload["totals"]["sensor_count"] == len(payload["sensors"]) == 23
+    assert payload["totals"]["sensor_count"] == len(payload["sensors"]) == 24
     assert {sensor["category"] for sensor in payload["sensors"]} == {
         "equity",
         "futures",

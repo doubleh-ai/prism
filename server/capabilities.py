@@ -1417,7 +1417,7 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
                 f"取得 {len(bars)} 根 K 线" + ("（使用已过期缓存）" if stale else ""),
             )
         return (
-            {"value": value.model_dump(), "stale": stale},
+            {"value": value.model_dump(exclude={"quarterly_filings"}), "stale": stale},
             target,
             "已取得平台数据" + ("（备用过期数据）" if stale else ""),
         )
