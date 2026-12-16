@@ -94,12 +94,17 @@
     if (!document.hidden) fresh.slice(0, 3).reverse().forEach(showLiveToast);
   }
 
+  function accountName() {
+    var badge = document.getElementById('futuresUserBadge');
+    return (window.App && window.App.user) || (badge && badge.textContent.trim()) || '';
+  }
+
   function api(url, opts) {
     opts = Object.assign({ credentials: 'same-origin', cache: 'no-store' }, opts || {});
     var headers = Object.assign({ 'X-Requested-With': 'XMLHttpRequest' }, opts.headers || {});
     var method = String(opts.method || 'GET').toUpperCase();
-    if (method !== 'GET' && method !== 'HEAD') {
-      var u = (window.App && window.App.user) || (document.getElementById('futuresUserBadge') && document.getElementById('futuresUserBadge').textContent.trim()) || '';
+    if (url === '/api/user/model-settings' || (method !== 'GET' && method !== 'HEAD')) {
+      var u = accountName();
       if (u && !headers['X-Prism-Account']) headers['X-Prism-Account'] = u;
     }
     opts.headers = headers;
@@ -785,7 +790,7 @@
   };
 
   /* ── Global Per-User Model Preference, Quota & Spend Dialog (shared by /prism & /futures) ── */
-  var umState = { data: null, saving: false, status: '状态待读取' };
+  var umState = { data: null, saving: false, serial: 0, stale: false, status: '状态待读取' };
 
   function ensureUserModelDialog() {
     var dlg = document.getElementById('userModelDialog');
@@ -797,9 +802,9 @@
     dlg.innerHTML =
       '<header class="persona-dialog__hd">' +
         '<div class="persona-dialog__hd-copy">' +
-          '<span class="persona-dialog__kicker">GLOBAL MODEL & QUOTA · 全局模型与配额账本</span>' +
-          '<h2 id="userModelDialogTitle">全局默认模型与个人开销</h2>' +
-          '<p>设置跨板块（行情、期货、随行 Agent）生效的默认模型，并实时查看个人配额与本月开销</p>' +
+          '<span class="persona-dialog__kicker">我的账号</span>' +
+          '<h2 id="userModelDialogTitle">默认模型与用量</h2>' +
+          '<p>行情和期货共用模型偏好。用量按北京时间统计。</p>' +
         '</div>' +
         '<button type="button" class="copilot-icon-btn" onclick="window.PrismUserModel.close()" aria-label="关闭模型与配额窗口">✕</button>' +
       '</header>' +
@@ -811,36 +816,79 @@
     return dlg;
   }
 
+  function umMoney(n, unit) {
+    if (n == null || !Number.isFinite(n)) return '待计量';
+    if (n > 0 && n < 0.000001) return '&lt;' + unit + '0.000001';
+    return unit + n.toLocaleString('en-US', { maximumFractionDigits: 6 });
+  }
+
+  function umEstimate(row) {
+    var known = row.cost_usd == null ? '待计量' :
+      '估算 ' + umMoney(row.cost_usd, '$') + ' · ' + (row.input_tokens + row.output_tokens) + ' token';
+    return known + (row.unknown_calls ? ' · ' + row.unknown_calls + ' 笔未核清' : '');
+  }
+
+  function umCard(title, value, note) {
+    return '<div class="um-kpi-card"><span>' + title + '</span><strong>' + value +
+      '</strong><small>' + note + '</small></div>';
+  }
+
+  function umTeam(team) {
+    if (team && team.status === 'disabled') return '';
+    function validPeriod(row) {
+      return row && row.month && [row.today_turns, row.turns, row.calls, row.pending_calls,
+        row.estimated_calls, row.legacy_turns, row.confirmed_cny, row.held_cny].every(Number.isFinite);
+    }
+    if (!team || team.status !== 'available' || !team.as_of || !validPeriod(team.current) ||
+        !Array.isArray(team.prior_holds) || !team.prior_holds.every(validPeriod)) {
+      return '<p class="um-notice" role="status">团队顾问用量暂不可达（不推算余量）</p>';
+    }
+    var m = team.current;
+    function pending(row) {
+      return row.pending_calls + ' 笔待核 · 占额 ' + umMoney(row.held_cny, '¥') +
+        (row.estimated_calls ? '（含估算 ' + row.estimated_calls + ' 笔）' : '');
+    }
+    return '<div class="um-section-hd"><b>团队顾问</b><small>按开轮月 · ' +
+      esc(formatShortTime(team.as_of)) + '</small></div><div class="um-kpi-grid">' +
+      umCard('今日提问', m.today_turns + ' 轮', team.daily_turns_limit == null ?
+        '未设个人轮次上限' : '每日上限 ' + team.daily_turns_limit + ' 轮') +
+      umCard(esc(m.month) + ' 提问', m.turns + ' 轮', '底层请求 ' + m.calls + ' 次' +
+        (m.legacy_turns ? ' · 另有 ' + m.legacy_turns + ' 轮无请求明细' : '')) +
+      umCard('本月已确认费用', umMoney(m.confirmed_cny, '¥'), pending(m) +
+        (team.monthly_budget_cny == null ? '' : ' · 团队月预算 ' + umMoney(team.monthly_budget_cny, '¥'))) +
+      '</div>' + team.prior_holds.map(function (row) {
+        return '<p class="um-notice">' + esc(row.month) + ' · ' + pending(row) +
+          ' · 当月已确认 ' + umMoney(row.confirmed_cny, '¥') + '</p>';
+      }).join('');
+  }
+
   function renderUserModelBody() {
     var body = document.getElementById('userModelDialogBody');
     if (!body) return;
     var d = umState.data;
+    var retry = '<button type="button" class="um-retry" onclick="window.PrismUserModel.refresh()">重新读取</button>';
     if (!d) {
-      body.innerHTML = '<div class="radar-empty">暂无配额数据，请稍后重试。</div>';
+      body.innerHTML = '<div class="radar-empty" role="alert">' + esc(umState.status) + ' ' + retry + '</div>';
       return;
     }
-    var q = d.quota || {};
-    var u = d.usage || {};
-    var td = u.today || { calls: 0, cost_usd: 0, cost_cny: 0, input_tokens: 0, output_tokens: 0 };
-    var mo = u.month || { calls: 0, cost_usd: 0, cost_cny: 0, input_tokens: 0, output_tokens: 0 };
+    var q = d.quota;
+    var u = d.usage;
+    var td = u.today;
+    var mo = u.month;
     var models = Array.isArray(d.available_models) ? d.available_models : [];
     var pref = d.preferred_model || '';
-
-    var quotaMainHtml = q.unlimited
-      ? '<strong class="um-unlimited">∞ 无上限</strong><small>特权账号 · 不受日调用与月度预算硬限制（仍透明记录开销）</small>'
-      : (
-          '<strong>' + Number(q.daily_calls_used || 0) + ' / ' + Number(q.effective_daily_calls_limit || 200) + ' 次</strong>' +
-          '<small>' +
-            (q.daily_calls_limit ? '专属每日限额' : '跟随全站每日限额') +
-            (q.monthly_budget_usd != null ? (' · 月预算 $' + Number(q.monthly_budget_usd).toFixed(2)) : ' · 月预算无上限') +
-          '</small>'
-        );
-
-    var progressHtml = '';
-    if (!q.unlimited && q.effective_daily_calls_limit) {
-      var pct = Math.min(100, Math.round((Number(q.daily_calls_used || 0) / Number(q.effective_daily_calls_limit)) * 100));
-      progressHtml = '<div class="um-progress"><i style="width:' + pct + '%"></i></div>';
-    }
+    var limits = q.unlimited ? '个人不限额' :
+      (q.daily_calls_limit == null ? '未设个人日限' : '个人日限 ' + q.daily_calls_limit + ' 次');
+    var platform = q.unlimited ? '该账号豁免共享日限' : '研究路由共享日限 ' + q.platform_daily_calls_limit + ' 次';
+    var usageHtml = (umState.stale ? '<p role="alert" class="um-notice">刷新失败，显示上次数据。' + retry + '</p>' : '') +
+      '<div class="um-section-hd"><b>我的单模型请求</b><small>' + esc(formatShortTime(u.as_of)) + '</small></div>' +
+      '<div class="um-kpi-grid">' +
+      umCard('今日', td.calls + ' 次', umEstimate(td)) +
+      umCard('本月', mo.calls + ' 次', umEstimate(mo)) +
+      umCard('个人限制', limits, q.monthly_budget_usd == null ? '未设个人月预算' : '月预算 ' + umMoney(q.monthly_budget_usd, '$')) +
+      '</div><p class="um-platform">平台 · ' + platform + '</p>' + (u.prior_unknown || []).map(function (row) {
+        return '<p class="um-notice">' + esc(row.month) + ' · ' + row.unknown_calls + ' 笔未核清</p>';
+      }).join('') + umTeam(d.team_usage);
 
     var cardsHtml =
       '<button type="button" class="um-model-card' + (!pref ? ' active' : '') + '" onclick="window.PrismUserModel.selectModel(\'\')">' +
@@ -863,21 +911,16 @@
     var byModel = Array.isArray(u.by_model_month) ? u.by_model_month : [];
     var breakdownHtml = byModel.length
       ? '<div class="um-breakdown">' +
-          '<div class="um-section-lbl">本月各模型调用明细</div>' +
+          '<div class="um-section-lbl">本月单模型明细</div>' +
           '<div class="um-breakdown-list">' +
             byModel.map(function (b) {
-              return '<div class="um-breakdown-row"><code>' + esc(b.model_id) + '</code><span>' + Number(b.calls || 0) + ' 次 · $' + Number(b.cost_usd || 0).toFixed(4) + '</span></div>';
+              return '<div class="um-breakdown-row"><code>' + esc(b.model_id) + '</code><span>' + b.calls + ' 次 · ' + umEstimate(b) + '</span></div>';
             }).join('') +
           '</div>' +
         '</div>'
       : '';
 
-    body.innerHTML =
-      '<div class="um-kpi-grid">' +
-        '<div class="um-kpi-card"><span>我的配额级别</span>' + quotaMainHtml + progressHtml + '</div>' +
-        '<div class="um-kpi-card"><span>今日调用与估算开销</span><strong>$' + Number(td.cost_usd || 0).toFixed(4) + '</strong><small>约 ¥' + Number(td.cost_cny || 0).toFixed(2) + ' · 今日 ' + Number(td.calls || 0) + ' 次</small></div>' +
-        '<div class="um-kpi-card"><span>本月累计估算开销</span><strong>$' + Number(mo.cost_usd || 0).toFixed(4) + '</strong><small>约 ¥' + Number(mo.cost_cny || 0).toFixed(2) + ' · 共 ' + Number(mo.calls || 0) + ' 次</small></div>' +
-      '</div>' +
+    body.innerHTML = usageHtml +
       '<div class="um-section-hd">' +
         '<div class="um-section-lbl">选择我的全局默认模型（共 ' + models.length + ' 个已激活可用模型）</div>' +
         '<span class="um-effective-tag">当前生效：<code>' + esc(d.effective_model || '未配置') + '</code></span>' +
@@ -888,16 +931,52 @@
       breakdownHtml;
   }
 
+  function umClearChangedAccount() {
+    var user = accountName();
+    if (umState.data && user && umState.data.username !== user) {
+      umState.data = null;
+      umState.status = '账号已切换，请重新读取';
+      renderUserModelBody();
+    }
+  }
+
+  function umFailure(status) {
+    umClearChangedAccount();
+    var changed = [401, 403, 409].includes(status);
+    if (changed) umState.data = null;
+    umState.stale = !!umState.data;
+    umState.status = changed ? '登录状态已变化，请刷新页面' : '用量暂时无法读取';
+    renderUserModelBody();
+  }
+
+  function umAccept(data) {
+    if (!data || !data.username || !data.usage || !data.usage.as_of || !data.usage.today ||
+        !data.usage.month || !data.quota || !Array.isArray(data.available_models)) {
+      umFailure();
+      return false;
+    }
+    if (accountName() && accountName() !== data.username) {
+      umFailure(409);
+      return false;
+    }
+    umState.data = data;
+    umState.stale = false;
+    renderUserModelBody();
+    return true;
+  }
+
   window.PrismUserModel = {
     settingsStatus: function () {
+      umClearChangedAccount();
       if (!umState.data) return umState.status;
       var data = umState.data;
       var model = (data.available_models || []).find(function (item) { return item.id === data.effective_model; });
       var name = model ? (model.name || model.id) : '模型待配置';
       var quota = data.quota;
       if (!quota) return name;
-      return name + (quota.unlimited ? ' · 配额无上限' :
-        ' · 今日 ' + quota.daily_calls_used + ' / ' + quota.effective_daily_calls_limit + ' 次');
+      return name + ' · 单模型今日 ' + quota.daily_calls_used + ' 次' +
+        (quota.daily_calls_limit == null ? '' : ' · 个人日限 ' + quota.daily_calls_limit + ' 次') +
+        (umState.stale ? ' · 上次数据' : '');
     },
     open: async function () {
       setFuturesAccountMenuOpen(false);
@@ -912,21 +991,24 @@
       if (dlg && dlg.open) dlg.close();
     },
     refresh: async function () {
+      if (umState.saving) return;
+      umClearChangedAccount();
+      var serial = ++umState.serial;
       umState.status = '正在读取…';
       try {
         var r = await api('/api/user/model-settings');
-        if (!r.ok) {
-          umState.status = '状态暂不可用';
-          return;
-        }
-        umState.data = await r.json();
-        renderUserModelBody();
+        var data = r.ok ? await r.json() : null;
+        if (serial !== umState.serial) return;
+        if (!r.ok) umFailure(r.status);
+        else umAccept(data);
       } catch (e) {
-        umState.status = '状态暂不可用';
+        if (serial === umState.serial) umFailure();
       }
     },
     selectModel: async function (modelId) {
-      if (umState.saving) return;
+      umClearChangedAccount();
+      if (umState.saving || !umState.data) return;
+      ++umState.serial;
       umState.saving = true;
       try {
         var r = await api('/api/user/model-settings', {
@@ -936,11 +1018,11 @@
         });
         var data = await r.json().catch(function () { return {}; });
         if (!r.ok) {
+          umFailure(r.status);
           toast(data.detail || '模型保存失败');
           return;
         }
-        umState.data = data;
-        renderUserModelBody();
+        if (!umAccept(data)) return;
         var eff = data.effective_model || '';
         if (window.App && eff) {
           window.App.model = eff;
@@ -952,7 +1034,8 @@
         }
         toast(modelId ? ('全局默认模型已切换为 ' + eff) : ('已恢复跟随平台默认模型（' + eff + '）'));
       } catch (e) {
-        toast('网络异常，模型偏好未保存');
+        umFailure();
+        toast('未确认保存结果，请重新读取');
       } finally {
         umState.saving = false;
       }
@@ -964,6 +1047,8 @@
      Zero-mutation attribute annotator + instant floating popover
      ═══════════════════════════════════════════════════════════ */
   var PRISM_GLOSSARY = {
+    '我的单模型请求': '统计账号已预留的请求。未核清的请求仍占次数，估算仅含已收到的用量。研究路由日限由用户共享。',
+    '团队顾问': '一次提问计一轮，可能调用多个模型。待核费用暂占团队预算，按开轮时的北京时间归月。',
     'PWA全端推送': { t: 'PWA全端推送', d: '授权后，支持 Web Push 的设备可在工作台关闭时接收风向、私人盯盘和简报通知。iPhone 或 iPad 需从主屏幕打开 Prism 后开启推送。' },
     '慢速演示': { t: '慢速演示', d: '桌面用虚拟鼠标逐步展示 Agent 如何操作工作台。你可以暂停跟随或随时接手。' },
     '极速直达': { t: '极速直达', d: 'Agent 直接完成工作台操作，在回复末尾列出数据修改、后台任务和视图跳转。' },
@@ -1061,6 +1146,9 @@
     'T2 常规动态': { t: 'T2 · 常规市场快讯', d: '日常滚动财经资讯，适合盘中顺手浏览线索，不建议单独作为追涨杀跌依据。' },
     '全球一手源': { t: '全球一手权威信源', d: '直采美联储（Fed）、CNBC 全球与科技、美国 SEC 8-K 公告等海外一手消息源，提前捕捉隔夜外盘映射。' },
     '离岸人民币': { t: '离岸人民币（USD/CNH）', d: '1 美元兑离岸人民币汇率。数值下跌代表人民币升值（通常利好外资回流 A 股/港股）；上涨代表人民币贬值。' },
+    '同日可比': { t: '内外盘同日可比', d: '仅当国内连续日线与同商品外盘基准报价、离岸汇率各自有效且属于同日同计量口径时才计算沪伦比或折算价差，已包含 13% 增值税参考锚并保留合法零差。' },
+    '产业链关联参照': { t: '产业链关联参照（非同品种配对）', d: '属于同产业链上下游或替代观察品种（如沪铜与伦锌、沪铝与伦锌），界面保留外盘价格、涨跌与观测日期作为参照，但不计算交叉比价。' },
+    '日期待核': { t: '报价或分位日期待核', d: '外盘实时快照缺失有效 YYYY-MM-DD 来源日期（如仅返回报价时刻 HH:MM:SS），或缓存历史分位缺失截止日/样本不足 20 个交易日时，界面显式标明待核，不用采集日或「近5年」替代。' },
     '沪深300': { t: '沪深 300 指数', d: 'A 股最具代表性的 300 只大盘蓝筹股综合指数，用来看全市场核心权重风向。' },
     '恒生科指': { t: '恒生科技指数', d: '港股核心互联网与科技龙头指数，对中国科技股与风险偏好反应最敏感。' },
     '纳斯达克': { t: '纳斯达克综合指数', d: '美股科技成长股核心风向标，直接影响次日 A 股 AI 算力、光模块与半导体开盘情绪。' },
@@ -1068,7 +1156,8 @@
     '触发失效证伪': { t: '触发失效证伪', d: '真实行情跌破（看多时）或突破（看空时）你预设的失效止损线，系统自动标记为证伪并反哺复盘画像。' },
     '区间观察中': { t: '区间观察中', d: '已拉取最新报价核对，价格目前还在目标位与失效线之间震荡，尚未决出胜负。' },
     '待对账': { t: '待对账', d: '尚未触发自动收盘核验或还未到观察窗口，可随时点击「按最新行情对账」立即核查。' },
-    '已对账印证率': { t: '已对账印证率（胜率）', d: '已印证支持次数 ÷（已印证 + 已证伪总次数），用来客观衡量长期多空判断准确率。' },
+    '基线待核': { t: '历史基线待核（原依据不可核验）', d: '早期旧记录缺少基准日上海时间 16:00 起的原始收盘采集凭据，系统保留原件但不允许继续推算结果，也不计入印证率统计。' },
+    '已对账印证率': { t: '已对账印证率（胜率）', d: '已印证支持次数 ÷（已印证 + 已证伪总次数），用来客观衡量长期多空判断准确率（基线待核与未决记录均不计入分母）。' },
     '投研画像': { t: '个人投研画像', d: '系统记住你的投资风格、仓位纪律和历史偏差，让随行 Agent 每次分析都贴合你的真实风险偏好。' },
     '∞ 无上限': { t: '∞ 无上限特权配额', d: '管理员为你的账号开通了免限流特权：不限制每日调用次数和月度预算，同时仍透明展示消耗明细。' },
     '上下文': { t: '上下文记忆长度', d: '模型单次对话最多能同时读取多少字（如 1M ≈ 50~70 万汉字），越大越适合一次分析长财报和长对话。' },
@@ -1656,7 +1745,15 @@
     '.persona-tpl-card',
     '.um-kpi-card',
     '.um-model-card',
-    '.pa-watch-item'
+    '.pa-watch-item',
+    '.market-terminal-strip',
+    '.market-thermometer',
+    '.market-thermometer__pills > div',
+    '.market-etf-flows',
+    '.market-etf-flows__quote',
+    '.futures-breadth-tape',
+    '.team-seat-card',
+    '.qa-chip'
   ].join(', ');
 
   function initPrismCardSheen() {

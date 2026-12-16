@@ -1,9 +1,61 @@
 """AkshareProvider — lazy import + response normalization."""
 
+import asyncio
+import threading
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
+
+
+@pytest.mark.asyncio
+async def test_sina_quote_and_kline_warm_one_context_before_concurrent_fetches(monkeypatch):
+    from server.market import akshare_provider as market
+
+    calls = []
+    overlap = threading.Barrier(2, timeout=3)
+    loop_thread = threading.get_ident()
+
+    class Context:
+        def __init__(self):
+            assert threading.get_ident() != loop_thread
+            calls.append("open")
+
+        def close(self):
+            calls.append("close")
+
+    def fetch(**kwargs):
+        assert calls == ["open", "close"]
+        overlap.wait()  # Holding the initialization lock across network I/O would deadlock.
+        return _fake_sina_df()
+
+    monkeypatch.setattr(market, "_SINA_JS_READY", False)
+    monkeypatch.setattr("py_mini_racer.MiniRacer", Context)
+    monkeypatch.setattr(market.ak, "stock_zh_a_daily", fetch)
+    quote, bars = await asyncio.gather(
+        market.AkshareProvider().get_quote("600519"), market.AkshareProvider().get_kline("600519")
+    )
+    assert quote.price == bars[-1].close == 1680.5
+    assert calls == ["open", "close"]
+
+
+@pytest.mark.asyncio
+async def test_sina_failed_context_is_not_marked_ready(monkeypatch):
+    from server.market import akshare_provider as market
+    from server.market.provider import ProviderUnavailable
+
+    monkeypatch.setattr(market, "_SINA_JS_READY", False)
+    with (
+        patch("py_mini_racer.MiniRacer", side_effect=[RuntimeError("init failed"), object()]) as init,
+        patch("akshare.stock_zh_a_daily", return_value=_fake_sina_df()) as daily,
+    ):
+        with pytest.raises(ProviderUnavailable, match="init failed"):
+            await market.AkshareProvider().get_kline("600519")
+        daily.assert_not_called()
+        # The Linux runtime has no explicit close() method.
+        assert (await market.AkshareProvider().get_quote("600519")).price == 1680.5
+        assert init.call_count == 2
+        daily.assert_called_once()
 
 
 def _fake_sina_df():

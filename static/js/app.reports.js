@@ -61,9 +61,9 @@ Object.assign(App, {
   _renderDecisionJournal: function(data) {
     var panel = document.getElementById('journalVaultPanel');
     if (!panel) return;
-    var s = (data && data.stats) || {total:0, supported:0, contradicted:0, pending:0, win_rate_pct:null, bias_hint:''};
+    var s = (data && data.stats) || {total:0, supported:0, contradicted:0, pending:0, unverifiable:0, win_rate_pct:null, bias_hint:''};
     var items = (data && data.items) || [];
-    var statusText = {supported:'✓ 已印证支持', contradicted:'✕ 触发失效证伪', observed:'◎ 区间观察中', pending:'○ 待对账'};
+    var statusText = {supported:'✓ 已印证支持', contradicted:'✕ 触发失效证伪', observed:'◎ 区间观察中', pending:'○ 待对账', unverifiable:'△ 基线待核（不计胜率）'};
     var winText = s.win_rate_pct != null ? (s.win_rate_pct + '%') : '待积累';
 
     var listHtml = items.length
@@ -102,7 +102,7 @@ Object.assign(App, {
         '<div class="journal-kpi-card"><span>已对账印证率</span><strong>' + esc(winText) + '</strong></div>' +
       '</div>' +
       '<div class="journal-bias-banner">' +
-        '<span><b>画像联动诊断：</b>' + esc(s.bias_hint || '') + '</span>' +
+        '<span><b>画像联动诊断：</b>' + esc(s.bias_hint || '') + (Number(s.unverifiable || 0) > 0 ? ('（另含 ' + Number(s.unverifiable) + ' 笔历史基线待核，不计入印证率）') : '') + '</span>' +
         '<div style="display:flex;gap:8px;">' +
           '<button type="button" class="copilot-trigger-chip" onclick="App.intervene(\'请结合我的全域判断对账统计与投研画像，深入复盘我近期多空判断的胜率分布与主要偏差来源，并给出改进建议。\',\'prism-research\')">让 Agent 深度复盘</button>' +
           '<button type="button" class="market-qc-btn-secondary" onclick="App._loadDecisionJournal(true)">刷新账本</button>' +

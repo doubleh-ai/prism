@@ -132,6 +132,7 @@
   font-size: .76rem; line-height: 1.4;
 }
 .futures-pill[data-tone="accent"] { background: var(--soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.futures-pill[data-tone="warn"] { background: var(--amber-soft); border-color: var(--amber); color: var(--amber); font-weight: 600; }
 .futures-pill[data-leadlag="futures_leading"] { background: var(--rise-soft); border-color: var(--rise); color: var(--rise); font-weight: 600; }
 .futures-pill[data-leadlag="equity_leading"] { background: var(--amber-soft); border-color: var(--amber); color: var(--amber); font-weight: 600; }
 
@@ -306,25 +307,25 @@
   background: linear-gradient(to bottom, var(--surface), var(--soft));
 }
 .futures-chart-dates { display: flex; justify-content: space-between; margin: 5px 0 0; color: var(--muted); font-size: .75rem; font-variant-numeric: tabular-nums; }
-.futures-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; margin: 13px 0 0; font-size: .875rem; }
+.futures-facts { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 7px 12px; margin: 14px 0 0; font-size: .875rem; }
 .futures-facts > div { display: contents; }
 .futures-facts dt { color: var(--muted); }
 .futures-facts dd { margin: 0; text-align: right; font-weight: 550; font-variant-numeric: tabular-nums; }
-.futures-card-market .futures-facts { grid-template-columns: repeat(5, minmax(0, 1fr)); margin-top: 23px; }
+.futures-card-market .futures-facts { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px 16px; margin-top: 22px; }
 .futures-card-market .futures-facts > div { display: grid; gap: 5px; min-width: 0; }
 .futures-card-market .futures-facts dd { text-align: left; overflow-wrap: anywhere; }
-.futures-card details { margin-top: 18px; padding-top: 10px; border-top: 1px solid var(--line); }
+.futures-card details { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
 .futures-card summary { color: var(--accent); font-size: .875rem; cursor: pointer; }
-.futures-table-scroll { overflow-x: auto; margin-top: 10px; }
+.futures-table-scroll { overflow-x: auto; margin-top: 12px; }
 .futures-table-scroll table { width: 100%; border-collapse: collapse; font-size: .8125rem; font-variant-numeric: tabular-nums; }
-.futures-table-scroll th, .futures-table-scroll td { padding: 7px 8px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
+.futures-table-scroll th, .futures-table-scroll td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: nowrap; }
 .futures-table-scroll th { font-weight: 550; }
 
 @container futures-stage (width < 960px) {
   .futures-panels { grid-template-columns: minmax(0, 1fr); }
   .futures-chain-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-@container futures-stage (width < 900px) {
+@container futures-stage (width < 1020px) {
   .futures-card-market .futures-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container futures-stage (width < 600px) {

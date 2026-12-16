@@ -37,7 +37,7 @@ from .radar_sources import (
     _clean_html_text,  # noqa: F401
     _parse_cls_rows,
     _parse_eastmoney_rows,
-    _parse_pubdate,  # noqa: F401
+    _parse_pubdate,
     _parse_rss_feed,
     _parse_sec_8k_atom,
     _parse_sina_rows,
@@ -73,6 +73,7 @@ _SINA_FUTURES_TAPE_URL = "https://hq.sinajs.cn/list=fx_susdcnh,hf_CL,hf_OIL,hf_G
 _MAX_INDEX_BYTES = 2 * 1024 * 1024
 _MAX_STORED_EVENTS = 450
 _CLUSTER_WINDOW_SECONDS = 6 * 3600
+_MAX_FUTURE_SKEW_SECONDS = 120
 _DOMESTIC_WIRE_TIMEOUT = 4.5
 _OVERSEAS_WIRE_TIMEOUT = 8.5
 _DOMESTIC_FUTURE_TIMEOUT = 6.0
@@ -1561,6 +1562,9 @@ def ingest_raw_items(
         db.execute("BEGIN IMMEDIATE")
         try:
             for item in items:
+                published = _parse_pubdate(str(item.get("published_at") or ""))
+                if published is None or not 0 < published[1] <= now_ts + _MAX_FUTURE_SKEW_SECONDS:
+                    continue
                 eid = str(item["id"])
                 if db.execute("SELECT 1 FROM radar_events WHERE id=?", [eid]).fetchone():
                     continue
@@ -1604,8 +1608,8 @@ def ingest_raw_items(
                     "title": title,
                     "body": body,
                     "url": str(item.get("url") or ""),
-                    "published_at": str(item.get("published_at") or dt_now.isoformat(timespec="seconds")),
-                    "created_at": float(item.get("created_at") or now_ts),
+                    "published_at": published[0],
+                    "created_at": min(published[1], now_ts),
                     "cluster_key": ckey,
                     "echo_count": 1,
                     "window_tag": str(playbook["window_tag"]),
@@ -2788,8 +2792,10 @@ def poll_once() -> dict[str, object]:
     raw_items.sort(key=lambda item: float(item.get("created_at") or 0.0))
     created = ingest_raw_items(raw_items, tape=tape)
 
-    fresh_cutoff = time.time() - 25 * 60
-    fresh_alerts = [ev for ev in created if float(ev.get("created_at") or 0.0) >= fresh_cutoff]
+    observed_at = time.time()
+    fresh_alerts = [
+        ev for ev in created if observed_at - 25 * 60 <= float(ev.get("created_at") or 0.0) <= observed_at
+    ]
 
     # Funnel Layer 2: Auto-trigger Gemini + Google Search on qualifying fresh alerts (capped by daily_limit)
     _auto_enrich_fresh_alerts(fresh_alerts)

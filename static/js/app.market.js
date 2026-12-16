@@ -135,10 +135,10 @@ Object.assign(App, {
     var inner = document.getElementById('marketPanelInner');
     if (!inner || this._currentTicker) return;
     var thermometerHtml = '<section id="marketThermometer" class="market-thermometer" aria-labelledby="marketThermometerTitle">' +
-      '<h3 id="marketThermometerTitle">市场情绪温度计</h3>' +
+      '<div class="market-card-hd"><h3 id="marketThermometerTitle">市场广度与<span tabindex="0" data-prism-tip-term="情绪温度">情绪温度计</span></h3><span class="market-card-meta">全市场日内同步</span></div>' +
       '<div class="market-thermometer__body" aria-live="polite"><p class="market-sensor-note">市场广度同步中…</p></div></section>';
     var flowsHtml = '<section id="marketEtfFlowsBox" class="market-etf-flows" aria-labelledby="marketEtfFlowsTitle">' +
-      '<h3 id="marketEtfFlowsTitle">核心 ETF <span tabindex="0" data-prism-tip-term="份额净申赎">份额申赎流向</span> · <span tabindex="0">聪明钱底背离</span>观测</h3>' +
+      '<div class="market-card-hd"><h3 id="marketEtfFlowsTitle">核心 ETF <span tabindex="0" data-prism-tip-term="份额净申赎">份额申赎流向</span> · <span tabindex="0" data-prism-tip-term="聪明钱底背离">聪明钱底背离</span>矩阵</h3><span class="market-card-meta">按申赎净额与信号排序</span></div>' +
       '<div class="market-etf-flows__body" aria-live="polite"><p class="market-sensor-note">份额披露同步中…</p></div></section>';
     var watch = this._watchlist || [];
     var starters = [
@@ -152,19 +152,23 @@ Object.assign(App, {
     if (!watch.length) {
       inner.innerHTML =
         '<div class="market-cockpit market-cockpit--empty">' +
-          '<div class="market-calm-empty">' +
-            '<span class="workbench-kicker">MARKET WORKSPACE</span>' +
-            '<h3>选择或搜索标的开始看盘</h3>' +
-            '<p>在左侧输入股票代码或简称加入自选池，查看日周月 K 线、财务估值与上下游大宗商品联动锚；按 <kbd>⌘K</kbd> 随时唤起随行 Agent 介入分析。</p>' +
+          '<div class="market-calm-empty market-terminal-strip">' +
+            '<div class="market-terminal-strip__copy">' +
+              '<span class="market-terminal-strip__eyebrow"><i class="terminal-live-dot" aria-hidden="true"></i>PRISM TERMINAL · A 股与跨资产终端</span>' +
+              '<h3>选择或搜索标的开始看盘</h3>' +
+              '<p>左侧自选池实时联动，点选直接进入 K 线、财务估值与产业传导；<kbd>/</kbd> 秒跳、<kbd>⌘K</kbd> 唤起 Agent。</p>' +
+            '</div>' +
             '<div class="market-calm-chips">' +
               starters.map(function(s) {
-                return '<button type="button" class="qa-chip" onclick="App._selectStock(\'' + s[0] + '\',\'' + s[1] + '\')">' + s[1] + ' <small style="opacity:.65;font-family:var(--mono);">' + s[0] + '</small></button>';
+                return '<button type="button" class="qa-chip" onclick="App._selectStock(\'' + s[0] + '\',\'' + s[1] + '\')"><b>' + s[1] + '</b><small>' + s[0] + '</small></button>';
               }).join('') +
             '</div>' +
-          '</div>' + thermometerHtml + flowsHtml +
+          '</div>' +
+          '<div class="market-terminal-bento">' + thermometerHtml + flowsHtml + '</div>' +
         '</div>';
       this._loadMarketThermometer(inner.querySelector('#marketThermometer'));
       this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
+      this._scanMarketGlossary(inner);
       return;
     }
 
@@ -188,10 +192,11 @@ Object.assign(App, {
             '<a href="/futures" class="market-futures-jump">期货全品种极值 ↗</a>' +
           '</div>' +
         '</div>' +
-        watchHtml + thermometerHtml + flowsHtml +
+        watchHtml + '<div class="market-terminal-bento">' + thermometerHtml + flowsHtml + '</div>' +
       '</div>';
     this._loadMarketThermometer(inner.querySelector('#marketThermometer'));
     this._loadMarketEtfFlows(inner.querySelector('#marketEtfFlowsBox'));
+    this._scanMarketGlossary(inner);
   },
 
   _readMarketSensor: async function(url) {
@@ -237,21 +242,36 @@ Object.assign(App, {
       return;
     }
     var count = function(value) { return Number.isInteger(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'; };
-    var score = Number.isFinite(breadth.sentiment_score) ? breadth.sentiment_score + ' 分' : '—';
+    var scoreNum = Number.isFinite(breadth.sentiment_score) ? Math.min(100, Math.max(0, breadth.sentiment_score)) : 50;
+    var scoreText = Number.isFinite(breadth.sentiment_score) ? breadth.sentiment_score : '—';
+    var regimeText = breadth.sentiment_regime ? esc(breadth.sentiment_regime) : '市场常态';
+    var adv = Number.isFinite(breadth.advancers) && breadth.advancers > 0 ? breadth.advancers : 0;
+    var dec = Number.isFinite(breadth.decliners) && breadth.decliners > 0 ? breadth.decliners : 0;
+    var totalAD = adv + dec;
+    var upPct = totalAD > 0 ? ((adv / totalAD) * 100).toFixed(1) : '50.0';
+    var downPct = totalAD > 0 ? (100 - parseFloat(upPct)).toFixed(1) : '50.0';
     var pills = [
       ['涨跌家数', '涨跌家数比', '涨 ' + count(breadth.advancers) + ' / 跌 ' + count(breadth.decliners)],
       ['涨跌停', '涨跌停', '涨 ' + count(breadth.limit_up_count) + ' / 跌 ' + count(breadth.limit_down_count)],
       ['炸板率', '炸板率', Number.isFinite(breadth.broken_limit_rate_pct) ? breadth.broken_limit_rate_pct.toFixed(1) + '%' : '—'],
-      ['情绪温度', '情绪温度', score + (breadth.sentiment_regime ? ' · ' + esc(breadth.sentiment_regime) : '')]
+      ['情绪温度', '情绪温度', totalAD > 0 ? upPct + '% 多头占比' : '—']
     ];
     var observed = typeof breadth.data_as_of === 'string' ? breadth.data_as_of.slice(0, 16).replace('T', ' ') : '';
     var note = breadth.status === 'stale' ? '行情已延迟' : breadth.status === 'partial' ? '部分指标暂缺' : '';
-    body.innerHTML = '<dl class="market-thermometer__pills">' + pills.map(function(pill) {
+    var heroBand = '<div class="thermo-hero-band">' +
+      '<div class="thermo-hero-score"><strong>' + scoreText + ' 分</strong></div>' +
+      '<div class="thermo-hero-meta"><em class="thermo-regime-pill" data-tone="' + (scoreNum >= 60 ? 'hot' : scoreNum <= 35 ? 'cold' : 'neutral') + '">' + regimeText + '</em><small>短线情绪水位 · 满分 100</small></div>' +
+    '</div>';
+    var barHtml = totalAD > 0
+      ? '<div class="terminal-breadth-bar" aria-label="上涨与下跌家数对比"><i class="terminal-breadth-bar__up" style="width:' + upPct + '%"></i><i class="terminal-breadth-bar__down" style="width:' + downPct + '%"></i></div>'
+      : '';
+    body.innerHTML = heroBand + barHtml + '<dl class="market-thermometer__pills">' + pills.map(function(pill) {
       return '<div><dt tabindex="0" data-prism-tip-term="' + escAttr(pill[1]) + '">' + esc(pill[0]) +
         '</dt><dd>' + pill[2] + '</dd></div>';
-    }).join('') + '</dl>' + (observed || note ? '<p class="market-sensor-note">' + esc(
-      [observed && observed + '（上海时间）', note].filter(Boolean).join(' · ')
-    ) + '</p>' : '');
+    }).join('') + '</dl>' +
+      (observed || note ? '<div class="terminal-breadth-caption"><span>对比仅计入涨跌明确家数</span><span>' + esc(
+        [observed && observed + '（上海时间）', note].filter(Boolean).join(' · ')
+      ) + '</span></div>' : '');
     this._scanMarketGlossary(box);
   },
 
@@ -285,23 +305,29 @@ Object.assign(App, {
     });
     body.innerHTML = '<ul class="market-etf-flows__grid">' + rows.map(function(row) {
       var amount = row.net_creation_cny;
-      var amountClass = Number.isFinite(amount) && amount !== 0 ? (amount > 0 ? 'market-etf-flows__inflow' : 'market-etf-flows__outflow') : '';
-      var amountText = Number.isFinite(amount) ? (amount > 0 ? '+' : '') + (amount / 1e8).toFixed(2) + '亿' : '金额暂不可用';
+      var amountClass = Number.isFinite(amount) && amount !== 0 ? (amount > 0 ? 'is-inflow' : 'is-outflow') : '';
+      var amountText = Number.isFinite(amount) ? (amount > 0 ? '+' : '') + (amount / 1e8).toFixed(2) + '亿' : '净申赎待补';
       var incomplete = gaps.has(row.symbol);
       var lag = row.flow_status === 'update_lag';
       var oneDayLag = Date.parse(row.latest_quote_date) - Date.parse(row.date) === 86400000;
-      var status = row.flow_status === 'zero_change' ? '份额持平' : amountText;
-      if (lag) status = oneDayLag ? '披露T-1滞后' : '披露滞后';
-      if (incomplete) status = '最新披露暂不完整';
-      var nav = Number.isFinite(row.nav_per_share) ? '单位净值 ' + row.nav_per_share.toFixed(4) : '单位净值暂不可用';
-      var timing = esc(row.date) + (lag && row.latest_quote_date ? ' · 行情 ' + esc(row.latest_quote_date) : '') + ((lag || incomplete) && Number.isFinite(amount) ? ' · ' + amountText : '');
+      var lagBadge = incomplete ? '披露暂缺' : (lag ? (oneDayLag ? '披露T-1滞后' : '披露滞后') : (row.flow_status === 'zero_change' ? '份额持平' : ''));
+      var navText = Number.isFinite(row.nav_per_share) ? '单位净值 ' + row.nav_per_share.toFixed(4) : '净值暂缺';
+      var primaryMetric = Number.isFinite(amount) ? amountText : navText;
+      var primaryCls = Number.isFinite(amount) ? amountClass : '';
+      var flowPct = Number.isFinite(amount) ? Math.min(100, Math.max(8, Math.round(Math.abs(amount / 1e8) * 14))) : 0;
+      var secondaryMeta = Number.isFinite(amount) ? navText : (lagBadge || '份额待核');
+      var timing = esc(row.date) + (lag && row.latest_quote_date ? ' · 行情 ' + esc(row.latest_quote_date) : '');
       var divergence = !incomplete && row.divergence_code === 'bullish_share_divergence' ? row.divergence_tag : '';
+      var flowBar = flowPct > 0
+        ? '<span class="etf-flow-meter"><i class="' + primaryCls + '" style="width:' + flowPct + '%"></i></span>'
+        : '';
       return '<li><button type="button" class="market-etf-flows__quote" data-flow-symbol="' + row.symbol + '">' +
-        '<span class="market-etf-flows__line"><strong>' + esc(row.name || row.symbol) + '</strong><small>' + row.symbol + '</small></span>' +
-        '<span class="market-etf-flows__line"><b class="' + (lag || incomplete ? '' : amountClass) + '">' + status + '</b><small>' + nav + '</small></span>' +
-        '<span class="market-etf-flows__date">' + timing + '</span>' +
-        (divergence ? '<span class="market-etf-flows__signal">' + esc(divergence) + '</span>' : '') + '</button></li>';
-    }).join('') + '</ul>' + (gaps.size ? '<p class="market-sensor-note">' + gaps.size + ' 只 ETF 暂缺份额或净值披露</p>' : '');
+        '<span class="etf-row-top"><strong>' + esc(row.name || row.symbol) + '</strong><span class="etf-code-pill">' + row.symbol + '</span></span>' +
+        '<span class="etf-row-metrics"><b class="etf-primary-metric ' + primaryCls + '">' + esc(primaryMetric) + '</b><span class="etf-nav-meta">' + esc(secondaryMeta) + '</span></span>' +
+        flowBar +
+        '<span class="etf-row-foot"><span>' + timing + '</span>' + (lagBadge ? '<span class="etf-lag-badge">' + esc(lagBadge) + '</span>' : '') + '</span>' +
+        (divergence ? '<span class="etf-signal-pill">' + esc(divergence) + '</span>' : '') + '</button></li>';
+    }).join('') + '</ul>' + (gaps.size ? '<p class="market-sensor-note" style="margin-top:10px;">注：' + gaps.size + ' 只跟踪 ETF 暂缺份额或净值披露</p>' : '');
     var self = this;
     body.querySelectorAll('[data-flow-symbol]').forEach(function(button) {
       button.addEventListener('click', function() {

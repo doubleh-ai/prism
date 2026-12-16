@@ -18,17 +18,19 @@
 .journal-study-presets button:hover { border-color:var(--accent); }
 .journal-study p { margin:6px 0; overflow-wrap:anywhere; }
 .journal-study #journal-status:empty { display:none; }
-.journal-study #journal-analysis:not(:empty), .journal-record { margin-top:12px; padding-top:10px; border-top:1px solid var(--line); }
+.journal-study #journal-analysis:not(:empty), .journal-record { margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
 .journal-study #journal-analysis h3, .journal-study h4 { margin:4px 0; }
 .journal-study-actions { margin-top:8px; }
 .journal-study .journal-evidence { margin:8px 0; padding-left:1.3rem; }
 .journal-evidence li+li { margin-top:6px; }
 .journal-evidence small { display:block; color:var(--muted); }
-.journal-study .journal-review { padding:10px 14px; border-inline-start:3px solid var(--accent); background:var(--soft); border-radius:0 8px 8px 0; margin-top:8px; }
+.journal-study .journal-review { padding:13px 16px; border-inline-start:3px solid var(--accent); background:var(--soft); border-radius:0 8px 8px 0; margin-top:10px; }
 .journal-study .journal-review[data-status="supported"] { border-inline-start-color:var(--rise, #c9332b); }
 .journal-study .journal-review[data-status="contradicted"] { border-inline-start-color:var(--fall, #1c7d57); }
+.journal-study .journal-review[data-status="unverifiable"] { border-inline-start-color:var(--warn, #b45309); }
 .journal-review-head { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px; }
 .journal-review-badge { font-size:.78rem; font-weight:650; color:var(--accent); }
 .journal-review-badge[data-status="supported"] { color:var(--rise, #c9332b); }
 .journal-review-badge[data-status="contradicted"] { color:var(--fall, #1c7d57); }
+.journal-review-badge[data-status="unverifiable"] { color:var(--warn, #b45309); }
 @media(max-width:550px) { .journal-study input,.journal-study select,.journal-study button { min-height:44px; } .journal-study input,.journal-study select { font-size:16px; } .journal-study input { flex-basis:100%; } }

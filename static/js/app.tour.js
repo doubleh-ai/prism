@@ -17,7 +17,7 @@ Object.assign(App, {
       {sel:".icon-rail-btn[data-mode='lhb']",title:"盘后龙虎榜与期货主力席位榜",text:"每日收盘汇总沪深京异动股机构专用/北向/知名游资买五卖五席位与拉萨散户集中营预警，并联动上期/上期能源/郑商所前 20 主力多空持仓榜。"},
       {sel:".icon-rail-btn[data-workbench-view='radar']",title:"全球风向雷达",text:"持续汇总财联社、新浪、东财、美联储和 SEC 等快讯，多源近似快讯自动去重合并。在风向雷达点击「PWA 推送」可设置设备通知。"},
       {sel:".icon-rail-btn[data-workbench-view='intel']",title:"圈内情报与微信秒传",text:"粘贴或从微信转发熟人圈策略观点，自动剥离群友昵称、提炼条件分支并核验盘口涨跌（支持匿名共享或 #私 仅自己可见）。"},
-      {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。获批「多席位投研顾问团」权限的账号输入 @ 或点击「@ 席位」即可点名投委会与各专席，也可在模型下拉中自由切换「投研团队引擎」或「单模型直连」；Agent 设置中可切换入口并选择慢速演示或极速直达。"},
+      {sel:"#copilotLauncher, .copilot-hd, #railAgentBtn, #topbarAgentBtn",title:"跨模块随行 Agent (⌘K)",text:"点击底部浮岛或按 ⌘K 唤起 Agent。切换行情、期货或其他工作区时可继续同一会话。获批「多席位投研顾问团」权限的账号输入 @ 或点击「@ 席位」即可点名投委会与各专席，也可在模型下拉中自由切换「投研团队引擎」或「单模型直连」。在 Agent 设置中可选入口与演示速度，分开查看单模型请求和团队轮次。"},
     ],
     screener: [
       {sel:"#marketScanQuickPresets",title:"快捷选股预设",text:"悬停按钮可查看筛选条件。点击「央企高股息」会填入国务院国资委控股、股息率至少 3.5% 的条件。"},
@@ -47,7 +47,7 @@ Object.assign(App, {
     ],
     reports: [
       {sel:".icon-rail-btn[data-workbench-view='reports']",title:"研报归档",text:"在 Agent 回答上点击「收藏研报」，即可在这里回看。符合归档条件的深度回答会在正文下方提示。随行 Agent 支持对已归档的研究与知识库做全文检索，也可用标的别名查询。"},
-      {sel:".journal-kpi-grid",title:"跨资产判断胜率统计",text:"统一汇总你在 A 股个股与商品期货中登记的多空观点，按最新真实行情客观统计印证率。"},
+      {sel:".journal-kpi-grid",title:"跨资产判断胜率统计",text:"统一汇总你在 A 股个股与商品期货中登记的多空观点，按可核验收盘或最新行情客观统计印证率；缺原始采集时点的历史记录会单列「基线待核」且不计入胜率。"},
       {sel:".journal-bias-banner",title:"画像联动诊断与深度复盘",text:"系统自动识别你的多空偏差倾向，可一键交由随行 Agent 生成阶段性复盘改进建议。"},
     ],
     lhb: [

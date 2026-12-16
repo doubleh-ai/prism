@@ -9,7 +9,13 @@ from uuid import UUID
 
 from fastapi import HTTPException
 
-from . import futures_auto_engine, futures_institutional_views, futures_ontology, model_routes
+from . import (
+    futures_auto_engine,
+    futures_fundamental_research,
+    futures_institutional_views,
+    futures_ontology,
+    model_routes,
+)
 from .services.auxiliary_model import consume_text
 from .work_lifecycle import LifecycleError, get_manager
 
@@ -106,6 +112,9 @@ def enrich(card):
         **({"pre_interpretation": cached} if cached else {}),
     }
     enriched_card = {**card, "research_brief": enriched_brief}
+    enriched_card["fundamental_research"] = futures_fundamental_research.build_fundamental_research(
+        card["symbol"], enriched_card
+    )
     enriched_card["causal_view"] = futures_ontology.build_causal_narrative(enriched_card)
     return enriched_card
 

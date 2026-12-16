@@ -98,6 +98,7 @@ from .event_radar_router import router as event_radar_router
 from .feedback import init_feedback_db, is_worker_update_path
 from .feedback import router as feedback_router
 from .futures import router as futures_router
+from .futures_generic_research import presets as futures_journal_presets
 from .futures_journal import REPLAY_WINDOWS
 from .futures_journal import router as futures_journal_router
 from .futures_panel import router as futures_panel_router
@@ -482,6 +483,16 @@ async def futures_page(request: Request):
         journal = (
             render_template("partials/futures-journal.html")
             .replace("__JOURNAL_SYMBOL__", symbol)
+            .replace(
+                "__JOURNAL_PRESETS__",
+                escape(
+                    json.dumps(
+                        futures_journal_presets(symbol) if symbol not in REPLAY_WINDOWS else [],
+                        ensure_ascii=False,
+                    ),
+                    quote=True,
+                ),
+            )
             .replace("__JOURNAL_REPLAY_OPTION__", replay_option)
         )
     elif not raw_symbol and not raw_global:

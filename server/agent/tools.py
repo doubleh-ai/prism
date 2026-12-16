@@ -260,14 +260,14 @@ def _custom_definitions():
         },
         {
             "name": "futures_intelligence",
-            "description": "读取期货研究 V2.5 本体引擎的品种全景情报：覆盖国内六大交易所全部80个活跃品种（上期所19、上期能源5、大商所23、郑商所20、广期所5、中金所8，含近5年分位、季节性分位、现货基差成因与仓单折算解读、MA/MACD/KDJ/BOLL/RSI五维技术面、前20会员多空持仓、跨品种利润、内外盘比价、买卖方基本面博弈及期股映射）以及16个全球外盘基准代码（CL=WTI原油、OIL=布伦特原油、NG=美天然气、GC=美黄金、SI=美白银、HG=美精铜、CAD=伦铜、AHD=伦铝、NID=伦镍、SND=伦锡、ZSD=伦锌、S=美豆、SM=美豆粕、BO=美豆油、HF_C=美玉米、CT=美棉）。",
+            "description": "读取期货研究数据。覆盖国内期货（历史分位、季节性分位、现货基差成因与仓单折算解读、MA/MACD/KDJ/BOLL/RSI五维技术面、前20会员多空持仓、跨品种利润、内外盘比价、买卖方基本面博弈及期股映射）及全球外盘基准（CL=WTI原油、OIL=布伦特原油、NG=美天然气、GC=美黄金、HF_SI=美白银、HG=美精铜、CAD=伦铜、AHD=伦铝、NID=伦镍、SND=伦锡、ZSD=伦锌、S=美豆、HF_SM=美豆粕、BO=美豆油、HF_C=美玉米、CT=美棉）。",
             "input_schema": {
                 "type": "object",
                 "properties": {
                     "symbol": {
                         "type": "string",
                         "pattern": "^(?:[Hh][Ff]_)?[A-Za-z]{1,4}$",
-                        "description": "国内期货代码（如 AU、CF、RB、SC、M、IF、TL）或全球外盘代码（如 CL、OIL、GC、CAD、HF_C）。",
+                        "description": "国内如 AU、CF、RB、SC，外盘如 CL、OIL、GC、CAD。重名时 SI=工业硅、SM=锰硅、C=玉米。外盘用 HF_SI（纽约白银）、HF_SM（美豆粕）、HF_C（美玉米）。",
                     }
                 },
                 "required": ["symbol"],
@@ -1516,14 +1516,20 @@ class NativeTools:
                         "quote_unit": gcard.get("quote_unit"),
                         "role_note": gcard.get("role_note"),
                         "usdcnh": gcard.get("usdcnh"),
+                        "fx": gcard.get("fx"),
+                        "comparison_status": gcard.get("comparison_status"),
+                        "reason": gcard.get("reason"),
                         "market": {
                             "status": (gcard.get("market") or {}).get("status"),
+                            "stale": (gcard.get("market") or {}).get("stale"),
+                            "collected_at": (gcard.get("market") or {}).get("collected_at"),
                             "data_as_of": (gcard.get("market") or {}).get("data_as_of"),
                             "source": (gcard.get("market") or {}).get("source"),
                             **gmkt,
                         },
                         "percentiles": gcard.get("percentiles"),
                         "technicals": (gcard.get("technicals") or {}).get("values"),
+                        "technicals_data_as_of": (gcard.get("technicals") or {}).get("data_as_of"),
                         "card_insights": gcard.get("card_insights"),
                         "parity": gcard.get("parity"),
                         "cross_spreads": gcard.get("cross_spreads"),
@@ -1556,7 +1562,7 @@ class NativeTools:
                 "spread": (enriched.get("spread") or {}).get("values"),
                 "card_insights": enriched.get("card_insights"),
                 "margins": enriched.get("margins"),
-                "global_linkage": enriched.get("global_linkage"),
+                "global_linkage": futures_global.research_linkage(enriched),
                 "fundamental_research": enriched.get("fundamental_research"),
                 "causal_view": enriched.get("causal_view"),
                 "chain_canvas": enriched.get("chain_canvas"),

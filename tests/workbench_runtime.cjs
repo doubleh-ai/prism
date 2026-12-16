@@ -8,6 +8,13 @@ const markedModule = require('../static/lib/marked.min.js');
 // Exercise Shanghai market dates from a browser whose local timezone is UTC.
 process.env.TZ = 'UTC';
 
+{
+  const window = { isSecureContext:true, addEventListener(){}, matchMedia:()=>({matches:false}) };
+  const navigator = { get serviceWorker() { throw new Error('blocked'); } };
+  vm.runInNewContext(fs.readFileSync('static/js/app.pwa.js', 'utf8'), {window, navigator});
+  assert.equal(window.PrismPWA.state().canPush, false);
+}
+
 function element() {
   const classes = new Set();
   return Object.assign(new EventTarget(), {
@@ -144,6 +151,21 @@ function immutableRefsAndMetadata() {
   assert(first.includes('已采集 · 未核验'));assert(first.includes('发布：未提供'));assert(first.includes('北京时间'));assert(!first.includes('[object Object]'));assert(!first.includes('已核验事实'));
   const other=context.ChatRender.collectRefs([ref],[{...ref,run_id:'run-B'}]);assert.equal(other.length,2,'different runs retain provenance');
   assert(context.ChatRender.formatTime(null)==='未提供');
+}
+async function selectedTeamRouteReachesWire() {
+  for(const [selection,mode,seat] of [['team:roundtable','roundtable'],['team:quant','direct','quant'],['team:auto','auto'],['plain-model','native']]) {
+    const {context,app,doc}=environment();
+    vm.runInContext(fs.readFileSync('static/js/copilot.shared.js','utf8'),context);
+    app.convId='A';app.msgs=[];app.teamEntitlement={enabled:true,tier:'studio_vip'};
+    doc.getElementById('modelSelect').value=selection;
+    doc.getElementById('input').value='test';
+    let body;
+    context.fetch=async(url,init)=>{body=JSON.parse(init.body);return {ok:false,status:503,json:async()=>({error:'test'})};};
+    await app.send();
+    assert.equal(body.team_mode,mode,selection);
+    assert.equal(body.target_seat,seat);
+    if(mode==='native')assert.equal(body.model,selection);
+  }
 }
 async function backgroundHttpFailure() {
   const {context,app,doc}=environment();let resolve;
@@ -407,7 +429,7 @@ async function headerDefenseAndFactBasedScan() {
   await headerDefenseAndFactBasedScan();
   shippedRenderingContracts();
   imeEnterCommitsWithoutSending();
-  await conversationOrder();await cachedForbiddenIsNotShown();immutableRefsAndMetadata();await backgroundHttpFailure();await backgroundEvents();await noDuplicatePostOnNetworkFailure();await logoutUsesServer();await navigationOpensExistingRecord();controlsAndLiveCapabilityCards();hostileSourcesAndOptionsRemainData();timeFormatsPreserveMeaning();
+  await conversationOrder();await cachedForbiddenIsNotShown();immutableRefsAndMetadata();await selectedTeamRouteReachesWire();await backgroundHttpFailure();await backgroundEvents();await noDuplicatePostOnNetworkFailure();await logoutUsesServer();await navigationOpensExistingRecord();controlsAndLiveCapabilityCards();hostileSourcesAndOptionsRemainData();timeFormatsPreserveMeaning();
   await marketDatesDoNotDependOnBrowserTimezone();await managementDoesNotRequestCapabilityHistory();await historyAndErrorsAppearOnlyWhenRelevant();
   compactResearchProgress();researchExceptionsRemainVisible();persistedAndOfflineResearchStatus();
   console.log('workbench runtime ok');

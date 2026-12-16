@@ -28,10 +28,10 @@ REPLAY_WINDOWS = {
     "M": (datetime(2026, 11, 16, 18, tzinfo=SHANGHAI), datetime(2026, 11, 23, 18, tzinfo=SHANGHAI)),
     "EC": (datetime(2026, 11, 17, 16, 30, tzinfo=SHANGHAI), datetime(2026, 11, 24, 16, 30, tzinfo=SHANGHAI)),
 }
-# Keep the exact original evaluators for the 4 weekly-survey varieties, and bind ontology engines to the other 42.
+# Historical drafts keep their saved rule version and specialist evaluator.
 RULES = {
     **{
-        sym: {1: futures_generic_research.for_symbol(sym)}
+        sym: {1: futures_generic_research.for_symbol(sym), 2: futures_generic_research.for_symbol(sym)}
         for sym in futures_ontology.ONTOLOGY
         if sym not in {"JM", "RB", "M", "EC"}
     },
@@ -120,12 +120,30 @@ def _saved(row, symbol, *, include_review: bool = False) -> dict:
         "choice_id": choice["id"],
         "choice_label": choice["label"],
         "rule": choice["rule"],
+        "baseline": choice.get("baseline", {}),
     }
     if row["review_json"] is not None:
         review = json.loads(row["review_json"])
         if include_review or review.get("auto_reconciled"):
             item["auto_review"] = review
+    elif problem := futures_generic_research.missing_close_proof(choice, row["as_of"], row["saved_at"]):
+        item["auto_review"] = problem
     return item
+
+
+async def review_at(engine, choice, row, cutoff, *, live):
+    tracked = {
+        **choice,
+        "tracking_started_at": row["saved_at"] if row["session"] == "current" else row["as_of"],
+    }
+    if isinstance(engine, futures_generic_research.GenericOntologyEngine):
+        tracked["baseline_as_of"] = row["as_of"]
+        result = await engine.review(tracked, cutoff, clock=_now if live else None)
+        if live:
+            cutoff = _now()
+    else:
+        result = await engine.review(tracked, cutoff)
+    return {**result, "as_of": cutoff.isoformat()}
 
 
 @router.post("/research")
@@ -140,7 +158,12 @@ async def research(body: ResearchRequest, owner: Owner, symbol: Instrument):
         start, end = REPLAY_WINDOWS[symbol]
         cutoff = start
     version = max(RULES[symbol])
-    analysis = await RULES[symbol][version].analyze(body.question, cutoff)
+    engine = RULES[symbol][version]
+    if end is None and isinstance(engine, futures_generic_research.GenericOntologyEngine):
+        analysis = await engine.analyze(body.question, cutoff, clock=_now)
+        cutoff = datetime.fromisoformat(analysis["as_of"])
+    else:
+        analysis = await engine.analyze(body.question, cutoff)
     document = {
         **analysis,
         "symbol": symbol,
@@ -196,8 +219,22 @@ async def save_judgment(body: SaveJudgment, owner: Owner, symbol: Instrument):
         row = db.execute(query, params).fetchone()
         if not row:
             raise _missing()
-        if not any(c["id"] == body.choice_id for c in json.loads(row["snapshot_json"])["choices"]):
+        choices = json.loads(row["snapshot_json"])["choices"]
+        selected = next((c for c in choices if c["id"] == body.choice_id), None)
+        if selected is None:
             raise HTTPException(422, "请选择此次研究给出的判断")
+        if row["saved_at"] is None and futures_generic_research.missing_close_proof(
+            selected, row["as_of"], now.isoformat()
+        ):
+            raise HTTPException(410, "原收盘价缺少有效盘后凭据，请重新查证")
+        baseline = selected.get("baseline") or {}
+        if (
+            row["saved_at"] is None
+            and row["session"] == "current"
+            and baseline.get("version") == futures_generic_research.RULE_VERSION
+            and now.date().isoformat() >= baseline["target"]
+        ):
+            raise HTTPException(410, "判断已到核验日，请重新查证")
         # The first writer wins. A retry with the same choice reads back the same record.
         saved = db.execute(
             f"""UPDATE {table} SET choice_id=:choice,saved_at=:saved,expires_at=NULL
@@ -272,8 +309,7 @@ async def review_judgment(judgment_id: str, owner: Owner, symbol: Instrument):
     if engine is None:
         raise HTTPException(409, "这条判断的原复盘规则暂不可用")
     choice = next(c for c in snapshot["choices"] if c["id"] == row["choice_id"])
-    choice = {**choice, "tracking_started_at": row["saved_at"] if current else row["as_of"]}
-    result = {**await engine.review(choice, cutoff), "as_of": cutoff.isoformat()}
+    result = await review_at(engine, choice, row, cutoff, live=current)
     with get_db() as db:
         if result["status"] in {"supported", "contradicted", "observed"}:
             db.execute(

@@ -199,6 +199,13 @@ async def test_repeat_thirty_symbol_observations_reuse_kline_cache(monkeypatch):
 
     async def bars(_self, symbol, *, period, limit, adjustment):
         calls.append((symbol, period, limit, adjustment))
+        offsets = [
+            i
+            for i in range(2 * limit)
+            if (when - timedelta(days=i)).weekday() < 5
+            and (when - timedelta(days=i)).strftime("%m%d")
+            not in {"0925", "1001", "1002", "1005", "1006", "1007"}
+        ][:limit]
         return [
             KLine(
                 adjustment=adjustment,
@@ -209,7 +216,7 @@ async def test_repeat_thirty_symbol_observations_reuse_kline_cache(monkeypatch):
                 close=10,
                 volume=100,
             )
-            for offset in range(limit - 1, -1, -1)
+            for offset in reversed(offsets)
         ]
 
     monkeypatch.setattr(factory, "MARKET_PROVIDERS", ["tencent"])
@@ -227,6 +234,7 @@ async def test_repeat_thirty_symbol_observations_reuse_kline_cache(monkeypatch):
     warm = await market_thermometer.fetch_symbol_observations(symbols)
 
     assert cold == warm and all(row["ma20"] == 10 for row in warm)
+    assert all(row["history_status"] == "complete" and row["history_stale"] is False for row in warm)
     price, volume = 11, 25
     updated = await market_thermometer.fetch_symbol_observations(symbols)
     assert all(row["ma20_dist_pct"] == 10 and row["intraday_vol_pace_ratio"] == 2 for row in updated)
@@ -258,6 +266,20 @@ async def test_live_quotes_fetch_only_missing_codes_and_expire(monkeypatch):
 
 def _report(period, deducted, **fields):
     return {"REPORT_DATE": period, "KCFJCXSYJLR": deducted, **fields}
+
+
+def test_dated_quarterly_metric_does_not_leak_before_revision():
+    from datetime import date
+
+    from server.mcp_provider import _fundamentals_cutoff
+
+    row = _report("2026-09-30", 8, DJD_DEDUCTDPNP_YOY=0, NOTICE_DATE="2026-10-24", UPDATE_DATE="2026-11-02")
+    extra = tencent_provider._compute_quarterly_inflection([row])
+    fund = tencent_provider.TencentProvider()._parse_fundamentals("600000", [], quarter_extra=extra)
+    assert fund.notice_date == "2026-10-24" and fund.revision_date == "2026-11-02"
+    assert fund.deducted_net_profit_yoy_pct == 0
+    assert not _fundamentals_cutoff(fund, date(2026, 11, 1))[0]
+    assert _fundamentals_cutoff(fund, date(2026, 11, 2))[0]
 
 
 async def test_mcp_fundamentals_single_quarter_turnaround_and_roe(client, headers, monkeypatch):

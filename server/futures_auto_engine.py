@@ -18,6 +18,7 @@ from .work_lifecycle import LifecycleError
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _LOG = logging.getLogger(__name__)
 _RUNNING_PREINTERPRET = 0
+_reconcile_cursor = ("", "", "")
 
 
 def active_preinterpret_count() -> int:
@@ -58,6 +59,7 @@ async def reconcile_pending_judgments(
 ) -> int | Literal[False]:
     """Settle eligible judgments and optionally surface any failed attempt to the caller."""
     from . import futures_journal
+    from .futures_generic_research import missing_close_proof
 
     try:
         lease = manager.admit("market", persist_required=False)
@@ -68,28 +70,52 @@ async def reconcile_pending_judgments(
     settled_count = 0
     failed = False
     with lease:
-        candidates: list[tuple[str, str, dict]] = []
+        # Only pending metadata participates in sorting. Skip future targets before applying
+        # the global cap, and rotate past unresolved rows rather than repeatedly picking one table.
+        global _reconcile_cursor
         with get_db() as db:
-            jm_rows = db.execute(
-                """SELECT id, username, session, as_of, snapshot_json, choice_id, saved_at
-                   FROM jm_research_journal
-                   WHERE saved_at IS NOT NULL AND review_json IS NULL
-                   ORDER BY saved_at ASC LIMIT ?""",
-                (limit,),
-            ).fetchall()
-            for r in jm_rows:
-                candidates.append(("jm_research_journal", "JM", dict(r)))
-            fut_rows = db.execute(
-                """SELECT id, username, symbol, session, as_of, snapshot_json, choice_id, saved_at
-                   FROM futures_research_journal
-                   WHERE saved_at IS NOT NULL AND review_json IS NULL
-                   ORDER BY saved_at ASC LIMIT ?""",
-                (limit,),
-            ).fetchall()
-            for r in fut_rows:
-                candidates.append(("futures_research_journal", r["symbol"], dict(r)))
-
-        for table, symbol, row in candidates[:limit]:
+            rows = db.execute(
+                """WITH pending AS (
+                       SELECT id, 'JM' AS symbol, saved_at, session, as_of, snapshot_json, choice_id
+                         FROM jm_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
+                       UNION ALL
+                       SELECT id, symbol, saved_at, session, as_of, snapshot_json, choice_id
+                         FROM futures_research_journal WHERE saved_at IS NOT NULL AND review_json IS NULL
+                     )
+                     SELECT p.id, symbol, saved_at, as_of, choice_id,
+                            CASE WHEN choice_id IN ('close_up','close_down') THEN c.value END AS price_choice
+                       FROM pending p
+                       JOIN json_each(CASE WHEN json_valid(snapshot_json)
+                              THEN snapshot_json ELSE '{}' END, '$.choices') c
+                         ON c.type='object' AND json_extract(c.value, '$.id')=choice_id
+                      WHERE session != 'current' OR coalesce(json_extract(c.value, '$.baseline.target'),'') <= ?
+                     ORDER BY (saved_at, p.id, symbol) <= (?, ?, ?), saved_at, p.id, symbol""",
+                (current_time.date().isoformat(), *_reconcile_cursor),
+            )
+            candidates = []
+            try:
+                for item in rows:
+                    if len(candidates) >= limit:
+                        break
+                    if item["price_choice"] and missing_close_proof(
+                        json.loads(item["price_choice"]), item["as_of"], item["saved_at"]
+                    ):
+                        continue
+                    candidates.append(item)
+            finally:
+                rows.close()
+        for item in candidates:
+            symbol = item["symbol"]
+            table, _ = futures_journal._journal(symbol)
+            _reconcile_cursor = (item["saved_at"], item["id"], symbol)
+            with get_db() as db:
+                row = db.execute(
+                    f"""SELECT id, session, as_of, snapshot_json, choice_id, saved_at FROM {table}
+                        WHERE id=? AND saved_at=? AND review_json IS NULL""",
+                    (item["id"], item["saved_at"]),
+                ).fetchone()
+            if row is None:
+                continue
             try:
                 snapshot = json.loads(row["snapshot_json"])
                 engine = futures_journal.RULES.get(symbol, {}).get(snapshot.get("rule_version", 1))
@@ -107,12 +133,10 @@ async def reconcile_pending_judgments(
                 choice = next((c for c in snapshot.get("choices", []) if c["id"] == row["choice_id"]), None)
                 if choice is None:
                     continue
-                tracked = {**choice, "tracking_started_at": row["saved_at"] if is_current else row["as_of"]}
-                outcome = {
-                    **(await engine.review(tracked, cutoff)),
-                    "as_of": cutoff.isoformat(),
-                    "auto_reconciled": True,
-                }
+                outcome = await futures_journal.review_at(
+                    engine, choice, row, cutoff, live=is_current and now is None
+                )
+                outcome["auto_reconciled"] = True
                 if outcome.get("status") in {"supported", "contradicted", "observed"}:
                     with get_db() as db:
                         updated = db.execute(
@@ -127,13 +151,15 @@ async def reconcile_pending_judgments(
                                     row["id"],
                                     symbol,
                                     outcome["status"],
-                                    current_time.isoformat(timespec="seconds"),
+                                    outcome["as_of"]
+                                    if is_current
+                                    else current_time.isoformat(timespec="seconds"),
                                 ),
                             )
                             settled_count += 1
             except Exception as exc:
                 failed = True
-                _LOG.warning("Auto-reconcile skipped %s/%s (%s)", symbol, row.get("id"), type(exc).__name__)
+                _LOG.warning("Auto-reconcile skipped %s/%s (%s)", symbol, item["id"], type(exc).__name__)
     return False if report_failures and failed else settled_count
 
 

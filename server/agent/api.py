@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from typing import Any
@@ -172,6 +173,13 @@ async def chat_stream(request: Request):
 
     model_cfg: dict[str, Any] = {}
     if use_team_engine:
+        if req_team_mode not in {"auto", "direct", "roundtable"} or (
+            req_team_mode == "direct" and not (req.target_seat or "").strip()
+        ):
+            return JSONResponse({"error": "请选择有效的顾问模式与席位"}, status_code=422)
+        req.team_mode = req_team_mode
+        if len(req.question.strip()) > 2000:
+            return JSONResponse({"error": "团队提问限 2000 字，请精简或切换单模型"}, status_code=422)
         model_id = req.model or str(quota_cfg.get("preferred_model") or "") or "team-advisory"
     else:
         effective_model = req.model
@@ -190,18 +198,33 @@ async def chat_stream(request: Request):
             return JSONResponse({"error": failure.detail}, status_code=failure.status_code)
         model_cfg["_purpose_route"] = route
     effective_question = req.question.strip()
-    fp_override: str | None = None
-    if req.image_data_url and req.image_data_url.strip():
-        import hashlib as _hashlib
 
+    def bind_route(content: str) -> str:
+        if not use_team_engine:
+            return content
+        # Lookup before vision and persistence must use the same idempotency key.
+        route = [
+            content,
+            model_id,
+            workflow,
+            req_team_mode,
+            req.target_seat,
+            req.page_context,
+            entitlement["tier"],
+        ]
+        return hashlib.sha256(store._json(route).encode()).hexdigest()
+
+    fp_override: str | None = bind_route(effective_question) if use_team_engine else None
+    if req.image_data_url and req.image_data_url.strip():
         from .vision import extract_ephemeral_image_digest
 
         raw_img = req.image_data_url.strip()
         req.image_data_url = None
-        img_sha = _hashlib.sha256(raw_img.encode("utf-8")).hexdigest()
-        fp_override = _hashlib.sha256(
+        img_sha = hashlib.sha256(raw_img.encode("utf-8")).hexdigest()
+        fp_override = hashlib.sha256(
             store._json([effective_question, img_sha, model_id, workflow]).encode("utf-8")
         ).hexdigest()
+        fp_override = bind_route(fp_override)
         try:
             existing = await run_in_threadpool(
                 store.find_existing_run, user, req.conv_id, req.request_id, fp_override
@@ -222,6 +245,9 @@ async def chat_stream(request: Request):
             )
         else:
             del raw_img
+
+    if use_team_engine and len(effective_question) > 2000:
+        return JSONResponse({"error": "问题和附图摘要合计超过团队的 2000 字限制"}, status_code=422)
 
     manager = get_manager(getattr(request, "scope", None))
     try:

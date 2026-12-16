@@ -150,7 +150,7 @@ async def api_fundamentals(ticker: str, request: Request):
         )
     except ProviderNotFound:
         raise HTTPException(404, "ticker not found")
-    return fund.model_dump()
+    return fund.model_dump(exclude={"quarterly_filings"})
 
 
 _CsvCodes = Annotated[str, Field(pattern=r"^[0-9]{6}(,[0-9]{6}){0,29}$", max_length=209)]

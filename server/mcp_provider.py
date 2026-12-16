@@ -43,10 +43,11 @@ from .event_radar import extract_macro_transmission_tags, extract_policy_authori
 from .internal_tokens import load_tokens
 from .market.clock import MARKET_TZ, adaptive_swr_ttls, in_market_hours
 from .market.factory import get_chain
+from .market.industry_constituents import IndustryArgs, constituents
 from .market.kline_reads import ashare_kline, ashare_kline_batch
 from .market.margin_flows import fetch_margin_and_capital_flows
 from .market.models import Fundamentals, PriceAdjustment
-from .market.pit_disclosure import fetch_pit_fundamentals, is_report_visible_as_of
+from .market.pit_disclosure import dated_quarters, fetch_pit_fundamentals, is_report_visible_as_of
 from .market.provider import NoProviderAvailable, ProviderError
 from .market.sensor_args import (
     AShareCalendarArgs,
@@ -170,6 +171,7 @@ class WindVaneArgs(ClosedModel):
 
 class SnapshotArgs(ClosedModel):
     symbol: FuturesSymbol
+    history_limit: int = Field(default=0, ge=0, le=320)
 
 
 def _supply_equity_code(symbol: str) -> str:
@@ -218,6 +220,8 @@ def _fundamentals_cutoff(fund: Fundamentals, anchor: date) -> tuple[bool, str | 
     period = fund.report_period or reporting_period
     if not is_report_visible_as_of(period, anchor, notice_date=fund.notice_date):
         return False, period
+    if fund.revision_date and not is_report_visible_as_of(period, anchor, notice_date=fund.revision_date):
+        return False, period
     # A provider may combine statement fields from two different reporting periods.
     if (
         reporting_period
@@ -248,6 +252,7 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
         results = await asyncio.gather(*(read(code) for code in codes))
         funds = {code: fund for code, fund in zip(codes, results, strict=True) if fund is not None}
 
+    funds = {code: pair for code, pair in funds.items() if code in codes and pair[0].ticker == code}
     anchor = date.fromisoformat(as_of) if as_of is not None else None
     excluded = {}
     historical = {}
@@ -301,12 +306,46 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
         }
         status = "available"
         data_timestamp = fund.data_timestamp or fund.timestamp
+        proofs = []
+        proof = None
         if anchor is not None:
-            if code in excluded and summary is None:
+            proofs, gaps, mixed = dated_quarters(funds.get(code), summary, code, anchor)
+            # The realtime bundle may start with a future or superseded revision.
+            # Never mix its amounts/valuation with a separately dated quarter.
+            proof = next((p for p in proofs if p["period"] == fund.report_period), None)
+            if (
+                code in excluded
+                and proofs
+                and (not summary or proofs[0]["period"] > (summary.report_period or ""))
+            ):
+                proof = proofs[0]
+            fields["deducted_net_profit_yoy_pct"] = proof["value"] if proof else None
+            if mixed:
+                fields.update(dict.fromkeys(("roe_ttm", "profit_turnaround", "ps_ttm")))
+                if (
+                    not summary
+                    and sum(r.get("period") == fund.report_period for r in fund.quarterly_filings or []) > 1
+                ):
+                    fields.update(dict.fromkeys(("net_profit", "revenue", "roe")))
+            if proof and (fund.revision_date or fund.notice_date) != proof["inputs"][0]["revision"]:
+                fields.update(dict.fromkeys(("net_profit", "revenue", "roe")))
+            if (code in excluded and summary is None) or (
+                proof and (proof["period"] != fund.report_period or reporting_period_expired)
+            ):
                 fields = dict.fromkeys(fields)
-                status = "pit_filtered_unavailable"
                 data_timestamp = reporting_period_expired = None
-                unavailable.append(code)
+                if proof:
+                    target = date.fromisoformat(proof["period"])
+                    fields.update(
+                        reporting_period=proof["period"],
+                        report_period=proof["period"],
+                        latest_quarter=f"{target.year}Q{target.month // 3}",
+                        accounting_scope="东方财富季度财报指标",
+                        deducted_net_profit_yoy_pct=proof["value"],
+                    )
+                else:
+                    status = "pit_filtered_unavailable"
+                    unavailable.append(code)
             elif summary is not None:
                 data_timestamp = summary.data_timestamp
             elif datetime.fromtimestamp(data_timestamp, MARKET_TZ).date() > anchor:
@@ -330,8 +369,19 @@ async def ashare_fundamentals(symbols: list[str], as_of: str | None = None) -> d
             row["monetary_unit"] = fund.monetary_unit
         if anchor is not None:
             row.update(as_of=as_of, pit_verified=status == "available")
+            if proofs or gaps:
+                row["quarterly_evidence"] = proofs
+            if gaps:
+                row["quarterly_unavailable_periods"] = gaps
             if status == "available" and fund.notice_date:
                 row["notice_date"] = fund.notice_date
+            if status == "available" and fund.revision_date:
+                row["revision_date"] = fund.revision_date
+            if proof:
+                row["notice_date"] = proof["inputs"][0]["notice"]
+                row["revision_date"] = proof["inputs"][0]["revision"]
+            if status == "available" and fund.quarterly_source_url:
+                row["quarterly_source_url"] = public_source_url(fund.quarterly_source_url)
             if excluded.get(code) and (summary is None or summary.report_period != excluded[code]):
                 row["pit_excluded_report_period"] = excluded[code]
         items.append(row)
@@ -432,52 +482,18 @@ async def _read_global_macro(symbol: str | None) -> dict:
     if symbol is not None:
         return _public_urls(await futures_global.read_global_linkage(symbol))
 
-    quotes, usdcnh = await futures_global.refresh_global_quotes()
-    items = []
-    for code, spec in futures_global.GLOBAL_BENCHMARKS.items():
-        quote = quotes.get(code, {})
-        items.append(
-            {
-                "code": code,
-                "name": spec.name,
-                "exchange": spec.exchange,
-                "quote_unit": spec.quote_unit,
-                "domestic_symbols": list(spec.domestic_symbols),
-                "role_note": spec.role_note,
-                "status": "collected" if quote.get("price") is not None else "unavailable",
-                "price": quote.get("price"),
-                "change_pct": quote.get("change_pct"),
-                "data_as_of": quote.get("data_as_of"),
-                "source": quote.get("source"),
-            }
-        )
-    return _public_urls(
-        {
-            "status": "collected" if quotes else "unavailable",
-            "items": items,
-            "usdcnh": usdcnh,
-            "cross_spreads": futures_global.cross_market_spreads(quotes),
-        }
-    )
+    quotes, _ = await futures_global.refresh_global_quotes()
+    return _public_urls(futures_global.macro_snapshot(quotes))
 
 
 async def global_macro_parity(symbol: str | None) -> dict:
-    key = (
-        symbol,
-        id(futures_global.read_global_linkage),
-        id(futures_global.refresh_global_quotes),
-        id(futures_global.parse_usdcnh),
-        id(futures_global._compute_parity_item),
-        id(futures_global.cross_market_spreads),
-        id(public_network.async_client),
-    )
-    fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
+    # Coalesce only in-flight calls. The quote layer owns freshness, including outside A-share hours.
     return await _GLOBAL_MACRO_SWR.get_or_fetch(
-        key,
-        fresh_ttl=fresh_ttl,
-        swr_ttl=swr_ttl,
+        symbol,
+        fresh_ttl=0,
+        swr_ttl=0,
         loader=partial(_read_global_macro, symbol),
-        mark_cached=False,
+        can_cache=lambda _: False,
     )
 
 
@@ -575,7 +591,7 @@ def _is_collected_receipt(receipt) -> bool:
     )
 
 
-async def futures_snapshot_read(symbol: str) -> dict:
+async def futures_snapshot_read(symbol: str, history_limit: int = 0) -> dict:
     key = (
         database.DB_PATH,
         symbol,
@@ -586,9 +602,17 @@ async def futures_snapshot_read(symbol: str) -> dict:
         id(public_network.async_client),
     )
     fresh_ttl, swr_ttl = adaptive_swr_ttls(45.0, 300.0, now=datetime.now(MARKET_TZ))
-    return await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
+    snapshot = await _FUTURES_SNAPSHOT_SWR.get_or_fetch(
         key, fresh_ttl=fresh_ttl, swr_ttl=swr_ttl, loader=partial(_read_futures_snapshot, symbol)
     )
+    if not history_limit or not snapshot.get("bars"):
+        return snapshot
+    bars = snapshot["bars"]
+    history = futures.series_history(symbol)
+    # Extend only an identical tail. Never join different observations or alter the SWR entry.
+    if history and len(history) > len(bars) and history[-len(bars) :] == bars:
+        bars = history
+    return {**snapshot, "bars": bars[-history_limit:], "price_unit": futures._QUOTE_UNITS.get(symbol)}
 
 
 @async_work("market")
@@ -1080,7 +1104,55 @@ def _is_cache_hit(data) -> bool:
     )
 
 
+def _equity_coverage(tool: str, value) -> str | None:
+    """Count usable observations, not the non-empty containers that carry them."""
+    if tool not in {"ashare_quotes", "ashare_observations", "ashare_fundamentals"}:
+        return None
+    rows = value
+    if isinstance(value, dict):
+        for key in ("quotes", "items", "observations", "rows"):
+            if key in value:
+                rows = value[key]
+                break
+    if isinstance(rows, dict):
+        # Flat quote maps may carry envelope metadata next to the actual symbols.
+        if rows is value:
+            rows = [row for key, row in rows.items() if str(key)[-6:].isdigit() and len(str(key)) >= 6]
+            if not rows and value.get("status"):
+                return None  # Status-only response, handled by the envelope validator.
+        else:
+            rows = list(rows.values())
+    if not isinstance(rows, list) or not rows:
+        return "no_data"
+    usable = stale = 0
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") in (
+            "unavailable",
+            "pit_filtered_unavailable",
+            "error",
+            "empty",
+            "no_data",
+        ):
+            continue
+        if row.get("stale") is True or row.get("status") == "stale":
+            stale += 1
+            continue
+        if not row or row.get("pit_verified") is False:
+            continue
+        usable += 1
+    if not usable:
+        return "stale_data" if stale else "no_data"
+    if usable < len(rows) or (isinstance(value, dict) and value.get("unavailable_symbols")):
+        return "partial_unavailable"
+    return "available"
+
+
 def _observe_result(data, tool_name: str = "") -> tuple[str, str | None]:
+    coverage = _equity_coverage(tool_name, data)
+    if coverage == "no_data":
+        return "no_data", "no_data"
+    if coverage in {"stale_data", "partial_unavailable"}:
+        return "degraded", coverage
     if isinstance(data, list) and not data:
         if tool_name == "circle_public_intel":
             return "healthy", None
@@ -1267,6 +1339,9 @@ _TOOLS = {
     ),
     "futures_term_structure": _registered_tool(
         "futures_term_structure", FuturesTermStructureArgs, futures_term_structure.snapshot
+    ),
+    "ashare_industry_constituents": _registered_tool(
+        "ashare_industry_constituents", IndustryArgs, constituents
     ),
     "ashare_fundamentals": _registered_tool("ashare_fundamentals", FundamentalsArgs, ashare_fundamentals),
     "ashare_calendar": _registered_tool("ashare_calendar", AShareCalendarArgs, ashare_calendar_read),
@@ -1484,6 +1559,44 @@ async def _execute(call: ToolCall) -> dict:
 @router.get("/tools")
 async def list_tools():
     return JSONResponse(_tool_list(), headers=_HEADERS)
+
+
+def _symbol_directory():
+    from .market.akshare_provider import _stock_list_cache
+
+    frame = _stock_list_cache()
+    if frame is None or frame.empty:
+        return []
+    names = {}
+    for code, name in frame[["code", "name"]].itertuples(index=False, name=None):
+        if not isinstance(code, str) or not isinstance(name, str):
+            continue
+        try:
+            instrument = market_thermometer.classify_ashare_instrument(code.strip())
+        except ValueError:
+            continue
+        name = name.strip()
+        if instrument["asset_kind"] == "stock" and re.fullmatch(r"[^<>\x00-\x1f]{1,80}", name):
+            names[instrument["symbol"]] = name
+    return [{"symbol": code, "name": name} for code, name in sorted(names.items())]
+
+
+@router.get("/symbols")
+@async_work("market")
+async def list_symbols(request: Request):
+    """Read-only lookup metadata. Clients resolve names locally without sending questions."""
+    if request.query_params:
+        raise HTTPException(400, "证券目录不接受查询参数", headers=_HEADERS)
+    if not _admit_call():
+        raise HTTPException(429, "证券目录请求过于频繁", headers=_HEADERS)
+    try:
+        async with asyncio.timeout(_CALL_TIMEOUT):
+            items = await get_manager().run_blocking("market", _symbol_directory)
+    except (TimeoutError, ValueError, KeyError, OSError):
+        items = []
+    if not items:
+        raise HTTPException(503, "证券目录暂不可用", headers=_HEADERS)
+    return JSONResponse({"items": items}, headers=_HEADERS)
 
 
 @router.post("/call")

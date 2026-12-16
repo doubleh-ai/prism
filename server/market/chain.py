@@ -147,6 +147,10 @@ class ProviderChain:
                 self.cache.set(key, quote.model_dump(), ttl=ttl)
                 return quote, False
 
+            if method == "fundamentals" and (
+                not isinstance(result, Fundamentals) or result.ticker != cache_parts[0] or result.stale
+            ):
+                continue
             # Success — cache the JSON-shaped value
             try:
                 payload = json.loads(result.model_dump_json())
@@ -171,7 +175,13 @@ class ProviderChain:
                 val, _ = self.cache.get_stale(key)
                 if val is not None:
                     if method == "fundamentals":
-                        return Fundamentals(**{**val, "stale": True}), True
+                        try:
+                            saved = Fundamentals(**{**val, "stale": True})
+                        except (TypeError, ValueError):
+                            continue
+                        if saved.ticker != cache_parts[0]:
+                            continue
+                        return saved, True
                     return val, True
         raise NoProviderAvailable(f"all providers failed: {[p.name for p in self.providers]}") from last_err
 
@@ -501,7 +511,10 @@ class ProviderChain:
                 try:
                     cached, _ = self.cache.get(key)
                     if cached is not None:
-                        results[symbol] = Fundamentals(**{**cached, "stale": False}), False
+                        saved = Fundamentals.model_validate(cached)
+                        if saved.ticker != symbol or saved.stale:
+                            continue
+                        results[symbol] = saved, False
                         break
                 except (ValueError, TypeError, sqlite3.Error):
                     continue
@@ -523,7 +536,7 @@ class ProviderChain:
                 continue
             for symbol in remaining:
                 fund = fundamentals.get(symbol)
-                if not isinstance(fund, Fundamentals):
+                if not isinstance(fund, Fundamentals) or fund.ticker != symbol or fund.stale:
                     continue
                 fund = fund.model_copy(update={"stale": False, "source": p.name})
                 key = self._cache_key("fundamentals", p.name, symbol)

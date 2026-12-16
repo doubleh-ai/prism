@@ -268,7 +268,7 @@ def test_copilot_shared_mentions_and_diagnostics_script_error_filter():
     for (const fn of listeners.get('error') || []) {
       fn({ message: 'Script error.', filename: '', lineno: 0, colno: 0 });
       fn({ message: 'Ext fail', filename: 'chrome-extension://abc/content.js', lineno: 1, colno: 2 });
-      fn({ message: 'Real UI bug', filename: 'http://localhost/static/js/app.chat.js?v=246', lineno: 10, colno: 4 });
+      fn({ message: 'Real UI bug', filename: 'http://localhost/static/js/app.chat.js?v=250', lineno: 10, colno: 4 });
     }
     assert.equal(diagnostics.length, 1);
     assert.equal(diagnostics[0].message, 'Real UI bug');

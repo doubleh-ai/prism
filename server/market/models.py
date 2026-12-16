@@ -133,6 +133,10 @@ class Fundamentals(BaseModel):
     stale: bool = False
     source: str = Field(..., min_length=1, max_length=32)
     notice_date: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    revision_date: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    quarterly_source_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    # Filing inputs, never an as-of-specific result in the shared provider cache.
+    quarterly_filings: list[dict] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class SearchHit(BaseModel):

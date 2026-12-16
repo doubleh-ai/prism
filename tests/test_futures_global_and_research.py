@@ -75,10 +75,18 @@ def test_parse_sina_hf_quotes_and_domestic_parity_math():
 
 @pytest.mark.asyncio
 async def test_global_quotes_and_global_card_routes(client, auth_cookies, monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 30, 20, 59, 50, tzinfo=futures_global.SHANGHAI).astimezone(tz)
+
+    monkeypatch.setattr(futures_global, "datetime", Clock)
+
     def respond(req: httpx.Request) -> httpx.Response:
         url = str(req.url)
         if "hq.sinajs.cn" in url:
-            return httpx.Response(200, content=SAMPLE_HF_QUOTES.encode("gbk"))
+            aligned = SAMPLE_HF_QUOTES.replace("22:00:18", "20:59:47")
+            return httpx.Response(200, content=aligned.encode("gbk"))
         if "qt.gtimg.cn" in url:
             return httpx.Response(200, content=SAMPLE_FX.encode("gbk"))
         if "GlobalFuturesService.getGlobalFuturesDailyKLine" in url:

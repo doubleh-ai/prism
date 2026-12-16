@@ -138,6 +138,8 @@ async def test_ashare_observation_batches_have_distinct_receipts_and_match_claim
 
 
 async def test_quote_fundamentals_and_kline_register_provider_date_and_exact_values(native, monkeypatch):
+    from server.market import router
+
     chain = SimpleNamespace(
         get_quote=AsyncMock(
             return_value=(
@@ -156,7 +158,12 @@ async def test_quote_fundamentals_and_kline_register_provider_date_and_exact_val
         get_fundamentals=AsyncMock(
             return_value=(
                 Fundamentals(
-                    ticker="601689", pb=4.31, market_cap=80934000000, timestamp=TIMESTAMP, source="tencent"
+                    ticker="601689",
+                    pb=4.31,
+                    market_cap=80934000000,
+                    timestamp=TIMESTAMP,
+                    source="tencent",
+                    quarterly_filings=[{"period": "2099-12-31"}],
                 ),
                 False,
             )
@@ -164,12 +171,15 @@ async def test_quote_fundamentals_and_kline_register_provider_date_and_exact_val
         get_kline=AsyncMock(return_value=([BAR], False)),
     )
     monkeypatch.setattr(factory, "get_chain", lambda: chain)
+    monkeypatch.setattr(router, "get_chain", lambda: chain)
+    assert "quarterly_filings" not in await router.api_fundamentals("601689", None)
     for name, values in [
         ("market_quote", ("46.56", "3520000000")),
         ("market_fundamentals", ("4.31", "80934000000")),
         ("market_kline", ("46.56", "45.15")),
     ]:
         result = await native.tools.execute(name, {"ticker": "601689"}, f"observed-{name}")
+        assert "quarterly_filings" not in str(result)
         document, passages = _snapshot(native, result, name)
         assert document["symbol"] == "601689"
         excerpt = passages[0]["excerpt"]

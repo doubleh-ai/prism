@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
-from . import futures_signals, public_network
+from . import futures, futures_signals, public_network
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 TROY_OUNCE_GRAMS = 31.1034768
@@ -114,7 +114,7 @@ GLOBAL_BENCHMARKS: dict[str, GlobalBenchmarkSpec] = {
         "美元/吨",
         ("CU",),
         "lme_ton",
-        "全球制造业景气度与电网算力资本开支“铜博士”定价核心，决定沪铜进口比价窗口",
+        "全球制造业与电网投资需求的铜价参照",
     ),
     "HG": GlobalBenchmarkSpec(
         "HG",
@@ -245,7 +245,8 @@ for _gcode, _spec in GLOBAL_BENCHMARKS.items():
 
 QUOTE_TTL_SECONDS = 60.0
 HISTORY_TTL_SECONDS = 1800.0
-_quote_cache: dict[str, object] = {"ts": 0.0, "quotes": {}, "usdcnh": None}
+_quote_cache: dict[str, object] = {"ts": 0.0, "quotes": {}, "fx": None}
+_quote_lock = asyncio.Lock()
 _history_cache: dict[str, tuple[float, list[dict]]] = {}
 _kline_locks: dict[str, asyncio.Lock] = {code: asyncio.Lock() for code in GLOBAL_BENCHMARKS}
 
@@ -260,16 +261,71 @@ def normalize_global_code(value: str) -> str | None:
 def reset_caches() -> None:
     _quote_cache["ts"] = 0.0
     _quote_cache["quotes"] = {}
-    _quote_cache["usdcnh"] = None
+    _quote_cache["fx"] = None
     _history_cache.clear()
 
 
 def _finite_float(val: object) -> float | None:
+    if isinstance(val, bool):
+        return None
     try:
         num = float(val)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
     return num if math.isfinite(num) else None
+
+
+def _iso_day(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return value if date.fromisoformat(value).isoformat() == value else None
+    except ValueError:
+        return None
+
+
+def observation_state(row: dict | None, now: datetime) -> dict:
+    """Check the source day separately from the age of this leg in our cache."""
+    row = row or {}
+    day = _iso_day(row.get("data_as_of"))
+    today = now.date().isoformat()
+    status = "unavailable"
+    reason = None
+    if row.get("status") == "unavailable":
+        reason = row.get("reason") or "来源不可用"
+    elif not day or day > today:
+        reason = "来源日期缺失、无效或在未来"
+    elif day < today or row.get("status") == "stale":
+        status, reason = "stale", "历史行情，仅供参照"
+    else:
+        try:
+            collected = datetime.fromisoformat(row["collected_at"])
+            stamp = datetime.strptime(row["quote_time"], "%H:%M:%S").time()
+            observed = datetime.combine(date.fromisoformat(day), stamp, SHANGHAI)
+            age = (now - collected).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            reason = "报价或采集时间待核"
+        else:
+            if observed > collected or age < 0 or not row.get("source"):
+                reason = "来源或时点待核"
+            elif age >= QUOTE_TTL_SECONDS or row.get("stale"):
+                status, reason = "stale", "缓存已过期"
+            elif (now - observed).total_seconds() >= QUOTE_TTL_SECONDS:
+                status, reason = "stale", "上游报价已过期"
+            else:
+                status = "collected"
+    return {"status": status, "stale": status == "stale", "reason": reason}
+
+
+def fx_observation(now: datetime) -> dict:
+    fx = _quote_cache.get("fx")
+    if not isinstance(fx, dict):
+        return {"status": "unavailable", "reason": "缺少离岸汇率", "rate": None}
+    return {**fx, **observation_state(fx, now)}
+
+
+def _rate(fx: dict) -> float | None:
+    return _finite_float(fx.get("rate")) if fx.get("status") == "collected" else None
 
 
 def parse_sina_hf_quotes(text: str) -> dict[str, dict]:
@@ -298,10 +354,6 @@ def parse_sina_hf_quotes(text: str) -> dict[str, dict]:
         vol = _finite_float(parts[14]) if len(parts) > 14 else None
         if price is None or price <= 0:
             continue
-        try:
-            date.fromisoformat(q_date)
-        except ValueError:
-            q_date = datetime.now(SHANGHAI).date().isoformat()
         chg_pct = (
             round((price - prev_settle) / prev_settle * 100.0, 2)
             if prev_settle is not None and prev_settle > 0
@@ -317,7 +369,8 @@ def parse_sina_hf_quotes(text: str) -> dict[str, dict]:
             "change_pct": chg_pct,
             "volume": int(vol) if vol is not None and vol >= 0 else None,
             "quote_time": quote_time,
-            "data_as_of": q_date,
+            "data_as_of": _iso_day(q_date),
+            "quote_unit": GLOBAL_BENCHMARKS[code].quote_unit,
             "source": {
                 "name": "新浪财经全球期货",
                 "url": f"https://finance.sina.com.cn/futures/quotes/{code}.shtml",
@@ -326,21 +379,33 @@ def parse_sina_hf_quotes(text: str) -> dict[str, dict]:
     return out
 
 
-def parse_usdcnh(text: str) -> float | None:
+def _parse_fx(text: str) -> dict | None:
     for line in text.splitlines():
         if "hq_str_fx_susdcnh" in line and "=" in line:
             parts = line.split("=", 1)[-1].strip().strip('";').split(",")
             if len(parts) >= 9:
                 fx = _finite_float(parts[8]) or _finite_float(parts[1])
                 if fx and 5.0 <= fx <= 10.0:
-                    return round(fx, 4)
+                    return {
+                        "rate": round(fx, 4),
+                        "data_as_of": _iso_day(parts[17].strip()) if len(parts) > 17 else None,
+                        "quote_time": parts[0].strip(),
+                        "source": {
+                            "name": "新浪财经 USD/CNH",
+                            "url": "https://finance.sina.com.cn/money/forex/",
+                        },
+                    }
         if "whUSDCNH" in line and "~" in line:
             parts = line.split("=", 1)[-1].strip().strip('";').split("~")
             if len(parts) >= 4:
                 fx = _finite_float(parts[3])
                 if fx and 5.0 <= fx <= 10.0:
-                    return round(fx, 4)
+                    return {"rate": round(fx, 4), "source": {"name": "腾讯财经 USD/CNH"}}
     return None
+
+
+def parse_usdcnh(text: str) -> float | None:
+    return (_parse_fx(text) or {}).get("rate")
 
 
 def parse_global_kline_jsonp(text: str) -> list[dict]:
@@ -356,9 +421,7 @@ def parse_global_kline_jsonp(text: str) -> list[dict]:
         if not isinstance(item, dict):
             continue
         d_str = str(item.get("date") or "").strip()
-        try:
-            date.fromisoformat(d_str)
-        except ValueError:
+        if not _iso_day(d_str):
             continue
         c = _finite_float(item.get("close"))
         o = _finite_float(item.get("open"))
@@ -386,6 +449,11 @@ def parse_global_kline_jsonp(text: str) -> list[dict]:
 async def refresh_global_quotes(
     *, force: bool = False, raise_http_errors: bool = False
 ) -> tuple[dict[str, dict], float | None]:
+    async with _quote_lock:
+        return await _load_global_quotes(force, raise_http_errors)
+
+
+async def _load_global_quotes(force: bool, raise_http_errors: bool) -> tuple[dict[str, dict], float | None]:
     now_mono = time.monotonic()
     cached_quotes = _quote_cache.get("quotes")
     if (
@@ -394,7 +462,7 @@ async def refresh_global_quotes(
         and cached_quotes
         and now_mono - float(_quote_cache.get("ts") or 0.0) < QUOTE_TTL_SECONDS
     ):
-        return cached_quotes, _quote_cache.get("usdcnh")  # type: ignore[return-value]
+        return cached_quotes, _rate(fx_observation(datetime.now(SHANGHAI)))
 
     url_hf = SINA_HF_QUOTE_URL + "fx_susdcnh," + ",".join("hf_" + c for c in GLOBAL_BENCHMARKS)
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
@@ -403,20 +471,31 @@ async def refresh_global_quotes(
     if raise_http_errors:
         hf_resp.raise_for_status()
 
-    quotes: dict[str, dict] = {}
-    fx = _quote_cache.get("usdcnh")
+    observed = datetime.now(SHANGHAI)
+    collected_at = observed.isoformat()
+    quotes = cached_quotes if isinstance(cached_quotes, dict) else {}
     if hf_resp.status_code == 200:
         decoded = hf_resp.content[:131072].decode("gbk", errors="replace")
-        quotes = parse_sina_hf_quotes(decoded)
-        parsed_fx = parse_usdcnh(decoded)
-        if parsed_fx is not None:
-            fx = parsed_fx
-    if quotes:
-        _quote_cache["ts"] = now_mono
-        _quote_cache["quotes"] = quotes
-        _quote_cache["usdcnh"] = fx
-        return quotes, fx  # type: ignore[return-value]
-    return (cached_quotes if isinstance(cached_quotes, dict) else {}), fx  # type: ignore[return-value]
+        parsed = parse_sina_hf_quotes(decoded)
+        parsed_fx = _parse_fx(decoded)
+        # A new response cannot renew the other leg's receipt or overwrite it with a missing value.
+        if parsed:
+            quotes = {key: {**row, "collected_at": collected_at} for key, row in parsed.items()}
+            _quote_cache.update(ts=now_mono, quotes=quotes)
+        if parsed_fx:
+            _quote_cache["fx"] = {**parsed_fx, "collected_at": collected_at}
+    return quotes, _rate(fx_observation(observed))
+
+
+def _visible_history(bars: list[dict], now: datetime) -> list[dict]:
+    """Use the same Shanghai cutoff on ingestion, warm reads and the daily fallback."""
+    cutoff = now.date().isoformat()
+    return [b for b in bars if _iso_day(b.get("date")) and b["date"] <= cutoff]
+
+
+def _cached_history(code: str, now: datetime) -> list[dict]:
+    entry = _history_cache.get(code)
+    return _visible_history(entry[1], now) if entry else []
 
 
 async def get_global_history(code: str) -> list[dict]:
@@ -426,19 +505,59 @@ async def get_global_history(code: str) -> list[dict]:
     now_mono = time.monotonic()
     existing = _history_cache.get(norm)
     if existing and now_mono - existing[0] < HISTORY_TTL_SECONDS:
-        return existing[1]
+        return _visible_history(existing[1], datetime.now(SHANGHAI))
     async with _kline_locks[norm]:
         existing = _history_cache.get(norm)
         if existing and time.monotonic() - existing[0] < HISTORY_TTL_SECONDS:
-            return existing[1]
+            return _visible_history(existing[1], datetime.now(SHANGHAI))
         headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn/"}
         async with public_network.async_client(timeout=7.0) as client:
             resp = await client.get(f"{SINA_HF_KLINE_URL}?symbol={norm}", headers=headers)
             resp.raise_for_status()
             bars = parse_global_kline_jsonp(resp.content[: 2 * 1024 * 1024].decode("utf-8", errors="replace"))
+        bars = _visible_history(bars, datetime.now(SHANGHAI))
         if bars:
             _history_cache[norm] = (time.monotonic(), bars)
         return bars
+
+
+# Industry links are deliberately wider than the same-commodity comparison set.
+# Each conversion must match the source instrument's published denomination.
+_PARITY_UNITS = {
+    "oil_barrel": "美元/桶",
+    "gold_oz": "美元/盎司",
+    "silver_oz": "美元/盎司",
+    "lme_ton": "美元/吨",
+    "comex_cent_lb": "美分/磅",
+    "cbot_cent_lb": "美分/磅",
+    "cbot_soybean": "美分/蒲式耳",
+    "cbot_corn": "美分/蒲式耳",
+    "cbot_meal": "美元/短吨",
+}
+_COMPARABLE = {
+    "CAD": ("CU",),
+    "AHD": ("AL",),
+    "NID": ("NI",),
+    "SND": ("SN",),
+    "CL": ("SC",),
+    "OIL": ("SC",),
+    "GC": ("AU",),
+    "SI": ("AG",),
+    "SM": ("M",),
+    "HG": ("CU",),
+    "BO": ("Y",),
+    "S": ("A", "B"),
+    "C": ("C",),
+    "CT": ("CF",),
+}
+
+
+def _matches(spec: GlobalBenchmarkSpec, quote: dict) -> bool:
+    return (
+        quote.get("code") == spec.code
+        and quote.get("quote_unit") == spec.quote_unit
+        and spec.quote_unit == _PARITY_UNITS.get(spec.parity_kind)
+    )
 
 
 def _compute_parity_item(
@@ -449,13 +568,16 @@ def _compute_parity_item(
     usdcnh: float | None,
 ) -> dict | None:
     px = _finite_float(quote.get("price"))
-    if px is None or px <= 0 or usdcnh is None or usdcnh <= 0:
+    if not _matches(spec, quote) or px is None or px <= 0 or not usdcnh or not 5 <= usdcnh <= 10:
+        return None
+    if domestic_symbol and domestic_symbol not in _COMPARABLE.get(spec.code, ()):
         return None
     kind = spec.parity_kind
     rmb_equiv: float | None = None
     rmb_unit = ""
     ratio: float | None = None
     spread: float | None = None
+    rmb_taxed: float | None = None
     note = ""
 
     if kind == "oil_barrel":
@@ -463,9 +585,10 @@ def _compute_parity_item(
         rmb_unit = "元/桶"
         if domestic_symbol == "SC" and domestic_close and domestic_close > 0:
             spread = round(domestic_close - rmb_equiv, 2)
+            direction = "升水" if spread > 0 else "贴水" if spread < 0 else "持平"
             note = (
-                f"按离岸汇率 {usdcnh} 折算裸桶价约 {rmb_equiv} 元/桶；"
-                f"国内 SC 较外盘{'升水' if spread >= 0 else '贴水'} {abs(spread):.2f} 元/桶（含中东海运费与交割品质差）"
+                f"按离岸汇率 {usdcnh} 折算裸桶价约 {rmb_equiv} 元/桶，"
+                f"国内 SC 较外盘{direction} {abs(spread):.2f} 元/桶（未计海运费与交割品质差）"
             )
         else:
             note = f"按离岸汇率 {usdcnh} 折算约 {rmb_equiv} 元/桶（未含海运保费与增值税）"
@@ -495,8 +618,7 @@ def _compute_parity_item(
         if domestic_close and domestic_close > 0 and domestic_symbol in {"CU", "AL", "NI", "SN"}:
             ratio = round(domestic_close / px, 2)
             parity_ratio = round(usdcnh * 1.13, 2)
-            window_state = "进口比价窗口偏开" if ratio >= parity_ratio else "进口窗口偏关/出口占优"
-            note = f"实时沪伦比 {ratio}（含13%增值税理论比值锚 {parity_ratio} · {window_state}）"
+            note = f"同日沪伦比 {ratio}（按13%税率简化折算的参考比值 {parity_ratio}，未计运费、升贴水与港杂）"
         else:
             note = f"含13%增值税折算约 {int(rmb_equiv)} 元/吨"
     elif kind == "comex_cent_lb":
@@ -536,29 +658,83 @@ def _compute_parity_item(
         "rmb_unit": rmb_unit,
         "shfe_lme_ratio": ratio,
         "spread": spread,
+        "spread_anchor": (rmb_taxed if kind == "silver_oz" else rmb_equiv) if spread is not None else None,
         "usdcnh": usdcnh,
         "note": note,
+    }
+
+
+def _comparison(spec, quote, fx, now, symbol=None, market=None):
+    """One gate for forward and reverse cards. A conversion alone is not a domestic spread."""
+    state = observation_state(quote, now)
+    day = market.get("data_as_of") if isinstance(market, dict) else None
+    result = {"comparison_status": "unavailable", "domestic_as_of": day, "parity": None, "reason": None}
+    if not spec.parity_kind or (symbol and symbol not in _COMPARABLE.get(spec.code, ())):
+        return {**result, "comparison_status": "reference_only", "reason": "关联参照，不计算内外盘比价"}
+    if state["status"] != "collected":
+        return {**result, "reason": state["reason"]}
+    if not _matches(spec, quote):
+        return {**result, "reason": "外盘品种或报价单位待核"}
+    if fx.get("status") != "collected":
+        return {**result, "reason": "离岸汇率日期或时效待核"}
+    close = None
+    if market is not None:
+        if not isinstance(market, dict):
+            return {**result, "reason": "国内日线来源与日期待核"}
+        values = market.get("values") or {}
+        close = _finite_float(values.get("close"))
+        if (
+            market.get("status") != "collected"
+            or market.get("stale")
+            or values.get("series_symbol", symbol + "0") != symbol + "0"
+            or not market.get("source")
+            or close is None
+            or close <= 0
+            or day != quote["data_as_of"]
+        ):
+            return {**result, "reason": "国内日线缺失或与外盘日期不一致"}
+        expected = {"oil_barrel": "元/桶", "gold_oz": "元/克", "silver_oz": "元/千克"}.get(
+            spec.parity_kind, "元/吨"
+        )
+        if values.get("quote_unit") != expected:
+            return {**result, "reason": "国内计价单位不匹配"}
+    parity = _compute_parity_item(spec, quote, symbol, close, _rate(fx))
+    if not parity:
+        return {**result, "reason": "缺少有效报价或汇率"}
+    comparable = parity["spread"] is not None or parity["shfe_lme_ratio"] is not None
+    return {
+        **result,
+        "comparison_status": "comparable" if comparable else "conversion_only",
+        "parity": parity,
     }
 
 
 def cached_universe_benchmarks() -> list[dict]:
     """Return global benchmark tiles synchronously from memory cache (0 network calls)."""
     quotes = _quote_cache.get("quotes") if isinstance(_quote_cache.get("quotes"), dict) else {}
-    usdcnh = _finite_float(_quote_cache.get("usdcnh"))
+    now = datetime.now(SHANGHAI)
+    fx = fx_observation(now)
     out: list[dict] = []
     for code, spec in GLOBAL_BENCHMARKS.items():
         q = quotes.get(code)
-        hist_entry = _history_cache.get(code)
-        bars = hist_entry[1] if hist_entry else None
-        pct_map = futures_signals.percentiles(bars) if bars and len(bars) >= 2 else {}
+        bars = _cached_history(code, now)
+        pct_map = futures_signals.percentiles(bars)
         preview = None
         if q:
-            parity = _compute_parity_item(spec, q, None, None, usdcnh)
+            comparison = _comparison(spec, q, fx, now)
+            parity = comparison["parity"]
             preview = {
+                **observation_state(q, now),
+                "collected_at": q.get("collected_at"),
+                "comparison_status": comparison["comparison_status"],
+                "reason": comparison["reason"],
+                "fx": fx,
                 "close": q["price"],
                 "change_pct": q["change_pct"],
                 "pct_5y": pct_map.get("close_pct_5y"),
                 "pct_1y": pct_map.get("close_pct_1y"),
+                "percentiles_as_of": pct_map.get("data_as_of"),
+                "span_label": pct_map.get("span_label"),
                 "quote_unit": spec.quote_unit,
                 "quote_time": q.get("quote_time"),
                 "data_as_of": q.get("data_as_of"),
@@ -569,10 +745,16 @@ def cached_universe_benchmarks() -> list[dict]:
             prev_c = bars[-2]["close"]
             chg = round((bars[-1]["close"] / prev_c - 1.0) * 100.0, 2) if prev_c else None
             preview = {
+                "status": "stale",
+                "stale": True,
+                "reason": "仅有历史日线",
+                "comparison_status": "unavailable",
                 "close": bars[-1]["close"],
                 "change_pct": chg,
                 "pct_5y": pct_map.get("close_pct_5y"),
                 "pct_1y": pct_map.get("close_pct_1y"),
+                "percentiles_as_of": pct_map.get("data_as_of"),
+                "span_label": pct_map.get("span_label"),
                 "quote_unit": spec.quote_unit,
                 "quote_time": "",
                 "data_as_of": bars[-1]["date"],
@@ -597,107 +779,198 @@ def cached_universe_benchmarks() -> list[dict]:
     return out
 
 
-async def read_global_linkage(symbol: str, domestic_close: float | None = None) -> dict:
-    """Build the overseas benchmark & import-parity card for a domestic futures symbol."""
-    codes = DOMESTIC_TO_GLOBAL.get(symbol, ())
-    if not codes:
-        return {
-            "status": "not_applicable",
-            "items": [],
-            "cross_spreads": [],
-            "usdcnh": None,
-        }
-    quotes, usdcnh = await refresh_global_quotes()
-    items: list[dict] = []
-    for code in codes:
-        spec = GLOBAL_BENCHMARKS[code]
-        q = quotes.get(code)
-        if not q:
-            continue
-        hist_entry = _history_cache.get(code)
-        bars = hist_entry[1] if hist_entry else None
-        pct_5y = futures_signals.percentiles(bars).get("close_pct_5y") if bars and len(bars) >= 2 else None
-        parity = _compute_parity_item(spec, q, symbol, domestic_close, usdcnh)
+_LEG_FIELDS = ("code", "price", "quote_unit", "data_as_of", "quote_time", "collected_at", "source")
+
+
+def _coverage(rows):
+    statuses = {row.get("status") for row in rows if row.get("price") is not None}
+    if "collected" in statuses:
+        return "collected" if len(statuses) == 1 else "partial"
+    if any(row.get("stale") for row in rows):
+        return "stale"
+    return "unavailable"
+
+
+def macro_snapshot(quotes):
+    now = datetime.now(SHANGHAI)
+    fx = fx_observation(now)
+    items = []
+    for code, spec in GLOBAL_BENCHMARKS.items():
+        q = quotes.get(code) or {}
         items.append(
             {
                 "code": code,
                 "name": spec.name,
                 "exchange": spec.exchange,
-                "price": q["price"],
-                "change_pct": q["change_pct"],
                 "quote_unit": spec.quote_unit,
-                "quote_time": q.get("quote_time") or "",
-                "data_as_of": q.get("data_as_of") or "",
-                "pct_5y": pct_5y,
+                "domestic_symbols": list(spec.domestic_symbols),
                 "role_note": spec.role_note,
-                "parity": parity,
-                "source": q["source"],
+                **{
+                    k: q.get(k)
+                    for k in ("price", "change_pct", "data_as_of", "quote_time", "collected_at", "source")
+                },
+                **observation_state(q, now),
             }
         )
-
     return {
-        "status": "collected" if items else "unavailable",
-        "usdcnh": usdcnh,
+        "status": _coverage(items),
         "items": items,
-        "cross_spreads": cross_market_spreads(quotes, symbol=symbol),
+        "fx": fx,
+        "usdcnh": _rate(fx),
+        "cross_spreads": cross_market_spreads(quotes, now=now),
     }
 
 
-def cross_market_spreads(quotes: dict[str, dict], *, symbol: str | None = None) -> list[dict]:
-    """Build the observed cross-market spreads, optionally for one domestic symbol."""
-    codes = DOMESTIC_TO_GLOBAL.get(symbol, ()) if symbol is not None else GLOBAL_BENCHMARKS
-    cross_spreads: list[dict] = []
-    if "CL" in quotes and "OIL" in quotes and ("CL" in codes or "OIL" in codes):
-        brent = quotes["OIL"]["price"]
-        wti = quotes["CL"]["price"]
-        diff = round(brent - wti, 2)
-        cross_spreads.append(
+async def read_global_linkage(symbol: str) -> dict:
+    """Build reference rows first. Domestic comparisons require a sourced daily bar."""
+    codes = DOMESTIC_TO_GLOBAL.get(symbol, ())
+    if not codes:
+        return {"status": "not_applicable", "items": [], "cross_spreads": [], "usdcnh": None}
+    quotes, _ = await refresh_global_quotes()
+    return cached_linkage(symbol, quotes)
+
+
+def cached_linkage(symbol: str, quotes=None) -> dict:
+    if quotes is None:
+        quotes = _quote_cache.get("quotes") or {}
+    codes = DOMESTIC_TO_GLOBAL.get(symbol, ())
+    now = datetime.now(SHANGHAI)
+    fx = fx_observation(now)
+    items = []
+    for code in codes:
+        spec = GLOBAL_BENCHMARKS[code]
+        q = quotes.get(code)
+        if not q:
+            continue
+        pct_map = futures_signals.percentiles(_cached_history(code, now))
+        items.append(
             {
-                "label": "Brent − WTI 跨大西洋原油价差",
-                "value": f"{'+' if diff >= 0 else ''}{diff:.2f} 美元/桶",
-                "hint": "价差走阔通常反映中东/欧洲海运地缘风险溢价上升或北美库欣累库",
+                "name": spec.name,
+                "exchange": spec.exchange,
+                "role_note": spec.role_note,
+                **{k: q.get(k) for k in _LEG_FIELDS},
+                "change_pct": q.get("change_pct"),
+                "pct_5y": pct_map.get("close_pct_5y"),
+                "percentiles_as_of": pct_map.get("data_as_of"),
+                "span_label": pct_map.get("span_label"),
+                **observation_state(q, now),
+                **_comparison(spec, q, fx, now, symbol),
             }
         )
-    if "GC" in quotes and "SI" in quotes and ("GC" in codes or "SI" in codes):
-        gsr = round(quotes["GC"]["price"] / quotes["SI"]["price"], 1) if quotes["SI"]["price"] > 0 else None
-        if gsr is not None:
-            cross_spreads.append(
-                {
-                    "label": "COMEX 外盘金银比 (GC / SI)",
-                    "value": f"{gsr} 倍",
-                    "hint": "85倍以上多对应衰退避险定价，70倍以下多对应再通胀与光伏工业顺周期弹性",
-                }
-            )
-    if "CAD" in quotes and "HG" in quotes and symbol in {None, "CU"}:
-        hg_ton = round((quotes["HG"]["price"] / 100.0) / POUND_METRIC_TONS, 1)
-        diff_cu = round(hg_ton - quotes["CAD"]["price"], 1)
-        cross_spreads.append(
+    return {
+        "status": _coverage(items),
+        "usdcnh": _rate(fx),
+        "fx": fx,
+        "items": items,
+        "cross_spreads": cross_market_spreads(quotes, symbol=symbol, now=now),
+    }
+
+
+_CROSSES = (
+    ("OIL", "CL", "Brent − WTI 跨大西洋原油价差", "布伦特原油减去 WTI 原油，同日报价。"),
+    ("GC", "SI", "COMEX 外盘金银比 (GC / SI)", "纽约黄金与白银同日每盎司报价之比。"),
+    ("HG", "CAD", "COMEX 美铜 − LME 伦铜溢价", "美铜先从美分/磅折为美元/吨，再减去伦铜报价。"),
+)
+
+
+def cross_market_spreads(
+    quotes: dict[str, dict], *, symbol: str | None = None, global_code: str | None = None, now=None
+) -> list[dict]:
+    """Only the two observed legs are needed. A bad pair cannot disable its peers."""
+    now = now or datetime.now(SHANGHAI)
+    spreads = []
+    for a, b, label, hint in _CROSSES:
+        if global_code and global_code not in (a, b):
+            continue
+        if symbol and not any(symbol in _COMPARABLE.get(code, ()) for code in (a, b)):
+            continue
+        if a not in quotes or b not in quotes:
+            continue
+        legs = [{k: quotes[code].get(k) for k in (*_LEG_FIELDS, "stale")} for code in (a, b)]
+        value = None
+        if all(
+            _matches(GLOBAL_BENCHMARKS[code], leg)
+            and observation_state(leg, now)["status"] == "collected"
+            and (_finite_float(leg["price"]) or 0) > 0
+            for code, leg in zip((a, b), legs, strict=True)
+        ):
+            x, y = (float(leg["price"]) for leg in legs)
+            if a == "OIL":
+                value = f"{x - y:+.2f} 美元/桶"
+            elif a == "GC":
+                value = f"{x / y:.1f} 倍"
+            else:
+                value = f"{round(x / 100 / POUND_METRIC_TONS, 1) - y:+.1f} 美元/吨"
+        spreads.append(
             {
-                "label": "COMEX 美铜 − LME 伦铜溢价",
-                "value": f"{'+' if diff_cu >= 0 else ''}{diff_cu} 美元/吨",
-                "hint": "高溢价驱动全球显性精铜库存向北美交割库虹吸搬运",
+                "label": label,
+                "value": value,
+                "legs": legs,
+                "hint": hint,
+                "status": "collected" if value else "unavailable",
+                "reason": None if value else "两端报价、单位或时点待核",
             }
         )
+    return spreads
 
-    return cross_spreads
 
-
-def enrich_linkage_with_domestic_close(
-    linkage: dict | None, symbol: str, domestic_close: float | None
-) -> dict | None:
-    """Recompute parity spreads once the domestic card's latest close is resolved."""
-    if not linkage or linkage.get("status") != "collected" or not domestic_close or domestic_close <= 0:
+def enrich_linkage_with_domestic_close(linkage: dict | None, symbol: str, market: dict) -> dict | None:
+    """Revalidate derived values even when the enclosing workspace card is still cached."""
+    if not linkage or linkage.get("status") == "not_applicable":
         return linkage
-    usdcnh = _finite_float(linkage.get("usdcnh"))
-    updated_items = []
-    for item in linkage.get("items") or []:
-        spec = GLOBAL_BENCHMARKS.get(item["code"])
-        if spec:
-            parity = _compute_parity_item(spec, item, symbol, domestic_close, usdcnh)
-            updated_items.append({**item, "parity": parity})
-        else:
-            updated_items.append(item)
-    return {**linkage, "items": updated_items}
+    now = datetime.now(SHANGHAI)
+    old_fx = linkage.get("fx") or {}
+    fx = {**old_fx, **observation_state(old_fx, now)}
+    items = []
+    for row in linkage.get("items") or []:
+        code = row.get("code")
+        if code not in DOMESTIC_TO_GLOBAL.get(symbol, ()):
+            continue
+        spec = GLOBAL_BENCHMARKS[code]
+        as_of = _iso_day(row.get("percentiles_as_of"))
+        if not as_of or as_of > now.date().isoformat():
+            row = {**row, "pct_5y": None, "percentiles_as_of": None, "span_label": None}
+        items.append(
+            {**row, **observation_state(row, now), **_comparison(spec, row, fx, now, symbol, market or {})}
+        )
+    legs = {
+        leg["code"]: leg
+        for spread in linkage.get("cross_spreads", [])
+        for leg in spread.get("legs", [])
+        if leg.get("code")
+    }
+    return {
+        **linkage,
+        "status": _coverage(items),
+        "items": items,
+        "fx": fx,
+        "usdcnh": _rate(fx),
+        "cross_spreads": cross_market_spreads(legs, symbol=symbol, now=now),
+    }
+
+
+def research_linkage(card: dict) -> dict | None:
+    """Do not trust a cached parity note or a hand-picked first industry reference."""
+    raw = card.get("global_linkage") or {}
+    if raw.get("status") not in {"collected", "partial"} or raw.get("stale"):
+        return None
+    link = enrich_linkage_with_domestic_close(raw, card.get("symbol"), card.get("market") or {})
+    cutoff = _iso_day(str(card.get("generated_at", ""))[:10])
+    items = [
+        row
+        for row in link["items"]
+        if row.get("parity")
+        and (not cutoff or (row["data_as_of"] <= cutoff and (row.get("percentiles_as_of") or "") <= cutoff))
+    ]
+    if not items:
+        return None
+    items.sort(key=lambda row: row["comparison_status"] != "comparable")
+    return {
+        **link,
+        "status": "collected",
+        "items": items,
+        "cross_spreads": [s for s in link["cross_spreads"] if s["value"] is not None],
+    }
 
 
 async def build_global_card(
@@ -708,23 +981,33 @@ async def build_global_card(
     if not norm:
         raise KeyError("unknown_global_symbol")
     spec = GLOBAL_BENCHMARKS[norm]
-    quotes, usdcnh = await refresh_global_quotes()
     bars = await get_global_history(norm)
+    quotes, _ = await refresh_global_quotes()
+    now = datetime.now(SHANGHAI)
+    bars = _visible_history(bars, now)
+    fx = fx_observation(now)
     q = quotes.get(norm)
-    now_iso = datetime.now(SHANGHAI).isoformat(timespec="seconds")
+    now_iso = now.isoformat(timespec="seconds")
 
     pct_map = futures_signals.percentiles(bars) if bars and len(bars) >= 2 else {}
     tech_vals = futures_signals.technicals(bars) if bars and len(bars) >= 20 else {}
 
     latest_close = q["price"] if q else (bars[-1]["close"] if bars else None)
-    latest_date = (q.get("data_as_of") if q else None) or (bars[-1]["date"] if bars else None)
+    latest_date = q.get("data_as_of") if q else (bars[-1]["date"] if bars else None)
+    state = (
+        observation_state(q, now)
+        if q
+        else {
+            "status": "stale" if bars else "unavailable",
+            "reason": "仅有历史日线" if bars else "未取得行情",
+            "stale": bool(bars),
+        }
+    )
     change_pct = q.get("change_pct") if q else None
-    if change_pct is None and bars and len(bars) >= 2 and bars[-2]["close"] > 0:
+    if not q and bars and len(bars) >= 2 and bars[-2]["close"] > 0:
         change_pct = round((bars[-1]["close"] / bars[-2]["close"] - 1.0) * 100.0, 2)
 
-    parity = (
-        _compute_parity_item(spec, q or {"price": latest_close}, None, None, usdcnh) if latest_close else None
-    )
+    comparison = _comparison(spec, q, fx, now)
 
     domestic_peers = []
     for dsym in spec.domestic_symbols:
@@ -735,22 +1018,25 @@ async def build_global_card(
             if dbars and len(dbars) >= 2 and dbars[-2]["close"] > 0
             else None
         )
-        dp = (
-            _compute_parity_item(spec, {"price": latest_close}, dsym, dclose, usdcnh)
-            if latest_close
-            else None
-        )
+        domestic = {
+            "status": "collected" if dbars else "unavailable",
+            "source": {"name": "国内连续日线"},
+            "data_as_of": dbars[-1].get("date") if dbars else None,
+            "values": {"close": dclose, "quote_unit": futures._QUOTE_UNITS.get(dsym)},
+        }
+        peer = _comparison(spec, q, fx, now, dsym, domestic)
         domestic_peers.append(
             {
                 "symbol": dsym,
                 "name": domestic_names.get(dsym, dsym),
                 "close": dclose,
                 "change_pct": dchg,
-                "parity_note": dp["note"] if dp else "",
+                **peer,
+                "quote_unit": domestic["values"]["quote_unit"],
+                "parity_note": (peer["parity"] or {}).get("note", ""),
             }
         )
 
-    cross_linkage = await read_global_linkage(spec.domestic_symbols[0] if spec.domestic_symbols else "")
     from . import futures_card_insights
 
     card_payload = {
@@ -765,14 +1051,15 @@ async def build_global_card(
         "quote_unit": spec.quote_unit,
         "role_note": spec.role_note,
         "generated_at": now_iso,
-        "usdcnh": usdcnh,
-        "live_quote": q,
-        "parity": parity,
+        "usdcnh": _rate(fx),
+        "fx": fx,
+        "live_quote": {**q, **state} if q else None,
+        **comparison,
         "percentiles": pct_map,
         "market": {
-            "status": "collected"
-            if (latest_close is not None and bars)
-            else ("partial" if latest_close else "unavailable"),
+            **state,
+            "status": "partial" if state["status"] == "collected" and not bars else state["status"],
+            "collected_at": q.get("collected_at") if q else None,
             "data_as_of": latest_date,
             "source": {
                 "name": "新浪财经全球期货",
@@ -780,12 +1067,12 @@ async def build_global_card(
             },
             "values": {
                 "close": latest_close,
-                "open": (q.get("open") if q else None) or (bars[-1]["open"] if bars else None),
-                "high": (q.get("high") if q else None) or (bars[-1]["high"] if bars else None),
-                "low": (q.get("low") if q else None) or (bars[-1]["low"] if bars else None),
-                "prev_settle": q.get("prev_settle") if q else (bars[-2]["close"] if len(bars) >= 2 else None),
+                "open": q.get("open") if q else (bars[-1].get("open") if bars else None),
+                "high": q.get("high") if q else (bars[-1].get("high") if bars else None),
+                "low": q.get("low") if q else (bars[-1].get("low") if bars else None),
+                "prev_settle": q.get("prev_settle") if q else None,
                 "change_pct": change_pct,
-                "volume": (q.get("volume") if q else None) or (bars[-1].get("volume") if bars else None),
+                "volume": q.get("volume") if q else (bars[-1].get("volume") if bars else None),
                 "quote_time": q.get("quote_time") if q else "",
                 "quote_unit": spec.quote_unit,
                 "series_symbol": f"{spec.exchange}:{norm}",
@@ -796,14 +1083,17 @@ async def build_global_card(
         },
         "technicals": {
             "status": "collected" if tech_vals else "unavailable",
-            "data_as_of": bars[-1]["date"] if bars else latest_date,
+            "data_as_of": bars[-1]["date"] if bars else None,
             "source": {
                 "name": "新浪全球期货连续日线",
                 "url": f"https://finance.sina.com.cn/futures/quotes/{norm}.shtml",
             },
             "values": tech_vals if tech_vals else None,
         },
-        "cross_spreads": cross_linkage.get("cross_spreads") or [],
+        "cross_spreads": cross_market_spreads(quotes, global_code=norm, now=now),
         "domestic_peers": domestic_peers,
     }
-    return futures_card_insights.attach_card_insights(card_payload)
+    futures_card_insights.attach_card_insights(card_payload)
+    if card_payload["technicals"]["data_as_of"] != latest_date:
+        card_payload["card_insights"]["technicals"] = []
+    return card_payload

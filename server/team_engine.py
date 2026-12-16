@@ -8,14 +8,19 @@ import hmac
 import json
 import logging
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import config
 from .agent import store
+from .agent.public_text import public_answer_text
 from .agent.runtime import Active, Outcome, _save_assistant_message
+from .database import get_db
+from .source_urls import redact_source_text
 
 log = logging.getLogger(__name__)
 
@@ -48,6 +53,85 @@ def sign_team_engine_headers(
         "X-Team-Timestamp": ts,
         "X-Team-Body-Sha256": body_hash,
         "X-Team-Signature": signature,
+    }
+
+
+class _UsageMonth(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    month: str = Field(pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$")
+    today_turns: int = Field(ge=0)
+    turns: int = Field(ge=0)
+    legacy_turns: int = Field(ge=0)
+    calls: int = Field(ge=0)
+    pending_calls: int = Field(ge=0)
+    estimated_calls: int = Field(ge=0)
+    confirmed_cny: float = Field(ge=0)
+    held_cny: float = Field(ge=0)
+
+
+class _ClientUsage(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    client_id: str
+    access_tier: str
+    as_of: str
+    current: _UsageMonth
+    prior_holds: list[_UsageMonth]
+
+
+def _team_budget_cny(monthly_usd):
+    return round(float(monthly_usd) * _USD_CNY_REF, 2) if monthly_usd is not None else None
+
+
+async def fetch_client_usage(username: str, entitlement: dict, quota: dict) -> dict:
+    """Read the authenticated customer's statement without using the shared routing cache."""
+    if not entitlement["authorized"]:
+        return {"status": "disabled"}
+    unavailable = {"status": "unavailable"}
+    if not entitlement["enabled"] or not team_engine_configured():
+        return unavailable
+    path = "/api/bridge/client-usage"
+    tier = entitlement["tier"]
+    raw = json.dumps({"client_id": username, "access_tier": tier}, ensure_ascii=False).encode()
+    headers = sign_team_engine_headers(method="POST", path=path, body_bytes=raw)
+    try:
+        async with (
+            asyncio.timeout(2),
+            httpx.AsyncClient(transport=_CUSTOM_TRANSPORT, timeout=1.5, trust_env=False) as client,
+        ):
+            response = await client.post(
+                str(config.TEAM_ENGINE_URL).strip().rstrip("/") + path,
+                content=raw,
+                headers={**headers, "Content-Type": "application/json"},
+            )
+        if response.status_code != 200:
+            return unavailable
+        data = _ClientUsage.model_validate_json(response.content)
+        stamp = datetime.fromisoformat(data.as_of)
+        months = [row.month for row in data.prior_holds]
+        if (
+            data.client_id != username
+            or data.access_tier != tier
+            or stamp.utcoffset() != timedelta(hours=8)
+            or data.current.month != stamp.strftime("%Y-%m")
+            or len(set(months)) != len(months)
+            or any(m >= data.current.month for m in months)
+            or any(
+                row.today_turns > row.turns
+                or row.legacy_turns > row.turns
+                or not row.estimated_calls <= row.pending_calls <= row.calls
+                for row in [data.current, *data.prior_holds]
+            )
+        ):
+            return unavailable
+    except (httpx.HTTPError, TimeoutError, ValueError, OSError, httpx.InvalidURL):
+        return unavailable
+    return {
+        "status": "available",
+        "daily_turns_limit": quota["daily_calls_limit"],
+        "monthly_budget_cny": _team_budget_cny(quota["monthly_budget_usd"]),
+        **data.model_dump(exclude={"client_id", "access_tier"}),
     }
 
 
@@ -113,6 +197,8 @@ def _seat_card_from_seat(seat: dict[str, Any]) -> dict[str, Any]:
         "animal_id": str(seat.get("animal_id") or ""),
         "stance": str(seat.get("stance") or "neutral"),
         "stance_cn": str(seat.get("stance_cn") or ""),
+        "source": str(seat.get("source") or ""),
+        "model_id": str(seat.get("model_id") or ""),
         "summary_cn": first_line[:220],
     }
 
@@ -137,6 +223,41 @@ def _build_team_meta(
             str(item.get("seat_id") or "") for item in seats if isinstance(item, dict) and item.get("seat_id")
         ]
     return meta
+
+
+def _advisory_context(user: str, run: dict) -> list[dict[str, str]]:
+    """Only forward the last two completed advisory exchanges in this owned dialogue."""
+    with get_db() as db:
+        rows = db.execute(
+            """SELECT q.content, json_extract(a.content,'$.text')
+               FROM native_agent_dialogues d
+               JOIN conversations c ON c.id=d.conv_id AND c.username=d.username
+               JOIN users u ON u.username=d.username
+               JOIN native_agent_runs r ON r.run_id=d.run_id AND r.username=d.username
+               JOIN messages q ON q.id=d.user_message_id AND q.conv_id=d.conv_id
+               JOIN messages a ON a.id=d.assistant_message_id AND a.conv_id=d.conv_id
+               WHERE d.username=? AND d.conv_id=? AND c.deleted_at IS NULL AND u.disabled_at IS NULL
+                 AND r.status='completed' AND q.role='user' AND a.role='assistant'
+                 AND a.id < (SELECT user_message_id FROM native_agent_dialogues
+                             WHERE run_id=? AND username=d.username AND conv_id=d.conv_id)
+                 AND CASE WHEN json_valid(a.content) THEN
+                     json_extract(a.content,'$.native_agent.engine')='team-advisory' ELSE 0 END
+               ORDER BY a.id DESC LIMIT 2""",
+            (user, run["conv_id"], run["run_id"]),
+        ).fetchall()
+    history = []
+    for question, reply in reversed(rows):
+        if not isinstance(reply, str) or "附图瞬时识别摘要" in question or "data:image/" in question:
+            continue
+        pair = [
+            redact_source_text(public_answer_text(item) or "").strip()[:180] for item in (question, reply)
+        ]
+        if all(pair):
+            history.extend(
+                {"sender_kind": role, "content_cn": content}
+                for role, content in zip(("user", "assistant"), pair, strict=True)
+            )
+    return history
 
 
 def start_federated_team_run(
@@ -176,11 +297,14 @@ def start_federated_team_run(
         unlimited = bool(q_cfg.get("unlimited_quota"))
         daily_cap = None if unlimited else q_cfg.get("daily_calls_limit")
         monthly_usd = None if unlimited else q_cfg.get("monthly_budget_usd")
-        monthly_cny = round(float(monthly_usd) * _USD_CNY_REF, 2) if monthly_usd is not None else None
+        monthly_cny = _team_budget_cny(monthly_usd)
         tier = str(entitlement.get("tier") or "studio_vip")
         engine_id = "team-owner" if tier == "studio_owner" else "team-advisory"
         payload = {
             "client_id": user,
+            "request_id": run_id,
+            "conv_id": run["conv_id"],
+            "history": await run_in_threadpool(_advisory_context, user, run) if tier == "studio_vip" else [],
             "access_tier": tier,
             "message": str(run["question"]),
             "mode": str(getattr(req, "team_mode", None) or "auto"),

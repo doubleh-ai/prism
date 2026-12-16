@@ -2025,18 +2025,21 @@ details.ref-fold[open] .ref-fold__hint {
   color: var(--text2, #586d5b);
   line-height: 1.45;
 }
-.um-progress {
-  height: 5px;
-  border-radius: 999px;
-  background: var(--border, #dfe5da);
-  overflow: hidden;
-  margin-top: 4px;
+.um-dialog { overflow-wrap: anywhere; }
+.um-platform, .um-notice, .um-section-hd small {
+  color: var(--text2, #586d5b);
+  font-size: 12px;
+  line-height: 1.6;
 }
-.um-progress i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  background: var(--accent, #2d6b58);
+.um-platform { margin: -10px 0 16px; }
+.um-notice { margin: 0 0 14px; }
+.um-retry {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  padding: 6px 12px;
+  cursor: pointer;
 }
 .um-section-hd {
   display: flex;
@@ -2131,6 +2134,8 @@ details.ref-fold[open] .ref-fold__hint {
 }
 .um-breakdown-row {
   display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   align-items: center;
   justify-content: space-between;
   font-size: 12px;

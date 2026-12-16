@@ -97,11 +97,11 @@ def _clean_html_text(text: str) -> str:
     return re.sub(r"\s+", " ", stripped).strip()
 
 
-def _parse_pubdate(raw_date: str) -> tuple[str, float]:
-    now_dt = datetime.now(SHANGHAI)
+def _parse_pubdate(raw_date: str) -> tuple[str, float] | None:
+    """Only the wire can supply publication time. A poll is not a publication."""
     s = (raw_date or "").strip()
     if not s:
-        return now_dt.isoformat(timespec="seconds"), now_dt.timestamp()
+        return None
     try:
         dt = parsedate_to_datetime(s)
         if dt.tzinfo is None:
@@ -117,7 +117,7 @@ def _parse_pubdate(raw_date: str) -> tuple[str, float]:
         sh = dt.astimezone(SHANGHAI)
         return sh.isoformat(timespec="seconds"), sh.timestamp()
     except Exception:
-        return now_dt.isoformat(timespec="seconds"), now_dt.timestamp()
+        return None
 
 
 def _safe_parse_xml(raw_xml: bytes) -> ET.Element | None:
@@ -222,7 +222,10 @@ def _parse_eastmoney_rows(payload: dict) -> list[dict[str, object]]:
         show_time = str(row.get("showTime") or "").strip()
         if not code or not title:
             continue
-        pub, ts = _parse_pubdate(show_time.replace(" ", "T") + "+08:00" if " " in show_time else show_time)
+        published = _parse_pubdate(show_time.replace(" ", "T") + "+08:00" if " " in show_time else show_time)
+        if published is None:
+            continue
+        pub, ts = published
         out.append(
             {
                 "id": f"em-{code[:20]}",
@@ -253,7 +256,10 @@ def _parse_rss_feed(
         pub_raw = item.findtext("pubDate") or item.findtext("{http://purl.org/dc/elements/1.1/}date") or ""
         if not title:
             continue
-        pub, ts = _parse_pubdate(pub_raw)
+        published = _parse_pubdate(pub_raw)
+        if published is None:
+            continue
+        pub, ts = published
         uid = hashlib.sha256((link or title).encode("utf-8")).hexdigest()[:12]
         out.append(
             {
@@ -285,7 +291,10 @@ def _parse_sec_8k_atom(raw_xml: bytes, *, limit: int = 20) -> list[dict[str, obj
         updated = entry.findtext("a:updated", default="", namespaces=ns)
         link_el = entry.find("a:link", ns)
         href = link_el.attrib.get("href", "").strip() if link_el is not None else ""
-        pub, ts = _parse_pubdate(updated)
+        published = _parse_pubdate(updated)
+        if published is None:
+            continue
+        pub, ts = published
         uid = hashlib.sha256((href or title).encode("utf-8")).hexdigest()[:12]
         out.append(
             {

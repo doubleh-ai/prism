@@ -52,6 +52,15 @@ const scope = vm.createContext({
 const asset = filename => vm.runInContext(fs.readFileSync('static/js/' + filename, 'utf8'), scope);
 asset('futures-brief.js');
 asset('futures.js');
+const comparable = (change_pct, attrs = {}) => ({
+  quote_preview:{change_pct, data_as_of:'2026-12-10', ...attrs},
+});
+const breadth = scope.futuresBreadth([
+  comparable(0),comparable(-1),comparable(1,{roll_event_detected:true,roll_on_observation_day:false}),
+  comparable(4,{roll_on_observation_day:true}),comparable(5,{data_as_of:'2026-12-09'}),
+  comparable(6,{data_as_of:'2026-12-11',stale:true}),comparable(null),{},
+]);
+assert.deepEqual({...breadth}, {day:'2026-12-10',total:3,up:1,down:1});
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const elements = () => [...root.walk()];
 const named = (tag, name) => elements().find(e => e.tag === tag && e.textContent === name);
