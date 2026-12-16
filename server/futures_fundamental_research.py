@@ -357,19 +357,16 @@ def build_fundamental_research(symbol: str, card: dict) -> dict:
     return {**baseline, "ai_deep": get_cached_ai_research(symbol, ev_hash)}
 
 
-async def generate_ai_fundamental_research(symbol: str, card: dict, *, force: bool = False) -> dict:
+async def generate_ai_fundamental_research(
+    symbol: str, card: dict, *, owner: str, force: bool = False
+) -> dict:
     _, evidence_blob, ev_hash = _research_packet(symbol, card)
     if not force:
         cached = get_cached_ai_research(symbol, ev_hash)
         if cached:
             return cached
 
-    model_id: str | None = None
-    try:
-        resolved_id, _, _ = model_routes.resolve("research")
-        model_id = resolved_id
-    except Exception:
-        model_id = None
+    model_id, _, _ = model_routes.resolve("research")
 
     prompt = (
         f"你是顶级商品期货研究所首席分析师兼买方宏观对冲基金商品PM。请基于以下已核验的 {card.get('name')}({symbol}) "
@@ -390,7 +387,7 @@ async def generate_ai_fundamental_research(symbol: str, card: dict, *, force: bo
         f"【实证数据包】：\n{evidence_blob}"
     )
 
-    raw_text = await run_text_async(prompt, timeout=45, output_format="text", model_id=model_id)
+    raw_text = await run_text_async(prompt, timeout=45, output_format="text", model_id=model_id, owner=owner)
     parsed = json.loads(_strip_json_fence(raw_text))
     if not isinstance(parsed, dict) or not parsed.get("core_contradiction"):
         raise AuxiliaryModelUnavailable("深度基本面研判返回格式异常")

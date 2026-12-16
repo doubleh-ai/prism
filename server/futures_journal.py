@@ -117,6 +117,7 @@ def _saved(row, symbol, *, include_review: bool = False) -> dict:
         "headline": doc["headline"],
         "explanation": doc["explanation"],
         "evidence": doc["evidence"],
+        **{key: doc[key] for key in ("sections", "conflicts", "gaps") if key in doc},
         "choice_id": choice["id"],
         "choice_label": choice["label"],
         "rule": choice["rule"],
@@ -129,6 +130,13 @@ def _saved(row, symbol, *, include_review: bool = False) -> dict:
     elif problem := futures_generic_research.missing_close_proof(choice, row["as_of"], row["saved_at"]):
         item["auto_review"] = problem
     return item
+
+
+def final_review(result):
+    # Only a verified contract change is conclusively incomparable. A missing report can arrive late.
+    return result.get("status") in {"supported", "contradicted", "observed"} or (
+        result.get("status") == "unverifiable" and result.get("reason_code") == "cu_contract_roll"
+    )
 
 
 async def review_at(engine, choice, row, cutoff, *, live):
@@ -226,7 +234,7 @@ async def save_judgment(body: SaveJudgment, owner: Owner, symbol: Instrument):
         if row["saved_at"] is None and futures_generic_research.missing_close_proof(
             selected, row["as_of"], now.isoformat()
         ):
-            raise HTTPException(410, "原收盘价缺少有效盘后凭据，请重新查证")
+            raise HTTPException(410, "原判断缺少有效盘后凭据，请重新查证")
         baseline = selected.get("baseline") or {}
         if (
             row["saved_at"] is None
@@ -311,7 +319,7 @@ async def review_judgment(judgment_id: str, owner: Owner, symbol: Instrument):
     choice = next(c for c in snapshot["choices"] if c["id"] == row["choice_id"])
     result = await review_at(engine, choice, row, cutoff, live=current)
     with get_db() as db:
-        if result["status"] in {"supported", "contradicted", "observed"}:
+        if final_review(result):
             db.execute(
                 f"""UPDATE {table} SET review_json=:result
                     WHERE id=:id AND {scope} AND saved_at IS NOT NULL AND review_json IS NULL""",

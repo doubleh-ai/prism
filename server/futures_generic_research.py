@@ -46,6 +46,11 @@ def presets(symbol: str) -> list[tuple[str, str]]:
         items.append(("期现基差", f"{symbol} 现货相对主力的基差是多少？"))
     if symbol in futures.futures_parameters.PRODUCTS:
         items.append(("期限结构", f"{symbol} 近远月结算价差是多少？"))
+    if symbol == "CU":
+        items[:0] = [
+            ("综合研究", "沪铜行情、技术、持仓、仓单、基差、月差和机构观点是否一致？"),
+            ("基差与月差", "沪铜基差和月差能否相互印证？"),
+        ]
     return items
 
 
@@ -84,6 +89,10 @@ def _confirmed(raw, day, cutoff):
 
 def missing_close_proof(choice, as_of, saved_at):
     """Old display timestamps could fall back to the request clock. Never infer collection from them."""
+    if choice.get("id") in {"near_strength", "near_weakness"}:
+        from . import futures_copper_research
+
+        return futures_copper_research.proof_issue(choice, as_of, saved_at)
     if choice.get("id") not in {"close_up", "close_down"}:
         return None
     base = choice.get("baseline") or {}
@@ -181,7 +190,7 @@ async def _pair(mid, local):
     return _outcome("available", spec.name + " · 同日核对", explanation, evidence)
 
 
-async def _settlements(symbol, snap, local):
+async def _settlements(symbol, snap, local, *, clock=None):
     day = (snap.get("latest") or {}).get("date")
     if not futures_evidence.is_fresh(day, local.date()):
         return _outcome("unavailable", "缺少可核验的交易日", "等待更新的日线后核对近远月结算价差。")
@@ -190,6 +199,13 @@ async def _settlements(symbol, snap, local):
         return _outcome(
             "unavailable", "未取得同日结算价差", obs.get("reason") or "缺少合约日历或当日结算价。"
         )
+    if symbol == "CU":
+        from . import futures_copper_research
+
+        if clock:
+            local = clock().astimezone(SHANGHAI)
+        if not futures_copper_research.valid_settlement(obs, local):
+            return _outcome("unavailable", "月差待核", "合约、结算价或同日来源不一致。")
     val = obs["far_minus_near"]
     unit = obs["quote_unit"]
     shape = "远月升水" if val > 0 else "远月贴水" if val < 0 else "远近月持平"
@@ -271,22 +287,30 @@ class GenericOntologyEngine:
             if symbol not in futures_margins.SPECS_BY_ID[pair].legs:
                 return unsupported
             return {**base, **await _pair(pair, local)}
-        if not topics or re.search("利润|套利|同比|环比基差|基差收敛|净流入", question):
+        if re.search("利润|套利|同比|环比基差|基差收敛", question):
+            return unsupported
+        if symbol == "CU":
+            from . import futures_copper_research
+
+            wanted = futures_copper_research.dimensions(question, topics)
+            if wanted:
+                return {**base, **await futures_copper_research.analyze(wanted, local, clock=clock)}
+        if not topics or "净流入" in question:
             return unsupported
         if "spread" in topics:
-            return {
-                **base,
-                **await _settlements(
-                    symbol, await _read(futures.snapshot(symbol, workspace=True)) or {}, local
-                ),
-            }
+            result = await _settlements(
+                symbol, await _read(futures.snapshot(symbol, workspace=True)) or {}, local, clock=clock
+            )
+            if clock and symbol == "CU":
+                base["as_of"] = clock().astimezone(SHANGHAI).isoformat()
+            return {**base, **result}
         readers = {
             "price": lambda: futures.snapshot(symbol, workspace=True),
             "inventory": lambda: futures_inventory.snapshot(symbol),
             "basis": lambda: futures_basis.snapshot(symbol),
         }
         rows = await asyncio.gather(*(_read(readers[t]()) for t in topics))
-        if clock and "price" in topics:
+        if clock and ("price" in topics or symbol == "CU"):
             local = clock().astimezone(SHANGHAI)
             base["as_of"] = local.isoformat()
         evidence, choices, parts = [], [], []
@@ -294,6 +318,12 @@ class GenericOntologyEngine:
         for topic, row in zip(topics, rows, strict=True):
             title = TOPICS[topic][0]
             row = row or {}
+            if (
+                topic == "inventory"
+                and symbol == "CU"
+                and not futures_copper_research.valid_inventory(row, local)
+            ):
+                row = {}
             reading = (
                 _price(row, symbol, local)
                 if topic == "price"
@@ -328,6 +358,10 @@ class GenericOntologyEngine:
         if cutoff.utcoffset() is None:
             raise ValueError("cutoff requires a timezone")
         local = cutoff.astimezone(SHANGHAI)
+        if self.symbol == "CU" and choice.get("id") in {"near_strength", "near_weakness"}:
+            from . import futures_copper_research
+
+            return await futures_copper_research.review(choice, local, clock=clock)
         base = choice.get("baseline") or {}
         target, period = _day(base.get("target")), _day(base.get("period"))
         metric = base.get("metric")
@@ -375,6 +409,15 @@ class GenericOntologyEngine:
                 return _outcome(
                     "unverifiable", "仓单口径变化", "仓单单位、统计范围或统计口径与封存记录不一致。"
                 )
+            if self.symbol == "CU":
+                from . import futures_copper_research
+
+                if clock:
+                    local = clock().astimezone(SHANGHAI)
+                if not futures_copper_research.valid_inventory(observed, local, original=base):
+                    return _outcome(
+                        "pending", "仓单凭据待核", "等待同日来源、采集时点和数量均可核验的沪铜仓单。"
+                    )
             day, value, label = observed["data_as_of"], observed.get("quantity"), "仓单"
         else:
             # Missing weekdays are not proof of an exchange holiday.

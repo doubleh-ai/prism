@@ -181,7 +181,7 @@ async def test_stock_radar_and_deep_mine_endpoints(client, auth_cookies, monkeyp
     monkeypatch.setattr(
         industry_deep,
         "_call_native_llm_sync",
-        lambda prompt: (
+        lambda prompt, *, owner: (
             json.dumps(
                 {
                     "bottleneck_verdict": "上游GPU/HBM与高速覆铜板拿走链上最高毛利，本股靠JDM规模周转与液冷整机升级获取利润弹性。",

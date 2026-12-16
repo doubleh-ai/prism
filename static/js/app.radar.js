@@ -828,6 +828,20 @@
     return known + (row.unknown_calls ? ' · ' + row.unknown_calls + ' 笔未核清' : '');
   }
 
+  function umMonthBudget(q) {
+    if (q.monthly_budget_usd == null) return '未设个人月预算';
+    var note = '月预算 ' + umMoney(q.monthly_budget_usd, '$');
+    if (q.monthly_hold_reason === 'rate_unavailable') {
+      note += ' · 费率待核，暂停新增请求';
+    } else if (q.monthly_held_calls > 0) {
+      note += ' · 已预留 ' + umMoney(q.monthly_held_usd, '$');
+    }
+    if (q.monthly_in_flight_calls > 0) note += ' · 进行中 ' + esc(q.monthly_in_flight_calls) + ' 笔';
+    if (q.monthly_pending_calls > 0) note += ' · 待核销 ' + esc(q.monthly_pending_calls) + ' 笔';
+    if (q.monthly_legacy_unknown_calls > 0) note += ' · 旧记录待核 ' + esc(q.monthly_legacy_unknown_calls) + ' 笔';
+    return note;
+  }
+
   function umCard(title, value, note) {
     return '<div class="um-kpi-card"><span>' + title + '</span><strong>' + value +
       '</strong><small>' + note + '</small></div>';
@@ -885,7 +899,7 @@
       '<div class="um-kpi-grid">' +
       umCard('今日', td.calls + ' 次', umEstimate(td)) +
       umCard('本月', mo.calls + ' 次', umEstimate(mo)) +
-      umCard('个人限制', limits, q.monthly_budget_usd == null ? '未设个人月预算' : '月预算 ' + umMoney(q.monthly_budget_usd, '$')) +
+      umCard('个人限制', limits, umMonthBudget(q)) +
       '</div><p class="um-platform">平台 · ' + platform + '</p>' + (u.prior_unknown || []).map(function (row) {
         return '<p class="um-notice">' + esc(row.month) + ' · ' + row.unknown_calls + ' 笔未核清</p>';
       }).join('') + umTeam(d.team_usage);
@@ -1047,6 +1061,9 @@
      Zero-mutation attribute annotator + instant floating popover
      ═══════════════════════════════════════════════════════════ */
   var PRISM_GLOSSARY = {
+    '已预留': { t: '请求预留', d: '给本月尚未结清的请求保留的预算。回执核对后，按实际用量重新计算。' },
+    '近端走强': { t: '近端走强', d: '对比同一组沪铜合约，现货减期货的基差上升，同时远月减近月的价差下降。' },
+    '近端走弱': { t: '近端走弱', d: '对比同一组沪铜合约，现货减期货的基差下降，同时远月减近月的价差上升。' },
     '我的单模型请求': '统计账号已预留的请求。未核清的请求仍占次数，估算仅含已收到的用量。研究路由日限由用户共享。',
     '团队顾问': '一次提问计一轮，可能调用多个模型。待核费用暂占团队预算，按开轮时的北京时间归月。',
     'PWA全端推送': { t: 'PWA全端推送', d: '授权后，支持 Web Push 的设备可在工作台关闭时接收风向、私人盯盘和简报通知。iPhone 或 iPad 需从主屏幕打开 Prism 后开启推送。' },

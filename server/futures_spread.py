@@ -186,6 +186,11 @@ def _collected(symbol, day, calendar, settlements, months, priced):
     exchange_name = futures._exchange_source(exchange)
     settlement_url = settlements.get("source_url")
     calendar_url = calendar.get("source_url")
+    # The join keeps only listed months. A missing listing is not proof of a roll.
+    settlement_codes = [
+        item.get("contract") if isinstance(item, dict) else None
+        for item in settlements.get("contracts") or []
+    ]
     return {
         "status": "collected",
         "symbol": symbol,
@@ -224,7 +229,8 @@ def _collected(symbol, day, calendar, settlements, months, priced):
             "date_provenance": settlements.get("date_provenance"),
             "source_url": settlement_url,
             "body_sha256": settlements.get("body_sha256"),
-            "submitted_contracts": len(settlements.get("contracts") or []),
+            "submitted_contracts": len(settlement_codes),
+            "submitted_codes": settlement_codes,
             "notice": settlements.get("notice"),
         },
         "source": {

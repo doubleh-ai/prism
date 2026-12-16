@@ -9,6 +9,37 @@ from server.market import trading_sessions as sessions
 from server.market.clock import MARKET_TZ
 
 
+def test_calendar_annual_warning_is_per_exchange_and_point_in_time(monkeypatch):
+    coverage = sessions.calendar_coverage
+    assert coverage(date(2026, 11, 30))["state"] == "ok"
+    assert coverage(date(2026, 12, 1))["venues"]["bj"] == {
+        "state": "expiring",
+        "through": "2026-12-31",
+        "days_left": 30,
+        "prior_sessions": 20,
+    }
+    notices = tuple((m, 2027, "2026-12-20", "synthetic", "0101") for m in sessions.MARKETS)
+    original = sessions._NOTICES
+    monkeypatch.setattr(sessions, "_NOTICES", original + notices[:2])
+    assert coverage(date(2026, 12, 20))["venues"]["sh"]["state"] == "expiring"
+    partial = coverage(date(2026, 12, 21))
+    assert partial["state"] == "expiring"
+    assert partial["venues"]["sh"]["through"] == "2027-12-31"
+    assert coverage(date(2027, 1, 4))["venues"]["bj"]["state"] == "unknown"
+    monkeypatch.setattr(sessions, "_NOTICES", original + notices)
+    assert coverage(date(2026, 12, 21))["state"] == "ok"
+    for market in sessions.MARKETS:
+        day = date(2027, 1, 4)
+        assert sessions.session_evidence(market, day)["previous_open"] == "2026-12-31"
+        assert len(sessions.prior_sessions(market, day, 20)) == 20
+    for invalid in ("0230", "0101 0101", "0102", "not-a-date"):
+        monkeypatch.setattr(
+            sessions, "_NOTICES", original + (("sh", 2027, "2026-12-20", "synthetic", invalid),)
+        )
+        assert sessions.is_open("sh", date(2027, 1, 4)) is None
+        assert coverage(date(2026, 12, 31))["venues"]["sh"]["days_left"] == 0
+
+
 def test_notice_windows_and_holes():
     weekdays = [date(2026, 1, 1) + timedelta(days=k) for k in range(349)]
     weekdays = [d for d in weekdays if d.weekday() < 5]

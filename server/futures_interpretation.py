@@ -16,7 +16,7 @@ from . import (
     futures_ontology,
     model_routes,
 )
-from .services.auxiliary_model import consume_text
+from .services.auxiliary_model import consume_text, system_prompt
 from .work_lifecycle import LifecycleError, get_manager
 
 INSTRUCTIONS = (
@@ -200,7 +200,17 @@ async def interpret(card, owner, request_id, displayed_digest):
     )
     try:
         with get_manager().admit("auxiliary", persist_required=False):
-            model_routes.reserve("research", owner, rid, model_id, expected_route_version=route["version"])
+            model_routes.reserve(
+                "research",
+                owner,
+                rid,
+                model_id,
+                expected_route_version=route["version"],
+                input_bytes=model_routes.request_input_bytes(
+                    [{"role": "user", "content": prompt}], system_prompt("json"), []
+                ),
+                output_limit=tokens,
+            )
             usage = {}
             try:
                 raw = await consume_text(prompt, model, "json", timeout, max_tokens=tokens, usage=usage)

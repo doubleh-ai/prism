@@ -977,9 +977,16 @@ class NativeAgent:
                         if position == 0 and not model_review.history_current(user, run_id, batch):
                             review_skip = "history_changed"
                             return False
+                        clock = build_research_context()
+                        request_messages = [
+                            {"role": "user", "content": json.dumps(batch, ensure_ascii=False)}
+                        ]
+                        if len(json.dumps(request_messages, ensure_ascii=False)) > limits.context_characters:
+                            raise BudgetExceeded("context_characters")
+                        review_system = model_review.SYSTEM + f"\n服务器时间：{clock['as_of']}"
                         purpose_request = None
                         if "_purpose_route" in model_cfg:
-                            from ..model_routes import reserve
+                            from ..model_routes import request_input_bytes, reserve
 
                             purpose_request = f"research-{run_id}-review-{position}"
                             try:
@@ -990,6 +997,8 @@ class NativeAgent:
                                     run["model_id"],
                                     expected_route_version=route["version"],
                                     minimum_available=2 if position == 0 else 1,
+                                    input_bytes=request_input_bytes(request_messages, review_system, []),
+                                    output_limit=limits.output_tokens_per_call,
                                 )
                             except HTTPException:
                                 if position == 0:
@@ -1012,42 +1021,36 @@ class NativeAgent:
                         if not review_attempted:
                             review_attempted = True
                             review_call_number = number
-                        emit(
-                            "model_started",
-                            {"status": "复核关键判断"},
-                            attempt=number,
-                            concluding=True,
-                            phase="evidence_review",
-                            max_tokens=limits.output_tokens_per_call,
-                            **({"wrap_up": True} if wrap_up else {}),
-                        )
-                        usage["model_calls"] += 1
-                        review_result = model_review.save(
-                            user,
-                            run_id,
-                            batch,
-                            status="running",
-                            model_id=run["model_id"],
-                            call_number=number,
-                            batches=list(review_batches) or None,
-                        )
                         completed, review_error = None, None
-                        clock = build_research_context()
-                        request_messages = [
-                            {"role": "user", "content": json.dumps(batch, ensure_ascii=False)}
-                        ]
-                        if len(json.dumps(request_messages, ensure_ascii=False)) > limits.context_characters:
-                            raise BudgetExceeded("context_characters")
-                        call_end = min(end, time.monotonic() + model_review.REQUEST_SECONDS)
-                        stream = model_stream(
-                            request_messages,
-                            system=model_review.SYSTEM + f"\n服务器时间：{clock['as_of']}",
-                            tools=[],
-                            model_cfg=model_cfg,
-                            max_tokens=limits.output_tokens_per_call,
-                            timeout_seconds=max(0.1, call_end - time.monotonic()),
-                        )
                         try:
+                            emit(
+                                "model_started",
+                                {"status": "复核关键判断"},
+                                attempt=number,
+                                concluding=True,
+                                phase="evidence_review",
+                                max_tokens=limits.output_tokens_per_call,
+                                **({"wrap_up": True} if wrap_up else {}),
+                            )
+                            usage["model_calls"] += 1
+                            review_result = model_review.save(
+                                user,
+                                run_id,
+                                batch,
+                                status="running",
+                                model_id=run["model_id"],
+                                call_number=number,
+                                batches=list(review_batches) or None,
+                            )
+                            call_end = min(end, time.monotonic() + model_review.REQUEST_SECONDS)
+                            stream = model_stream(
+                                request_messages,
+                                system=review_system,
+                                tools=[],
+                                model_cfg=model_cfg,
+                                max_tokens=limits.output_tokens_per_call,
+                                timeout_seconds=max(0.1, call_end - time.monotonic()),
+                            )
                             async with contextlib.aclosing(stream):
                                 while True:
                                     try:
@@ -1297,18 +1300,6 @@ class NativeAgent:
                         if await review_round(review_packets, index + 1):
                             continue
                         reviewing, concluding, concluding_fallback = False, True, True
-                    purpose_request = None
-                    if "_purpose_route" in model_cfg:
-                        from ..model_routes import reserve
-
-                        purpose_request = f"research-{run_id}-{index}"
-                        reserve(
-                            "research",
-                            user,
-                            purpose_request,
-                            run["model_id"],
-                            expected_route_version=route["version"],
-                        )
                     # One bounded claim-registration pass (deep research only):
                     # the model may call the claim tool once before the answer-only
                     # wrap-up, so the report numbers exist in research_claims when
@@ -1332,31 +1323,6 @@ class NativeAgent:
                         claim_retry_pending = False
                         claim_pass_attempts += 1
                     max_tokens = wrap_up_output_tokens if wrap_up else limits.output_tokens_per_call
-                    emit(
-                        "model_started",
-                        {
-                            "status": "补齐来源页"
-                            if upgrade_round
-                            else "整理研究结论"
-                            if concluding
-                            else "核对资料与组织分析"
-                        },
-                        attempt=index + 1,
-                        concluding=concluding or upgrade_round,
-                        phase="claim_upgrade" if upgrade_round else "research",
-                        max_tokens=max_tokens,
-                        **({"wrap_up": True} if wrap_up else {}),
-                        **({"claim_pass_attempt": claim_pass_attempts} if claim_pass else {}),
-                    )
-                    usage["model_calls"] += 1
-                    previous_complete = usage["usage_complete"]
-                    previous_search_complete = usage["server_search_usage_complete"]
-                    usage["usage_complete"] = False
-                    usage["server_search_usage_complete"] = False
-                    current_usage = {"input_tokens": 0, "output_tokens": 0}
-                    seen_usage = set()
-                    current_complete = False
-                    current_search_complete = False
                     search_allowance = min(2, limits.server_search_calls - usage["server_search_calls"])
                     call_search_available = (
                         search_available and search_allowance > 0 and not concluding and not upgrade_round
@@ -1420,16 +1386,55 @@ class NativeAgent:
                         if not claim_pass and not compact_mode:
                             system += "\n" + _WRAP_UP_VERIFICATION_PROMPT
                     request_messages = messages
-                    call_end = end
-                    stream = model_stream(
-                        request_messages,
-                        system=system,
-                        tools=request_definitions,
-                        model_cfg=model_cfg,
-                        max_tokens=max_tokens,
-                        timeout_seconds=max(0.1, call_end - time.monotonic()),
-                    )
+                    purpose_request = None
+                    if "_purpose_route" in model_cfg:
+                        from ..model_routes import request_input_bytes, reserve
+
+                        purpose_request = f"research-{run_id}-{index}"
+                        reserve(
+                            "research",
+                            user,
+                            purpose_request,
+                            run["model_id"],
+                            expected_route_version=route["version"],
+                            input_bytes=request_input_bytes(request_messages, system, request_definitions),
+                            output_limit=max_tokens,
+                        )
+                    previous_complete = usage["usage_complete"]
+                    previous_search_complete = usage["server_search_usage_complete"]
+                    usage["usage_complete"] = False
+                    usage["server_search_usage_complete"] = False
+                    current_usage = {"input_tokens": 0, "output_tokens": 0}
+                    seen_usage = set()
+                    current_complete = False
+                    current_search_complete = False
                     try:
+                        emit(
+                            "model_started",
+                            {
+                                "status": "补齐来源页"
+                                if upgrade_round
+                                else "整理研究结论"
+                                if concluding
+                                else "核对资料与组织分析"
+                            },
+                            attempt=index + 1,
+                            concluding=concluding or upgrade_round,
+                            phase="claim_upgrade" if upgrade_round else "research",
+                            max_tokens=max_tokens,
+                            **({"wrap_up": True} if wrap_up else {}),
+                            **({"claim_pass_attempt": claim_pass_attempts} if claim_pass else {}),
+                        )
+                        usage["model_calls"] += 1
+                        call_end = end
+                        stream = model_stream(
+                            request_messages,
+                            system=system,
+                            tools=request_definitions,
+                            model_cfg=model_cfg,
+                            max_tokens=max_tokens,
+                            timeout_seconds=max(0.1, call_end - time.monotonic()),
+                        )
                         async with contextlib.aclosing(stream):
                             while True:
                                 try:

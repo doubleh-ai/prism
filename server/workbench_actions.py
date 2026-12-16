@@ -272,7 +272,9 @@ def _scope_description(
 async def _create_indicator(context, params: CreateIndicatorParams, *, emit_intent=None) -> dict:
     username = context["username"]
     require_user_feature(username, "indicator_lab")
-    draft = await get_manager().run_blocking("auxiliary", translator.translate, params.input_text)
+    draft = await get_manager().run_blocking(
+        "auxiliary", translator.translate, params.input_text, owner=username
+    )
     if draft is None:
         raise WorkbenchActionError("invalid_arguments", "公式无法编译，请核对表达式或明确描述信号条件")
     require_user_feature(username, "indicator_lab")

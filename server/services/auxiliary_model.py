@@ -9,7 +9,10 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
+from uuid import uuid4
+
+from fastapi import HTTPException
 
 from .. import config
 from ..agent import provider
@@ -66,15 +69,19 @@ def _output(text, credential, output_format):
     return text
 
 
-async def _consume(prompt, model, output_format, timeout, *, max_tokens=MAX_TOKENS, usage=None):
-    """Consume one tool-free response on the caller's active Native work lease."""
-    pieces, byte_count = [], 0
+def system_prompt(output_format):
     system = "Return only the requested final text. Do not call tools."
     if output_format == "json":
         system += " Return exactly one valid JSON object, without Markdown fences or surrounding prose."
+    return system
+
+
+async def _consume(prompt, model, output_format, timeout, *, max_tokens=MAX_TOKENS, usage=None):
+    """Consume one tool-free response on the caller's active Native work lease."""
+    pieces, byte_count = [], 0
     stream = provider.stream(
         [{"role": "user", "content": prompt}],
-        system=system,
+        system=system_prompt(output_format),
         tools=[],
         model_cfg=model,
         max_tokens=max_tokens,
@@ -94,6 +101,8 @@ async def _consume(prompt, model, output_format, timeout, *, max_tokens=MAX_TOKE
                     raise AuxiliaryModelUnavailable("辅助模型未完成请求")
                 pieces.append(text)
             elif kind == "done":
+                if usage is not None:
+                    usage["complete"] = event.get("usage_complete") is True
                 content = event.get("content")
                 if (
                     event.get("stop_reason") != "end_turn"
@@ -105,8 +114,6 @@ async def _consume(prompt, model, output_format, timeout, *, max_tokens=MAX_TOKE
                 final = "".join(block["text"] for block in content)
                 if final != "".join(pieces):
                     raise AuxiliaryModelUnavailable("辅助模型未完成请求")
-                if usage is not None:
-                    usage["complete"] = event.get("usage_complete") is True
                 return _output(final, model["api_key"], output_format)
             elif kind == "usage":
                 if usage is not None:
@@ -147,8 +154,30 @@ async def consume_text(prompt, model, output_format, timeout, *, max_tokens=MAX_
         raise
 
 
+@contextmanager
+def meter_request(owner, model_id, route, prompt, system, max_tokens):
+    """Reserve once before the first provider event. Output validity is independent of billing."""
+    from .. import model_routes
+
+    rid = f"aux-{uuid4().hex}"
+    model_routes.reserve(
+        "research",
+        owner,
+        rid,
+        model_id,
+        expected_route_version=route["version"],
+        input_bytes=model_routes.request_input_bytes([{"role": "user", "content": prompt}], system, []),
+        output_limit=max_tokens,
+    )
+    usage = {}
+    try:
+        yield usage
+    finally:
+        model_routes.finish(rid, **usage)
+
+
 def run_text(
-    prompt: str, *, timeout: float = 40, output_format: str = "text", model_id: str | None = None
+    prompt: str, *, timeout: float = 40, output_format: str = "text", model_id: str | None = None, owner=None
 ) -> str:
     try:
         asyncio.get_running_loop()
@@ -157,12 +186,12 @@ def run_text(
     else:
         raise AuxiliaryModelUnavailable("同步辅助模型不能在事件循环中调用")
     return asyncio.run(
-        run_text_async(prompt, timeout=timeout, output_format=output_format, model_id=model_id)
+        run_text_async(prompt, timeout=timeout, output_format=output_format, model_id=model_id, owner=owner)
     )
 
 
 async def run_text_async(
-    prompt: str, *, timeout: float = 15, output_format: str = "text", model_id: str | None = None
+    prompt: str, *, timeout: float = 15, output_format: str = "text", model_id: str | None = None, owner=None
 ) -> str:
     if output_format not in {"text", "json"}:
         raise ValueError("unsupported output format")
@@ -175,8 +204,25 @@ async def run_text_async(
             or not 0 < timeout <= 600
         ):
             raise AuxiliaryModelUnavailable("辅助模型暂不可用")
-        model = _model(model_id)
         with get_manager().admit("auxiliary", persist_required=False):
-            return await consume_text(prompt, model, output_format, timeout)
+            if owner is None:
+                return await consume_text(prompt, _model(model_id), output_format, timeout)
+            from .. import model_routes
+
+            current, model, route = model_routes.resolve("research")
+            if model_id is not None and current != model_id:
+                raise HTTPException(409, "模型路由已更新，请重新核对")
+            tokens = min(route.get("output_tokens_max", MAX_TOKENS), MAX_TOKENS)
+            with meter_request(owner, current, route, prompt, system_prompt(output_format), tokens) as usage:
+                return await consume_text(
+                    prompt,
+                    model,
+                    output_format,
+                    min(timeout, route.get("wall_seconds_max", timeout)),
+                    max_tokens=tokens,
+                    usage=usage,
+                )
+    except HTTPException:
+        raise
     except Exception:
         raise AuxiliaryModelUnavailable("辅助模型暂不可用") from None

@@ -326,6 +326,19 @@ def classify_activity(request: Request) -> ActivityEventSpec | None:
         return ActivityEventSpec("private_agent", action) if action else None
 
     if path.startswith("/api/futures"):
+        # Only the instrument and operation belong in telemetry, never a question or record id.
+        route = path.strip("/").split("/")
+        if len(route) >= 4 and route[3] in {"research", "judgments"}:
+            action = {
+                ("POST", "research", 4): "research",
+                ("POST", "judgments", 4): "save_judgment",
+                ("GET", "judgments", 4): "list_judgments",
+                ("DELETE", "judgments", 5): "remove_judgment",
+                ("GET", "judgments", 6): "review_judgment",
+            }.get((method, route[3], len(route)))
+            if action and (len(route) != 6 or route[-1] == "review"):
+                symbol = route[2].upper()[:16]
+                return ActivityEventSpec("futures", action, "futures", symbol, symbol)
         if path == "/api/futures/global/quotes":
             return ActivityEventSpec("futures", "global_quotes")
         if path.startswith("/api/futures/global/") and path.endswith("/card"):

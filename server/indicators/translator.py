@@ -4,6 +4,8 @@ import json
 import logging
 import re
 
+from fastapi import HTTPException
+
 from .dsl import validate
 from .formula import compile_formula, formula_history, looks_like_formula
 from .models import SCAN_BOARDS, SCAN_MARKETS
@@ -924,7 +926,7 @@ def _formula_plan(kind: str, dsl: dict) -> dict:
     return plan
 
 
-def translate(user_input: str) -> dict | None:
+def translate(user_input: str, *, owner=None) -> dict | None:
     """Translate free text into a validated indicator definition."""
     if looks_like_formula(user_input):
         compiled = compile_formula(user_input)
@@ -951,7 +953,9 @@ def translate(user_input: str) -> dict | None:
 
     prompt = f"{_SCHEMA}\n{_EXAMPLES}\n输入「{user_input}」:"
     try:
-        output = run_text(prompt, timeout=40, output_format="json")
+        output = run_text(prompt, timeout=40, output_format="json", owner=owner)
+    except HTTPException:
+        raise
     except Exception as exc:
         log.warning("indicator translation unavailable (%s)", type(exc).__name__)
         return None

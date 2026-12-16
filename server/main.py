@@ -1156,7 +1156,7 @@ async def api_explain_term(request: Request):
     try:
         from .services.auxiliary_model import run_text_async
 
-        explanation = await run_text_async(prompt, timeout=15)
+        explanation = await run_text_async(prompt, timeout=15, owner=u)
         # Remove optional conversational prefixes from the direct model response
         for prefix in ["好的", "以下是", "这是", "解释：", "答案："]:
             if explanation.startswith(prefix):
@@ -1164,6 +1164,8 @@ async def api_explain_term(request: Request):
         if explanation:
             _term_cache[cache_key] = explanation
             return {"term": term, "explanation": explanation, "cached": False}
+    except HTTPException:
+        raise
     except TimeoutError:
         pass
     except Exception:

@@ -183,7 +183,9 @@ docker run -d --name prism \
 
 受限的 `GET /api/internal/mcp/symbols` 仅返回公开证券代码和名称。客户端可在本地按名称或拼音首字母查找，无需传输搜索词。目录读取与工具调用共享每进程每分钟 360 次的限额，`platform_health_probe` 免扣配额。
 
-期货研究可按市场和产业筛选。境内涨跌分布排除过期、当日换月和缺失数据。复盘使用目标日起首个可比观测，同时保留原判断的证据与日期。在只读接口上，`futures_snapshot` 可用 `history_limit` 请求不超过 320 根同源日线。
+期货研究可按市场和产业筛选。境内涨跌分布排除过期、当日换月和缺失数据。在只读接口上，`futures_snapshot` 可用 `history_limit` 请求不超过 320 根同源日线。
+
+在沪铜详情可问「基差和月差是否都支持近端走强？」，逐项查看证据、日期和缺口。保存后按原规则复盘。沪铜联合判断只核对目标日的原合约组合，换月不计胜负。其他品种按各自的复盘规则选择可比观测。
 `ashare_fundamentals` 提供近四季度市销率（`ps_ttm`）及营业总收入披露兜底，和 `equity_valuation_percentiles` 一样可用 `as_of` 查看历史时点可用数据。没有可用历史披露时，基本面可返回 `pit_filtered_unavailable`。
 
 日 K 线与已定稿的现货历史保存在 `STOCK_DATA_DIR` 对应数据目录的 SQLite 缓存，可跨进程重启复用。股票和 ETF 的只读 MCP 复权 K 线可附同日原始收盘价（`raw_close`）及复权因子（`adj_factor`），指数复权请求按原始点位读取。行情链会隔离异常报价，高频读取按交易阶段调整 SWR 缓存有效期。

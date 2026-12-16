@@ -72,7 +72,10 @@ def market_of(symbol: str) -> str:
 
 @lru_cache(maxsize=4096)
 def _schedule(market, year, cutoff, notices):
-    visible = [r for r in notices if r[:2] == (market, year) and date.fromisoformat(r[2]) < cutoff]
+    try:
+        visible = [r for r in notices if r[:2] == (market, year) and date.fromisoformat(r[2]) < cutoff]
+    except (ValueError, TypeError):
+        return None
     if not visible:
         return None
     latest = max(r[2] for r in visible)
@@ -80,8 +83,24 @@ def _schedule(market, year, cutoff, notices):
     if len(versions) != 1:
         return None
     record = versions.pop()
+    closed = record[4].split()
+    try:
+        if (
+            not record[3]
+            or len(set(closed)) != len(closed)
+            or any(
+                len(stamp) != 4
+                or not stamp.isascii()
+                or not stamp.isdigit()
+                or date(year, int(stamp[:2]), int(stamp[2:])).weekday() >= 5
+                for stamp in closed
+            )
+        ):
+            return None
+    except ValueError:
+        return None
     version = hashlib.sha256("|".join(map(str, record)).encode()).hexdigest()
-    return latest, record[3], frozenset(record[4].split()), version
+    return latest, record[3], frozenset(closed), version
 
 
 def is_open(market, day, as_of=None):
@@ -135,3 +154,25 @@ def session_evidence(market, day):
         earlier = _schedule(market, prior[0].year, day, _NOTICES)
         result.update(previous_version=earlier[3], previous_source=earlier[1])
     return result
+
+
+def calendar_coverage(day):
+    """Annual notice horizon visible on this Shanghai date, not a forecast."""
+    venues = {}
+    for market in MARKETS:
+        current = _schedule(market, day.year, day, _NOTICES)
+        end = None
+        if current:
+            end = date(day.year, 12, 31)
+            while end.year < date.max.year and _schedule(market, end.year + 1, day, _NOTICES):
+                end = date(end.year + 1, 12, 31)
+        days = (end - day).days if end else None
+        venues[market] = {
+            "state": "unknown" if days is None else "expiring" if days <= 30 else "ok",
+            "through": end.isoformat() if end else None,
+            "days_left": days,
+            "prior_sessions": len(prior_sessions(market, day, 20)) if current else 0,
+        }
+    states = {row["state"] for row in venues.values()}
+    state = "unknown" if "unknown" in states else "expiring" if "expiring" in states else "ok"
+    return {"as_of": day.isoformat(), "state": state, "venues": venues}

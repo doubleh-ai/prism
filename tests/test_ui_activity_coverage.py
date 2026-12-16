@@ -74,6 +74,16 @@ async def test_modern_route_classification_and_anonymized_ops_aggregates(client,
 
     assert classify_activity(_req("POST", "/api/agent/chat/stream")).feature == "copilot"
     assert classify_activity(_req("GET", "/api/radar/feed")).feature == "radar"
+    for method, path, action in [
+        ("POST", "research", "research"),
+        ("POST", "judgments", "save_judgment"),
+        ("GET", "judgments", "list_judgments"),
+        ("GET", "judgments/private-id/review", "review_judgment"),
+        ("DELETE", "judgments/private-id", "remove_judgment"),
+    ]:
+        event = classify_activity(_req(method, "/api/futures/cu/" + path, "symbol=private-query"))
+        assert (event.feature, event.action, event.target_id) == ("futures", action, "CU")
+        assert "private" not in repr(event)
     # Background timer / boot polls (GET/HEAD with bg=1 or X-Prism-Background: 1) are suppressed,
     # whereas explicit user opens and all state-mutating methods remain audited.
     assert classify_activity(_req("GET", "/api/radar/feed", "limit=50&tier=all&bg=1")) is None
