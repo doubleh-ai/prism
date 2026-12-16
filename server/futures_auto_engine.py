@@ -12,7 +12,7 @@ from fastapi import HTTPException
 
 from . import futures_margins, futures_ontology, futures_signals, model_routes
 from .database import get_db
-from .services.auxiliary_model import consume_text
+from .services.auxiliary_model import consume_text, system_prompt
 from .work_lifecycle import LifecycleError
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -137,7 +137,7 @@ async def reconcile_pending_judgments(
                     engine, choice, row, cutoff, live=is_current and now is None
                 )
                 outcome["auto_reconciled"] = True
-                if outcome.get("status") in {"supported", "contradicted", "observed"}:
+                if futures_journal.final_review(outcome):
                     with get_db() as db:
                         updated = db.execute(
                             f"UPDATE {table} SET review_json=? WHERE id=? AND saved_at IS NOT NULL AND review_json IS NULL",
@@ -193,10 +193,12 @@ async def preinterpret_due_cards(
     except Exception:
         return False if report_failures else 0
 
-    generated = 0
+    # A failed or unusable response can still incur model charges.
+    attempted = generated = 0
+    attempt_limit = min(max_calls, 3)
     failed = False
     for raw_card in cards:
-        if generated >= max_calls:
+        if attempted >= attempt_limit:
             break
         enriched = futures_interpretation.enrich(raw_card)
         brief = enriched.get("research_brief") or {}
@@ -223,26 +225,35 @@ async def preinterpret_due_cards(
             global _RUNNING_PREINTERPRET
             with manager.admit("auxiliary", persist_required=False):
                 rid = f"futures-auto-{enriched['symbol'].lower()}-{evidence_id[:16]}"
+                prompt = (
+                    futures_interpretation.INSTRUCTIONS
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "symbol": enriched["symbol"],
+                            "as_of": enriched["generated_at"],
+                            "facts": market,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                timeout = min(route.get("wall_seconds_max", 45), 45)
+                tokens = min(route.get("output_tokens_max", 1024), 1024)
                 model_routes.reserve(
-                    "research", "_system_auto", rid, model_id, expected_route_version=route["version"]
+                    "research",
+                    "_system_auto",
+                    rid,
+                    model_id,
+                    expected_route_version=route["version"],
+                    input_bytes=model_routes.request_input_bytes(
+                        [{"role": "user", "content": prompt}], system_prompt("json"), []
+                    ),
+                    output_limit=tokens,
                 )
                 usage = {}
                 _RUNNING_PREINTERPRET += 1
                 try:
-                    prompt = (
-                        futures_interpretation.INSTRUCTIONS
-                        + "\n"
-                        + json.dumps(
-                            {
-                                "symbol": enriched["symbol"],
-                                "as_of": enriched["generated_at"],
-                                "facts": market,
-                            },
-                            ensure_ascii=False,
-                        )
-                    )
-                    timeout = min(route.get("wall_seconds_max", 45), 45)
-                    tokens = min(route.get("output_tokens_max", 1024), 1024)
+                    attempted += 1
                     raw = await consume_text(prompt, model, "json", timeout, max_tokens=tokens, usage=usage)
                     rendered = futures_interpretation.render(raw, facts, enriched["generated_at"])
                     store_cached_interpretation(

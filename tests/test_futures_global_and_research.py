@@ -187,7 +187,8 @@ async def test_buy_sell_side_fundamental_research_baseline_and_ai_cache(client, 
     assert "Back" in baseline["buy_side_focus"]["pricing_check"]
     assert baseline["ai_deep"] is None
 
-    async def fake_run_text(prompt, *, timeout=45, output_format="text", model_id=None):
+    async def fake_run_text(prompt, *, timeout=45, output_format="text", model_id=None, owner):
+        assert owner and model_id
         return json.dumps(
             {
                 "core_contradiction": "港口库存去化与下游低利润钢厂冬储节奏的现实-预期赛跑。",

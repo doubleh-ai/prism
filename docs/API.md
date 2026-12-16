@@ -1012,7 +1012,7 @@ Opening gaps and open-interest changes flag suspected rolls. Adjusted returns
 remove those opening gaps, while each event records its date, gap percentage
 and open-interest jump. The original continuous bars are retained.
 
-On the JM, RB, M and EC detail pages, the signed-in account can research a question,
+On supported domestic futures detail pages, the signed-in account can research a question,
 save a choice and return to its evidence. The following routes use the same
 symbol throughout. Sessions are `current` or a fixed historical replay
 (`2026-11-19` for JM, `2026-11-16` for RB and M, and `2026-11-17` for EC).
@@ -1024,6 +1024,16 @@ symbol throughout. Sessions are `current` or a fixed historical replay
 | `GET /api/futures/{symbol}/judgments` | Lists this account's saved judgments for the selected `session`, with cursor pagination. |
 | `GET /api/futures/{symbol}/judgments/{id}/review` | Uses the saved rule and evidence baseline. A pending result can be checked again when a matching observation becomes available. A final result is retained. |
 | `DELETE /api/futures/{symbol}/judgments/{id}` | Removes the account's saved judgment for this symbol. |
+
+CU uses the current session. Multi-part questions return `sections`, `conflicts`
+and `gaps`. For `metric=basis_spread`, `near_strength` requires a rising
+spot-minus-futures basis and a falling far-minus-near settlement spread.
+`near_weakness` reverses both tests. Save the returned choice to freeze the
+contracts, date, unit, source documents and target. The target is five calendar
+days later, advanced past a weekend. Review starts at 16:00 Shanghai time.
+Missing disclosures can be checked again. A verified contract roll is retained
+as `unverifiable` with `reason_code=cu_contract_roll`. Split or flat moves are
+`observed`. Neither result counts as a directional win or loss.
 
 JM records saved before the shared routes retain their original review rules.
 RB inventory comparisons use successive weekly observations for the same survey

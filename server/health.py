@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 import sys
 import time
+from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from . import config
 from .database import get_db
+from .market.trading_sessions import calendar_coverage
 from .release import release_payload
 
 
@@ -135,6 +138,7 @@ def admin_health_payload() -> dict[str, Any]:
         "checked_at": int(time.time()),
         **_release_identity(),
         "scope": "local_configuration",
+        "trading_calendar": calendar_coverage(datetime.now(ZoneInfo("Asia/Shanghai")).date()),
         "runtime": {
             "python": ".".join(str(part) for part in sys.version_info[:3]),
             "engine": "prism-native",

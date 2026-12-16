@@ -797,7 +797,7 @@ async def translate_endpoint(req: TranslateRequest, request: Request):
         return JSONResponse(
             {"error": "请求太频繁，请稍后再试"}, status_code=429, headers={"Retry-After": "60"}
         )
-    out = await get_manager().run_blocking("auxiliary", translate, req.input)
+    out = await get_manager().run_blocking("auxiliary", translate, req.input, owner=u)
     if not out:
         return JSONResponse({"error": "翻译失败，请换种说法或在 DSL 里手动编辑"}, status_code=422)
     if uses_quant_pro_dsl(out.get("dsl")):

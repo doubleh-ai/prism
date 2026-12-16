@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 from datetime import datetime
 from typing import Any, Literal
@@ -102,6 +103,14 @@ def init_model_routes_db():
             created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS model_purpose_usage ON model_request_reservations(purpose,day);
+        CREATE INDEX IF NOT EXISTS model_actor_usage ON model_request_reservations(actor,day);
+        CREATE TABLE IF NOT EXISTS model_request_budgets (
+            request_id TEXT PRIMARY KEY REFERENCES model_request_reservations(request_id) ON DELETE CASCADE,
+            input_bytes INTEGER, output_limit INTEGER, input_rate REAL, output_rate REAL,
+            in_flight INTEGER NOT NULL CHECK (in_flight IN (0,1)),
+            CHECK ((input_bytes IS NULL) = (output_limit IS NULL)),
+            CHECK ((input_rate IS NULL) = (output_rate IS NULL))
+        );
         """)
 
 
@@ -204,8 +213,8 @@ def _read_user_quota_in_tx(db, actor: str) -> dict:
             "SELECT unlimited_quota, daily_calls_limit, monthly_budget_usd FROM user_model_settings WHERE username=?",
             [actor],
         ).fetchone()
-    except Exception:
-        return {"unlimited_quota": False, "daily_calls_limit": None, "monthly_budget_usd": None}
+    except sqlite3.Error as exc:
+        raise HTTPException(503, "暂时无法核对模型额度。") from exc
     if not row:
         return {"unlimited_quota": False, "daily_calls_limit": None, "monthly_budget_usd": None}
     return {
@@ -215,19 +224,29 @@ def _read_user_quota_in_tx(db, actor: str) -> dict:
     }
 
 
-def _actor_month_cost_in_tx(db, actor: str, month_prefix: str) -> float:
-    from .billing_ops import _estimate_cost_usd
+def request_input_bytes(messages, system, tools):
+    """Size the actual JSON input in memory. No text or model credentials enter the ledger."""
+    payload = {"messages": messages, "system": system, "tools": tools}
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode())
 
-    rows = db.execute(
-        """
-        SELECT model_id, COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
-        FROM model_request_reservations
-        WHERE actor=? AND day LIKE ?
-        GROUP BY model_id
-        """,
-        [actor, f"{month_prefix}%"],
-    ).fetchall()
-    return round(sum(_estimate_cost_usd(str(r[0] or ""), int(r[1] or 0), int(r[2] or 0)) for r in rows), 6)
+
+def _check_monthly_budget(db, actor, now_sh, rates, budget, input_bytes, output_limit):
+    from .billing_ops import _account_usage_in_tx, _monthly_hold, _reserve_micros
+
+    usage = _account_usage_in_tx(db, actor, now_sh, include_prior=False)
+    hold = _monthly_hold(usage, budget)
+    if hold["monthly_hold_reason"] == "rate_unavailable" or rates is None:
+        raise HTTPException(503, "模型费率待核，暂时无法核对月预算。")
+    spent = round((usage["month"]["cost_usd"] or 0) * 1_000_000)
+    remaining = round(budget * 1_000_000) - spent - round(hold["monthly_held_usd"] * 1_000_000)
+    if spent >= round(budget * 1_000_000):
+        raise HTTPException(429, f"您本月模型开销已达预算上限（${budget:g}），请联系管理员调整")
+    if input_bytes is None:
+        # Legacy unsized callers cannot share a balance with another active hold.
+        if hold["monthly_held_calls"]:
+            raise HTTPException(429, "本月还有未核清的模型用量，剩余预算已预留。")
+    elif _reserve_micros(rates, input_bytes, output_limit) > remaining:
+        raise HTTPException(429, "扣除待核用量后，月预算不足以覆盖本次模型请求。")
 
 
 def resolve(purpose, *, explicit_model=None):
@@ -248,17 +267,35 @@ def route_daily_limit(route):
     return route.get("daily_calls_max", 1000)
 
 
-def reserve(purpose, actor, request_id, model_id, *, expected_route_version, minimum_available=1):
+def reserve(
+    purpose,
+    actor,
+    request_id,
+    model_id,
+    *,
+    expected_route_version,
+    minimum_available=1,
+    input_bytes=None,
+    output_limit=None,
+):
     _require_purpose(purpose)
     if type(minimum_available) is not int or minimum_available not in {1, 2}:
         raise HTTPException(422, "模型预留范围无效")
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}", request_id):
         raise HTTPException(422, "模型请求编号无效")
+    if (input_bytes, output_limit) != (None, None) and any(
+        type(n) is not int or not 0 < n < 2**31 for n in (input_bytes, output_limit)
+    ):
+        raise HTTPException(422, "模型预留用量无效")
+    from .billing_ops import _budget_rate_card, init_billing_ops_db
+
     init_model_routes_db()
-    day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
+    init_billing_ops_db()
     with get_db() as db:
         db.execute("BEGIN IMMEDIATE")
         try:
+            now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+            day = now_sh.date().isoformat()
             route = _route(db, purpose)
             if route["version"] != expected_route_version or (
                 route.get("configured") and not route["enabled"]
@@ -272,6 +309,7 @@ def reserve(purpose, actor, request_id, model_id, *, expected_route_version, min
             count = db.execute(
                 "SELECT COUNT(*) FROM model_request_reservations WHERE purpose=? AND day=?", [purpose, day]
             ).fetchone()[0]
+            rates = _budget_rate_card(model_id)
             user_quota = _read_user_quota_in_tx(db, actor)
             if not user_quota["unlimited_quota"]:
                 if count + minimum_available > route_daily_limit(route):
@@ -288,14 +326,23 @@ def reserve(purpose, actor, request_id, model_id, *, expected_route_version, min
                         )
                 u_budget = user_quota["monthly_budget_usd"]
                 if u_budget is not None:
-                    m_cost = _actor_month_cost_in_tx(db, actor, day[:7])
-                    if m_cost >= u_budget:
-                        raise HTTPException(
-                            429, f"您本月模型开销已达预算上限（${u_budget:.2f}），请联系管理员调整"
-                        )
+                    _check_monthly_budget(db, actor, now_sh, rates, u_budget, input_bytes, output_limit)
             db.execute(
                 "INSERT INTO model_request_reservations VALUES(?,?,?,?,?,?,'unknown',NULL,NULL,?)",
                 [request_id, purpose, actor, expected_route_version, model_id, day, int(time.time())],
+            )
+            # Keep historical request rows and their ten-column format intact.
+            # Freeze the quote for sized calls even before a monthly cap is assigned.
+            rates = rates if input_bytes is not None and rates else {}
+            db.execute(
+                "INSERT INTO model_request_budgets VALUES (?,?,?,?,?,1)",
+                (
+                    request_id,
+                    input_bytes,
+                    output_limit,
+                    rates.get("input_usd_per_1m"),
+                    rates.get("output_usd_per_1m"),
+                ),
             )
             db.execute("COMMIT")
         except BaseException:
@@ -307,12 +354,32 @@ def finish(request_id, *, input_tokens=None, output_tokens=None, complete=False)
     # Missing values stay NULL. They are never fabricated from estimates.
     if any(v is not None and (type(v) is not int or v < 0) for v in (input_tokens, output_tokens)):
         raise ValueError("invalid model usage")
+    if type(complete) is not bool:
+        raise ValueError("invalid model completion flag")
+    final = complete and input_tokens is not None and output_tokens is not None
     with get_db() as db:
-        db.execute(
-            "UPDATE model_request_reservations SET status=?,input_tokens=?,output_tokens=? "
-            "WHERE request_id=? AND status='unknown'",
-            ["complete" if complete else "unknown", input_tokens, output_tokens, request_id],
-        )
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            # Only a complete receipt can replace partial observations and release
+            # the hold. Older rows marked complete with a missing count still qualify.
+            db.execute(
+                """
+                UPDATE model_request_reservations
+                SET status = CASE WHEN :final THEN 'complete' ELSE 'unknown' END,
+                    input_tokens = CASE WHEN :final OR input_tokens IS NULL OR :inp > input_tokens
+                                        THEN :inp ELSE input_tokens END,
+                    output_tokens = CASE WHEN :final OR output_tokens IS NULL OR :out > output_tokens
+                                         THEN :out ELSE output_tokens END
+                WHERE request_id = :request AND
+                      (status='unknown' OR input_tokens IS NULL OR output_tokens IS NULL)
+                """,
+                {"final": final, "inp": input_tokens, "out": output_tokens, "request": request_id},
+            )
+            db.execute("UPDATE model_request_budgets SET in_flight = 0 WHERE request_id=?", [request_id])
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
 
 
 def snapshot():
@@ -323,7 +390,7 @@ def snapshot():
         for purpose, label in PURPOSES.items():
             route = _route(db, purpose)
             usage = db.execute(
-                "SELECT COUNT(*) AS calls,SUM(status='unknown') AS unknown_calls,"
+                "SELECT COUNT(*) AS calls,SUM(status!='complete' OR input_tokens IS NULL OR output_tokens IS NULL) AS unknown_calls,"
                 "SUM(input_tokens) AS input_tokens,SUM(output_tokens) AS output_tokens "
                 "FROM model_request_reservations WHERE purpose=? AND day=?",
                 [purpose, day],

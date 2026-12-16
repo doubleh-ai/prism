@@ -525,27 +525,37 @@ def _extract_json_obj(raw_text: str) -> dict[str, Any]:
     raise ValueError("deep_chain_json_parse_failed")
 
 
-def _call_native_llm_sync(prompt: str) -> tuple[str, str]:
+def _call_native_llm_sync(prompt: str, *, owner: str) -> tuple[str, str]:
     from . import model_routes
     from .agent import provider
+    from .services.auxiliary_model import meter_request
 
-    model_id, model_cfg, _ = model_routes.resolve("research")
+    model_id, model_cfg, route = model_routes.resolve("research")
+    system = "你是资深A股产业与供应链研究员。只输出合法JSON对象，不要任何Markdown代码块或多余解释。"
+    tokens = min(route.get("output_tokens_max", 3200), 3200)
 
     async def _collect() -> str:
         parts: list[str] = []
         async for ev in provider.stream(
             [{"role": "user", "content": prompt}],
-            system="你是资深A股产业与供应链研究员。只输出合法JSON对象，不要任何Markdown代码块或多余解释。",
+            system=system,
             tools=[],
             model_cfg=model_cfg,
-            max_tokens=3200,
-            timeout_seconds=32,
+            max_tokens=tokens,
+            timeout_seconds=min(route.get("wall_seconds_max", 32), 32),
         ):
+            if ev.get("type") == "usage":
+                for key in ("input_tokens", "output_tokens"):
+                    if type(ev.get(key)) is int and ev[key] >= 0:
+                        usage[key] = ev[key]
+            elif ev.get("type") == "done":
+                usage["complete"] = ev.get("usage_complete") is True
             if ev.get("type") == "text_delta" and ev.get("text"):
                 parts.append(str(ev["text"]))
         return "".join(parts)
 
-    return asyncio.run(_collect()), model_id
+    with meter_request(owner, model_id, route, prompt, system, tokens) as usage:
+        return asyncio.run(_collect()), model_id
 
 
 def deep_mine_stock_chain(
@@ -554,6 +564,7 @@ def deep_mine_stock_chain(
     category: str,
     f10_profile: dict[str, Any],
     *,
+    owner: str,
     force: bool = False,
 ) -> dict[str, Any]:
     """Penetrate 2nd-order supply-chain bottlenecks, counterparties & leading indicators via F10 + Search/LLM."""
@@ -651,7 +662,7 @@ def deep_mine_stock_chain(
 
     # 2. Automatic fallback to configured Prism Native research model
     if parsed is None:
-        raw_text, model_used = _call_native_llm_sync(prompt)
+        raw_text, model_used = _call_native_llm_sync(prompt, owner=owner)
         grounded = False
         sources = []
         parsed = _extract_json_obj(raw_text)

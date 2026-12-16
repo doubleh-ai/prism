@@ -1445,7 +1445,7 @@ async def _execute(name: str, args: BaseModel, context: dict) -> tuple[dict, dic
         if name == "indicator_translate":
             from .indicators.translator import translate
 
-            result = await get_manager().run_blocking("capability", translate, data["input"])
+            result = await get_manager().run_blocking("capability", translate, data["input"], owner=user)
             if not result:
                 raise ValueError("indicator translation unavailable")
             if uses_quant_pro_dsl(result.get("dsl")) and not (

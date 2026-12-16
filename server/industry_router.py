@@ -705,7 +705,7 @@ async def stock_chain_deep_mine(ticker: str, request: Request, force: bool = Fal
     )
     from .private_agent import fetch_fast_quotes
 
-    require_auth(request)
+    owner = require_auth(request)
     verify_csrf(request)
     if not re.fullmatch(r"[A-Za-z0-9.\-]{1,16}", ticker.strip()):
         raise HTTPException(400, "invalid ticker")
@@ -731,7 +731,7 @@ async def stock_chain_deep_mine(ticker: str, request: Request, force: bool = Fal
                 sname,
             )
             cat = em_m[0] if em_m else _infer_category_from_name(sname)[0]
-        return deep_mine_stock_chain(clean_code, sname, cat, f10, force=bool(force))
+        return deep_mine_stock_chain(clean_code, sname, cat, f10, force=bool(force), owner=owner)
 
     try:
         deep = await run_in_threadpool(_run)

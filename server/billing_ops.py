@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
 from datetime import datetime
+from decimal import ROUND_CEILING, Decimal
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -347,6 +349,7 @@ def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
                     discovered[sel_m] = {
                         "id": sel_m,
                         "display_name": sel_m,
+                        "estimate_only": True,
                         "context_window": "1M",
                         "input_usd_per_1m": 0.30,
                         "output_usd_per_1m": 2.50,
@@ -370,6 +373,9 @@ def _load_radar_gemini_state() -> tuple[str, dict[str, dict[str, Any]]]:
                         "id": mid,
                         "display_name": str(r["display_name"] or mid),
                         "context_window": ctx,
+                        # Discovery assigns heuristic prices from a model-name
+                        # pattern. Only explicitly registered tariffs can gate spend.
+                        "estimate_only": True,
                         "input_usd_per_1m": float(r["input_usd_per_1m"] or 0.30),
                         "output_usd_per_1m": float(r["output_usd_per_1m"] or 2.50),
                     }
@@ -421,9 +427,10 @@ def sync_ops_provider_credentials() -> list[dict[str, Any]]:
                 "_dynamic_loaded": True,
             }
             _DYNAMIC_GEMINI_MODEL_IDS.add(mid)
-        if mid not in MODEL_RATE_CARD:
+        if mid not in MODEL_RATE_CARD or mid in _DYNAMIC_GEMINI_MODEL_IDS:
             MODEL_RATE_CARD[mid] = {
                 "vendor": "Google Gemini",
+                "estimate_only": dmeta.get("estimate_only", False),
                 "upstream_model": mid,
                 "input_usd_per_1m": dmeta["input_usd_per_1m"],
                 "output_usd_per_1m": dmeta["output_usd_per_1m"],
@@ -740,22 +747,47 @@ MODEL_RATE_CARD: dict[str, dict[str, Any]] = {
     "openai": {
         "vendor": "OpenAI",
         "upstream_model": "OPENAI_MODEL",
+        "estimate_only": True,
         "input_usd_per_1m": 1.25,
         "output_usd_per_1m": 10.00,
         "context_window": "400K",
-        "note": "按实际 OPENAI_MODEL 官方单价折算",
+        "note": "上游型号可配置，此处仅供估算，不用于月预算核算",
     },
 }
 
 _provider_probe_cache: dict[str, Any] = {"checked_at": None, "providers": {}}
 
 
-def _estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
-    card = MODEL_RATE_CARD.get(model_id) or {"input_usd_per_1m": 0.30, "output_usd_per_1m": 1.20}
+def _cost_at_rates(card, input_tokens: int, output_tokens: int) -> float:
     cost = (max(0, int(input_tokens)) / 1_000_000.0) * float(card["input_usd_per_1m"]) + (
         max(0, int(output_tokens)) / 1_000_000.0
     ) * float(card["output_usd_per_1m"])
     return round(cost, 6)
+
+
+def _estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
+    card = MODEL_RATE_CARD.get(model_id) or {"input_usd_per_1m": 0.30, "output_usd_per_1m": 1.20}
+    return _cost_at_rates(card, input_tokens, output_tokens)
+
+
+def _estimated_ledger_cost(row) -> float:
+    # Use the reservation-time tariff in both admin reports. Older rows only
+    # have today's estimate, which must never feed admission decisions.
+    if row["input_rate"] is None:
+        return _estimate_cost_usd(row["model_id"], row["in_tok"], row["out_tok"])
+    rates = {"input_usd_per_1m": row["input_rate"], "output_usd_per_1m": row["output_rate"]}
+    return _cost_at_rates(rates, row["in_tok"], row["out_tok"])
+
+
+def _budget_rate_card(model_id: str) -> dict | None:
+    """Personal budgets require a rate card, never a generic fallback."""
+    card = MODEL_RATE_CARD.get(model_id)
+    if not card or card.get("estimate_only"):
+        return None
+    rates = (card.get("input_usd_per_1m"), card.get("output_usd_per_1m"))
+    if not all(type(rate) in (float, int) and math.isfinite(rate) and rate > 0 for rate in rates):
+        return None
+    return card
 
 
 def compute_prism_spend_summary() -> dict[str, Any]:
@@ -769,12 +801,12 @@ def compute_prism_spend_summary() -> dict[str, Any]:
     with get_db() as db:
         rows = db.execute(
             """
-            SELECT model_id, day, status,
+            SELECT model_id, day, status, input_rate, output_rate,
                    COUNT(*) AS calls,
                    COALESCE(SUM(input_tokens), 0) AS in_tok,
                    COALESCE(SUM(output_tokens), 0) AS out_tok
-            FROM model_request_reservations
-            GROUP BY model_id, day, status
+            FROM model_request_reservations LEFT JOIN model_request_budgets USING(request_id)
+            GROUP BY model_id, day, status, input_rate, output_rate
             """
         ).fetchall()
         try:
@@ -805,7 +837,7 @@ def compute_prism_spend_summary() -> dict[str, Any]:
         unk = calls if r["status"] == "unknown" else 0
         in_tok = int(r["in_tok"] or 0)
         out_tok = int(r["out_tok"] or 0)
-        cost = _estimate_cost_usd(mid, in_tok, out_tok)
+        cost = _estimated_ledger_cost(r)
 
         if day == today:
             today_stats["calls"] += calls
@@ -1209,63 +1241,168 @@ def get_user_quota_config(username: str) -> dict[str, Any]:
 
 def compute_user_usage_summary(username: str) -> dict[str, Any]:
     init_model_routes_db()
-    now_sh = datetime.now(SHANGHAI)
+    with get_db() as db:
+        return _account_usage_in_tx(db, username, datetime.now(SHANGHAI))
+
+
+def _cost_micros(rates, input_tokens, output_tokens):
+    return (
+        Decimal(str(rates["input_usd_per_1m"])) * input_tokens
+        + Decimal(str(rates["output_usd_per_1m"])) * output_tokens
+    )
+
+
+def _reserve_micros(rates, input_bytes, output_limit):
+    # One input token per serialized byte is a conservative estimate, not
+    # measured usage. Round up separately for each open request.
+    return int(_cost_micros(rates, input_bytes, output_limit).to_integral_value(rounding=ROUND_CEILING))
+
+
+def _account_usage_in_tx(db, username, now_sh, *, include_prior=True):
+    # Admission reuses the exact same aggregation on its locked connection.
+    # Running schema initialization here would implicitly commit that transaction.
     today = now_sh.strftime("%Y-%m-%d")
     month_prefix = now_sh.strftime("%Y-%m")
-    with get_db() as db:
-        rows = db.execute(
-            """
-            SELECT model_id, substr(day,1,7) AS period, day=? AS is_today,
-                   COUNT(*) AS calls,
-                   SUM(status='unknown' OR input_tokens IS NULL OR output_tokens IS NULL) AS unknown_calls,
-                   SUM(input_tokens IS NULL AND output_tokens IS NULL) AS unmetered_calls,
-                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                   COALESCE(SUM(output_tokens), 0) AS output_tokens
-            FROM model_request_reservations
-            WHERE actor=? AND (substr(day,1,7)=? OR (day<? AND
-                (status='unknown' OR input_tokens IS NULL OR output_tokens IS NULL)))
-            GROUP BY model_id, period, is_today
-            """,
-            [today, username, month_prefix, month_prefix],
-        ).fetchall()
+    rows = db.execute(
+        """
+        WITH entries AS (
+            SELECT r.*, b.request_id IS NOT NULL AS tracked, b.in_flight,
+                   b.input_bytes, b.output_limit, b.input_rate, b.output_rate,
+                   (r.status!='complete' OR r.input_tokens IS NULL OR r.output_tokens IS NULL) AS pending
+            FROM model_request_reservations r LEFT JOIN model_request_budgets b USING(request_id)
+            WHERE r.actor=? AND r.day>=?
+        )
+        SELECT model_id, substr(day,1,7) AS period, day=? AS is_today, input_rate, output_rate,
+               COUNT(*) AS calls, SUM(pending) AS unknown_calls,
+               SUM(input_tokens IS NULL AND output_tokens IS NULL) AS unmetered_calls,
+               COALESCE(SUM(input_tokens), 0) AS input_tokens,
+               COALESCE(SUM(output_tokens), 0) AS output_tokens,
+               SUM(pending AND NOT tracked) AS legacy_unknown_calls,
+               SUM(pending AND NOT tracked AND input_tokens IS NULL AND output_tokens IS NULL) AS legacy_unmetered,
+               SUM(pending AND tracked AND in_flight) AS in_flight_calls,
+               SUM(pending AND tracked AND NOT in_flight) AS pending_calls,
+               SUM(pending AND tracked AND input_bytes IS NULL) AS unsized_calls,
+               MAX(CASE WHEN pending THEN input_bytes END) AS held_input,
+               MAX(CASE WHEN pending THEN output_limit END) AS held_output
+        FROM entries
+        WHERE substr(day,1,7)=? OR (day<? AND pending)
+        GROUP BY model_id, period, is_today, input_rate, output_rate,
+                 CASE WHEN pending AND input_bytes IS NOT NULL THEN request_id END
+        """,
+        [username, "" if include_prior else month_prefix, today, month_prefix, month_prefix],
+    ).fetchall()
 
-    fields = ("calls", "unknown_calls", "unmetered_calls", "input_tokens", "output_tokens")
+    fields = (
+        "calls",
+        "unknown_calls",
+        "unmetered_calls",
+        "input_tokens",
+        "output_tokens",
+        "legacy_unknown_calls",
+        "in_flight_calls",
+        "pending_calls",
+    )
     today_stats = dict.fromkeys(fields, 0)
     month_stats = dict.fromkeys(fields, 0)
     by_model: dict[str, dict[str, Any]] = {}
     prior: dict[str, int] = {}
-    daily_cost = 0.0
+    daily_cost = Decimal(0)
+    monthly_cost = {}
+    held_micros = 0
+    unsized_calls = 0
+    unpriced_calls = 0
+    missing_rate = False
     for row in rows:
         period = row["period"]
         if period != month_prefix:
             prior[period] = prior.get(period, 0) + row["unknown_calls"]
             continue
         mid = row["model_id"]
-        model = by_model.setdefault(mid, {"model_id": mid, **dict.fromkeys(fields, 0)})
+        model = by_model.setdefault(
+            mid, {"model_id": mid, **dict.fromkeys(fields, 0), "rate_available": True}
+        )
         for key in fields:
             model[key] += row[key]
             month_stats[key] += row[key]
             if row["is_today"]:
                 today_stats[key] += row[key]
-        if row["is_today"]:
-            daily_cost += _estimate_cost_usd(mid, row["input_tokens"], row["output_tokens"])
+        # Priced requests keep the tariff agreed at admission, even after a
+        # catalog edit. No synthetic hold is backfilled onto old ledger rows.
+        rates = (
+            {"input_usd_per_1m": row["input_rate"], "output_usd_per_1m": row["output_rate"]}
+            if row["input_rate"] is not None
+            else _budget_rate_card(mid)
+        )
+        if rates is None:
+            model["rate_available"] = False
+            if row["legacy_unmetered"] == row["calls"]:
+                # Historical requests with neither an estimate nor any observed
+                # tokens remain unknown. A retired model must not block new calls.
+                continue
+            missing_rate = True
+            unpriced_calls += (
+                row["calls"] - row["legacy_unmetered"] - row["pending_calls"] - row["in_flight_calls"]
+            )
+            if row["is_today"]:
+                daily_cost = None
+            continue
+        cost = _cost_micros(rates, row["input_tokens"], row["output_tokens"])
+        monthly_cost[mid] = monthly_cost.get(mid, 0) + cost
+        if row["is_today"] and daily_cost is not None:
+            daily_cost += cost
+        unsized_calls += row["unsized_calls"]
+        if row["held_input"] is not None:
+            # Partial counters are already in observed spend. Preserve the
+            # remaining estimated exposure until the complete receipt arrives.
+            held_micros += _reserve_micros(
+                rates,
+                max(0, row["held_input"] - row["input_tokens"]),
+                max(0, row["held_output"] - row["output_tokens"]),
+            )
 
-    # Match admission: aggregate metered tokens by model before rounding the monthly estimate.
     for mid, model in by_model.items():
-        model["cost_usd"] = _estimate_cost_usd(mid, model["input_tokens"], model["output_tokens"])
-    today_stats["cost_usd"] = round(daily_cost, 6)
-    month_stats["cost_usd"] = round(sum(m["cost_usd"] for m in by_model.values()), 6)
+        model["cost_usd"] = round(monthly_cost.get(mid, 0)) / 1_000_000 if model["rate_available"] else None
+    today_stats["cost_usd"] = round(daily_cost) / 1_000_000 if daily_cost is not None else None
+    month_stats["cost_usd"] = round(sum(monthly_cost.values())) / 1_000_000 if not missing_rate else None
+    month_stats["unpriced_calls"] = unpriced_calls
+    month_stats["estimated_hold_usd"] = None if missing_rate else held_micros / 1_000_000
+    month_stats["unsized_calls"] = unsized_calls
     for stats in (today_stats, month_stats, *by_model.values()):
         if stats["calls"] and stats["calls"] == stats["unmetered_calls"]:
-            stats.update(cost_usd=None, cost_cny=None, input_tokens=None, output_tokens=None)
-        else:
-            stats["cost_cny"] = round(stats["cost_usd"] * USD_TO_CNY, 6)
+            stats.update(cost_usd=None, input_tokens=None, output_tokens=None)
+        stats["cost_cny"] = (
+            round(stats["cost_usd"] * USD_TO_CNY, 6) if stats["cost_usd"] is not None else None
+        )
     return {
         "as_of": now_sh.isoformat(timespec="seconds"),
         "today": today_stats,
         "month": month_stats,
         "prior_unknown": [{"month": m, "unknown_calls": prior[m]} for m in sorted(prior, reverse=True)],
         "by_model_month": sorted(by_model.values(), key=lambda x: (-x["calls"], x["model_id"])),
+    }
+
+
+def _monthly_hold(usage, budget):
+    month = usage["month"]
+    held, calls, reason = 0.0, 0, None
+    if budget is not None:
+        calls = month["in_flight_calls"] + month["pending_calls"]
+        if month["estimated_hold_usd"] is None:
+            calls += month["unpriced_calls"]
+            held, reason = None, "rate_unavailable"
+        elif calls:
+            held = month["estimated_hold_usd"]
+            if month["unsized_calls"]:
+                # Older direct callers cannot bound the request size.
+                held = round(max(0.0, budget - (month["cost_usd"] or 0)), 6)
+            reason = "usage_pending"
+    return {
+        "monthly_held_usd": held,
+        "monthly_held_calls": calls,
+        "monthly_hold_reason": reason,
+        "monthly_in_flight_calls": month["in_flight_calls"],
+        "monthly_pending_calls": month["pending_calls"],
+        "monthly_legacy_unknown_calls": month["legacy_unknown_calls"],
     }
 
 
@@ -1287,6 +1424,8 @@ def get_user_model_settings_payload(username: str) -> dict[str, Any]:
         if not st["configured"]:
             continue
         rc = MODEL_RATE_CARD.get(mid, {})
+        if _budget_rate_card(mid) is None:
+            rc = {**rc, "input_usd_per_1m": None, "output_usd_per_1m": None}
         available.append(
             {
                 "id": mid,
@@ -1320,6 +1459,7 @@ def get_user_model_settings_payload(username: str) -> dict[str, Any]:
             "daily_calls_used": usage["today"]["calls"],
             "monthly_budget_usd": None if qcfg["unlimited_quota"] else qcfg["monthly_budget_usd"],
             "monthly_spend_usd": usage["month"]["cost_usd"],
+            **_monthly_hold(usage, None if qcfg["unlimited_quota"] else qcfg["monthly_budget_usd"]),
         },
         "usage": usage,
         "_entitlement": resolve_user_team_entitlement(username, qcfg),
@@ -1581,12 +1721,12 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
             }
         rows = db.execute(
             """
-            SELECT actor, model_id, day, COUNT(*) AS calls,
+            SELECT actor, model_id, day, input_rate, output_rate, COUNT(*) AS calls,
                    COALESCE(SUM(input_tokens), 0) AS in_tok,
                    COALESCE(SUM(output_tokens), 0) AS out_tok
-            FROM model_request_reservations
+            FROM model_request_reservations LEFT JOIN model_request_budgets USING(request_id)
             WHERE day LIKE ?
-            GROUP BY actor, model_id, day
+            GROUP BY actor, model_id, day, input_rate, output_rate
             """,
             [f"{month_prefix}%"],
         ).fetchall()
@@ -1609,7 +1749,7 @@ def all_users_quota_and_spend_map() -> dict[str, dict[str, Any]]:
             },
         )
         calls = int(r["calls"] or 0)
-        cost = _estimate_cost_usd(str(r["model_id"] or ""), int(r["in_tok"] or 0), int(r["out_tok"] or 0))
+        cost = _estimated_ledger_cost(r)
         rec["month_calls"] += calls
         rec["month_cost_usd"] = round(rec["month_cost_usd"] + cost, 6)
         if str(r["day"] or "") == today:

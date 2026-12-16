@@ -1065,7 +1065,7 @@ async def refresh_fundamental_research(symbol: str, request: Request):
     current = futures_interpretation.enrich(await card(code))
     try:
         ai_deep = await futures_fundamental_research.generate_ai_fundamental_research(
-            code, current, force=True
+            code, current, force=True, owner=owner
         )
     except futures_fundamental_research.AuxiliaryModelUnavailable as exc:
         raise HTTPException(503, str(exc) or "研究模型暂不可用，请稍后重试。") from exc
